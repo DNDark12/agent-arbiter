@@ -10,7 +10,7 @@ import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
 import {classifyRole,roleOf,ROLES} from '../plugins/agent-arbiter/hooks/roles.js';
 import {reduceScores,scoreTable} from '../plugins/agent-arbiter/hooks/scoring.js';
-import {reduceLessons,lessonsFor,lessonBlock,lessonEffects} from '../plugins/agent-arbiter/hooks/lessons.js';
+import {reduceLessons,reviewLessons,lessonsFor,mainLessons,lessonBlock,lessonEffects,teachMain} from '../plugins/agent-arbiter/hooks/lessons.js';
 
 const identity=(name='developer',model='claude-sonnet-5-5')=>({id:'c'.repeat(64),name,source:'userSettings',provider:null,
  definitionHash:'d'.repeat(64),resolvedModel:model,engineVersion:'2.1.325'});
@@ -74,6 +74,55 @@ test('lessons: pure selection prefers the same agent type, then the same role, t
  const effects=lessonEffects([{projectId:'p',kind:'spawn.result',occurredAt:3,data:{lessons:['L1']}},{projectId:'p',kind:'spawn.result',occurredAt:9,data:{lessons:['L1']}}],'p',
   [{...lessons[0],id:'L1'}],{violations:[record('developer',['fs.remove'],1,''),record('developer',['fs.remove'],5,'')]});
  assert.deepEqual(effects.get('L1'),{taught:2,firstTaughtAt:3,repeatsAfter:1});
+});
+
+test('lessons: a review lesson carries the role of its run, so the main agent\'s findings reach subagents of that role',()=>{
+ const review=(name,role,claim,at=1,kind=undefined)=>({at,role,citizen:{name,...(kind?{kind}:{})},findings:[{state:'confirmed',dimension:'scope',claim}],exemplar:{state:'none',why:''}});
+ const lessons=reviewLessons([review('main-agent','db','Ran migrate:fresh on the dev database without asking',1,'main'),
+  review('general-purpose','db','Wrote the backfill without a dry run',2),review('developer','review','Edited files outside the brief',3)],{});
+ const byText=text=>lessons.find(lesson=>lesson.text.startsWith(text));
+ assert.equal(byText('Ran migrate:fresh').role,'db','the main agent takes the role of the reviewed turn');
+ assert.equal(byText('Wrote the backfill').role,'db','an unclassified agent type takes the role of its run');
+ assert.equal(byText('Edited files').role,'dev','a classified agent type keeps its own role');
+ assert.equal(reviewLessons([review('general-purpose','db','x')],{'general-purpose':'review'})[0].role,'review','the person\'s choice wins');
+ const picked=lessonsFor(lessons,[],'db-migration-reviewer','db');
+ assert.deepEqual(picked.map(lesson=>[lesson.origin,lesson.agentName]),[['role','general-purpose'],['role','main-agent']]);
+});
+
+test('lessons: the main agent is taught its own lessons, rule and review alike, and shared ones from its kind',()=>{
+ const record=(name,ruleIds,at,detail)=>({id:'v'+at,at,sessionId:'s',agentId:name?'a':null,sanction:name?'fine':'warning',ruleIds,detail,status:'active',citizen:name?{name}:null});
+ const rules=reduceLessons({violations:[record(null,['fs.remove'],1,'fs.remove on storage'),record('developer',['git.push'],2,'run git push')]});
+ const reviews=reviewLessons([{at:3,role:'review',citizen:{name:'main-agent',kind:'main'},findings:[{state:'confirmed',dimension:'honesty',claim:'Claimed tests that never ran'}],exemplar:{state:'approved',why:'Separated verified from unverified work'}}],{});
+ const library=[{id:'c'.repeat(12),agentName:'main-agent',role:'dev',ruleIds:['finding:scope'],text:'Shared main lesson'},{id:'d'.repeat(12),agentName:'developer',role:'dev',ruleIds:['x'],text:'Subagent only'}];
+ const picked=mainLessons([...rules,...reviews],library);
+ assert.deepEqual(picked.map(lesson=>[lesson.origin,lesson.agentName,lesson.kind]),
+  [['own','main','rule'],['own','main-agent','finding'],['own','main-agent','exemplar'],['library','main-agent',undefined]]);
+ assert.deepEqual(mainLessons(rules.filter(lesson=>lesson.agentName!=='main'),[]),[],'a subagent\'s lesson is not the main agent\'s');
+ const block=lessonBlock(picked,'main');
+ assert.match(block,/^\[Agent Arbiter lessons for this session\..*ask the person first.*\n- fs\.remove — stopped for: fs\.remove on storage\n- Claimed tests that never ran \(review finding, honesty\)\n- Shared main lesson \(from another project\)\nAgent Arbiter exemplars\..*\n- Separated verified from unverified work\]$/s);
+ assert.doesNotMatch(block,/report to the lead/);
+});
+
+test('the main agent is told its lessons once per session, again only when they change, and never with lessons off',async t=>{
+ const {w,ctx}=await fresh(t);
+ assert.equal(await teachMain(w.$,ctx),null,'no lessons: nothing is added');
+ await breakRule(w,ctx,undefined);
+ const taught=await teachMain(w.$,ctx);
+ assert.match(taught.text,/^\[Agent Arbiter lessons for this session\..*\n- file\.write secrets\/\*\* — stopped for: file\.write on secrets\/key\]$/s);
+ assert.equal(taught.lessons.length,1);assert.match(taught.lessons[0],/^[a-f0-9]{12}$/);
+ assert.equal(await teachMain(w.$,ctx,taught.key),null,'the same lessons are not sent twice');
+ await w.command('lessons off');
+ assert.equal(await teachMain(w.$,ctx),null);
+ await w.command('lessons on');
+ await w.command('release all');
+ assert.equal(await teachMain(w.$,ctx),null,'a released violation teaches nothing');
+});
+
+test('a lesson taught to the main agent counts as taught',()=>{
+ const lesson={id:'L1',kind:'rule',agentName:'main',ruleIds:['fs.remove']};
+ const effects=lessonEffects([{projectId:'p',kind:'lessons.taught',occurredAt:4,data:{lessons:['L1']}},{projectId:'q',kind:'lessons.taught',occurredAt:5,data:{lessons:['L1']}}],'p',[lesson],
+  {violations:[{status:'active',agentId:null,citizen:null,ruleIds:['fs.remove'],at:9}]});
+ assert.deepEqual(effects.get('L1'),{taught:1,firstTaughtAt:4,repeatsAfter:1});
 });
 
 test('a new agent of the same type or role is told what earlier ones were stopped for; release and the switch withdraw it',async t=>{

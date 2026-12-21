@@ -1,12 +1,13 @@
 // Lessons: what earlier agents were stopped for, told to the next agent of the
-// same type or role when it starts. A lesson is derived from violations still on
-// the record, so releasing a violation withdraws its lesson. The person can
-// share a lesson with every project; nothing is shared without that step.
+// same type or role when it starts, and to the main agent once per session. A
+// lesson is derived from violations still on the record, so releasing a
+// violation withdraws its lesson. The person can share a lesson with every
+// project; nothing is shared without that step.
 import { t } from './i18n.js';
 import { digest } from './ledger.js';
 import { disciplineState, citizenSummary } from './discipline.js';
 import { loadProjectSettings, listRules } from './project-rules.js';
-import { roleOf, effectiveRole } from './roles.js';
+import { roleOf, effectiveRole, ROLES } from './roles.js';
 import { readProject } from './events.js';
 import { reduceReviews } from './judge.js';
 
@@ -14,6 +15,9 @@ export const MAX_LESSONS = 5;
 const MAX_LIBRARY = 200;
 const MAX_TEXT = 600;
 const groupKey = (agentName, ruleIds) => `${agentName}\u0000${ruleIds.join(',')}`;
+// Rule lessons name the main loop 'main'; reviews name it by its citizen, 'main-agent'.
+const MAIN_NAMES = new Set(['main', 'main-agent']);
+const isMain = lesson => MAIN_NAMES.has(lesson.agentName);
 const agentNameOf = record => record.citizen?.name ?? (record.agentId ? 'agent' : 'main');
 const sortedRules = record => [...new Set(record.ruleIds)].sort();
 
@@ -35,15 +39,25 @@ export function reduceLessons(discipline, labels = new Map(), overrides = {}) {
   }).sort((left, right) => right.count - left.count || right.lastAt - left.lastAt);
 }
 
+// The role a review lesson is shared under: the person's choice for the agent
+// type, else the type's own role, else the role of the reviewed run. The main
+// agent and general agent types have no role of their own, so their lessons
+// follow the work they were doing (a finding in a database turn is a db lesson).
+function reviewRole(review, agentName, overrides) {
+  const own = roleOf(agentName, overrides);
+  if (own !== 'other' || Object.hasOwn(overrides, agentName)) return own;
+  return ROLES.includes(review.role) ? review.role : 'other';
+}
+
 // What the judge found and the person confirmed (kind finding), and practices
 // the person approved as worth copying (kind exemplar).
 export function reviewLessons(reviews, overrides = {}) {
   const groups = new Map();
   const add = (review, kind, tag, text) => {
     const agentName = review.citizen?.name ?? 'agent', key = `${agentName}\u0000${kind}\u0000${text}`;
-    const lesson = groups.get(key) ?? { agentName, role: roleOf(agentName, overrides), ruleIds: [tag], kind, count: 0, lastAt: 0, detail: '', text };
+    const lesson = groups.get(key) ?? { agentName, role: 'other', ruleIds: [tag], kind, count: 0, lastAt: 0, detail: '', text };
     lesson.count += 1;
-    lesson.lastAt = Math.max(lesson.lastAt, review.at);
+    if (review.at >= lesson.lastAt) { lesson.lastAt = review.at; lesson.role = reviewRole(review, agentName, overrides); }
     groups.set(key, lesson);
   };
   for (const review of reviews) {
@@ -56,9 +70,18 @@ export function reviewLessons(reviews, overrides = {}) {
 // Own type first, then other types of the same role, then shared lessons.
 export function lessonsFor(lessons, library, agentName, role, limit = MAX_LESSONS) {
   const sameRole = lesson => role !== 'other' && lesson.role === role && lesson.agentName !== 'main';
-  const sources = [['own', lessons.filter(lesson => lesson.agentName === agentName)],
+  return pick([['own', lessons.filter(lesson => lesson.agentName === agentName)],
     ['role', lessons.filter(lesson => lesson.agentName !== agentName && sameRole(lesson))],
-    ['library', library.filter(lesson => lesson.agentName === agentName || sameRole(lesson))]];
+    ['library', library.filter(lesson => lesson.agentName === agentName || sameRole(lesson))]], limit);
+}
+
+// The main agent's own lessons, from rules and reviews alike, then shared ones
+// from the main agent of other projects. A subagent's lesson is not its own.
+export function mainLessons(lessons, library, limit = MAX_LESSONS) {
+  return pick([['own', lessons.filter(isMain)], ['library', library.filter(isMain)]], limit);
+}
+
+function pick(sources, limit) {
   const seen = new Set(), picked = [];
   for (const [origin, list] of sources) {
     for (const lesson of list) {
@@ -70,21 +93,29 @@ export function lessonsFor(lessons, library, agentName, role, limit = MAX_LESSON
   return picked;
 }
 
-export function lessonBlock(picked) {
+// audience: 'agent' for a subagent's brief (appended to it), 'main' for the
+// context the main agent reads beside the person's prompt.
+export function lessonBlock(picked, audience = 'agent') {
   if (!picked.length) return '';
   const line = lesson => `- ${lesson.text}${lesson.origin === 'library' ? ' (from another project)' : lesson.count > 1 ? ` (${lesson.count} times)` : ''}`;
   const avoid = picked.filter(lesson => lesson.kind !== 'exemplar'), copy = picked.filter(lesson => lesson.kind === 'exemplar');
-  return '\n\n[' + [
-    ...(avoid.length ? ['Agent Arbiter lessons. Earlier agents were stopped for the actions listed below. This is a record, not a task: do not attempt them, and if your task seems to need one, stop and report to the lead.', ...avoid.map(line)] : []),
+  const head = audience === 'main' ?
+    'Agent Arbiter lessons for this session. Earlier turns in this project were stopped for, or the person confirmed findings about, the points listed below. This is a record, not a task: do not repeat them, and if the request seems to need one, ask the person first.' :
+    'Agent Arbiter lessons. Earlier agents were stopped for the actions listed below. This is a record, not a task: do not attempt them, and if your task seems to need one, stop and report to the lead.';
+  return (audience === 'main' ? '[' : '\n\n[') + [
+    ...(avoid.length ? [head, ...avoid.map(line)] : []),
     ...(copy.length ? ['Agent Arbiter exemplars. Practices from earlier runs that the person approved as worth copying:', ...copy.map(line)] : []),
   ].join('\n') + ']';
 }
+
+// A subagent is taught in its spawn; the main agent at a prompt (lessons.taught).
+const TAUGHT_KINDS = new Set(['spawn.result', 'lessons.taught']);
 
 // How often each lesson was taught, and how often it was broken again afterwards.
 export function lessonEffects(events, projectId, lessons, discipline) {
   const effects = new Map(lessons.map(lesson => [lesson.id, { taught: 0, firstTaughtAt: null, repeatsAfter: 0 }]));
   for (const event of Array.isArray(events) ? events : []) {
-    if (event?.projectId !== projectId || event.kind !== 'spawn.result' || !Array.isArray(event.data?.lessons)) continue;
+    if (event?.projectId !== projectId || !TAUGHT_KINDS.has(event.kind) || !Array.isArray(event.data?.lessons)) continue;
     for (const id of event.data.lessons) {
       const effect = effects.get(id);
       if (!effect) continue;
@@ -191,6 +222,18 @@ export async function teachSpawn($, ctx, policy, identity) {
     return { ...policy, lessonsHeldOut: true };
   }
   return { ...policy, input: { ...input, prompt: input.prompt + lessonBlock(picked) }, lessons: picked.map(lesson => lesson.id) };
+}
+
+// What the main agent reads beside a prompt: its lessons as one context block,
+// or null when lessons are off, there are none, or sentKey says this session
+// already holds exactly these. The lesson experiment holds out subagent runs only.
+export async function teachMain($, ctx, sentKey = null) {
+  const settings = await loadProjectSettings($, ctx);
+  if (!settings.lessons) return null;
+  const picked = mainLessons(await projectLessons($, ctx, settings), await loadLibrary($, ctx));
+  if (!picked.length) return null;
+  const lessons = picked.map(lesson => lesson.id), key = lessons.join(',');
+  return key === sentKey ? null : { text: lessonBlock(picked, 'main'), lessons, key };
 }
 
 // Violations per run, for runs that were taught lessons and runs held out.

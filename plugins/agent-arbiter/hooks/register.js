@@ -23,8 +23,11 @@ import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
 import { beginActivity, beginWait, endActorActivity, recordOutputRate } from './notes.js';
 import { verificationCheck, verificationOutcome } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
+import { teachMain } from './lessons.js';
 
 const offers = new Map();
+// Session id -> the main agent's lessons that session's conversation already holds.
+const taughtMain = new Map();
 let failures = 0;
 let sequence = 0;
 const boot = crypto.randomUUID();
@@ -296,6 +299,34 @@ export const register = (on, options = {}) => {
       }
     }
     return next(e);
+  });
+
+  // The main agent learns from its own record: its lessons ride beside the first
+  // prompt of a session, and beside a later one only when they have changed.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command || e.isMeta || !await collecting($)) return next(e);
+    let ctx, lesson = null;
+    try {
+      ctx = await context($);
+      lesson = await teachMain($, ctx, taughtMain.get(ctx.sessionId) ?? null);
+    } catch { await warn($); }
+    if (!lesson) return next(e);
+    const result = await next({ ...e, context: [...(e.context ?? []), lesson.text] });
+    if (!result.drop) {
+      taughtMain.set(ctx.sessionId, lesson.key);
+      try { await emit($, ctx, null, 'lessons.taught', `${boot}:${++sequence}`, { audience: 'main', lessons: lesson.lessons }); }
+      catch { await warn($); }
+    }
+    return result;
+  }).catch(($, e, next) => next(e));
+
+  // A compacted conversation may have lost the lessons: tell them again.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e);
+    if (!e.agentId && !result?.skip) {
+      try { taughtMain.delete(await $.session.id()); } catch { /* They are sent again at the next session. */ }
+    }
+    return result;
   });
 
   on('tool.list', async ($, e, next) => {
