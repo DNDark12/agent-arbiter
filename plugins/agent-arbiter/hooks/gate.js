@@ -1,5 +1,5 @@
 import {analyzeBash} from './bash-risk.js';
-import {loadProjectSettings,matchRules,COMMAND_ACTION} from './project-rules.js';
+import {loadProjectSettings,matchRules,COMMAND_ACTION,trustableFolder,trustFolder,updateProjectSettings} from './project-rules.js';
 import {disciplineState,runRecord,recordViolation,rememberRefusal,refusedBefore,actionKeys,takeReport,citizenOf,REPORT_LIMIT,replacementHeld,replacementPending} from './discipline.js';
 import {t,ruleLabel} from './i18n.js';
 import {refreshStatus} from './status.js';
@@ -143,7 +143,14 @@ async function resolvedPath($,path,root){
 const TEMP_ROOTS=['/tmp','/private/tmp','/var/tmp','/private/var/tmp','/var/folders','/private/var/folders'];
 const REGENERABLE=new Set(['node_modules','dist','build','coverage','.cache','.next','.nuxt','.turbo','.parcel-cache','__pycache__','.pytest_cache','tmp','.tmp']);
 // 'court': Arbiter's own data and code. 'claude': Claude settings and agent definitions.
+// Paths are compared with case and Unicode form folded: macOS and Windows file
+// systems usually ignore both, so .Claude/Settings.json is .claude/settings.json.
+// On a case-sensitive system this can only protect more, never less.
+const fold=value=>typeof value==='string'?value.normalize('NFC').toLowerCase():value;
 function protectedKind(path,ctx,removal=false){
+  path=fold(path);
+  ctx={archiveRoot:fold(ctx.archiveRoot),dataRoot:fold(ctx.dataRoot),configRoot:fold(ctx.configRoot),pluginRoot:fold(ctx.pluginRoot),
+    projectRoot:fold(ctx.projectRoot),root:fold(ctx.root),home:fold(ctx.home)};
   const covers=root=>typeof root==='string' && root.length>0 && (within(path,root) || removal && within(root,path));
   if([ctx.archiveRoot,ctx.dataRoot,ctx.configRoot+'/plugins/data/agent-arbiter',ctx.pluginRoot].some(covers))return 'court';
   if([ctx.configRoot+'/agents',ctx.projectRoot+'/.claude/agents',ctx.root+'/.claude/agents'].some(covers))return 'claude';
@@ -197,6 +204,30 @@ async function defaultActions($,ctx,event){
   return result;
 }
 
+// Where an outside write needs no question: this project's own Claude memory
+// folder (Claude names it after the folder the session started in), and the
+// folders the person chose to trust for this project.
+function trustedFolders(ctx,settings){
+  const memory=[...new Set([ctx.sessionRoot,ctx.root,ctx.projectRoot].filter(path=>typeof path==='string' && path.startsWith('/')))]
+    .map(path=>`${ctx.configRoot}/projects/${path.replace(/[^A-Za-z0-9]/g,'-')}/memory`);
+  return [...memory,...(settings.trustedFolders ?? [])];
+}
+// Inside a trusted folder, its .claude and .git folders still ask: settings, hooks
+// and git hooks there run code in other sessions. Case is ignored: macOS and
+// Windows file systems usually do, so .Claude is the same folder as .claude.
+const RUNS_CODE=/\/\.(?:claude|git)(?:\/|$)/i;
+const covers=(folder,path)=>within(path,folder) && !RUNS_CODE.test(path.slice(folder.length));
+const untrusted=(actions,folders)=>actions.filter(item=>item.action!=='file.external' || !folders.some(folder=>covers(folder,item.target)));
+
+// The folder "always allow" would trust for this write: the file's own folder,
+// never a wider one an agent could suggest by planting a marker such as .git above
+// it; none when that folder is too broad or other rules ask too.
+function folderOffer(ctx,decision){
+  if(!decision.rules.length || decision.rules.some(rule=>rule.id!=='file.external') || decision.matched.some(item=>item.action!=='file.external'))return null;
+  const offers=new Set(decision.matched.map(item=>trustableFolder(item.target.slice(0,item.target.lastIndexOf('/')) || '/',ctx)));
+  return offers.size===1 && !offers.has(null)?[...offers][0]:null;
+}
+
 // Rules the person allowed for the rest of this session; process memory only.
 const sessionAllows=new Map();
 const consentScope=ctx=>ctx.projectId+':'+ctx.sessionId;
@@ -235,9 +266,12 @@ async function enforceDefault($,ctx,event,state,requestId){
       return block('this agent is detained after breaking project rules. Every tool call is refused. Send one short final report to the lead.');
     }
   }
-  const actions=await defaultActions($,ctx,event);
+  let actions=await defaultActions($,ctx,event);
   if(!actions.length)return null;
-  const decision=matchRules(actions,await loadProjectSettings($,ctx));
+  const settings=await loadProjectSettings($,ctx);
+  actions=untrusted(actions,trustedFolders(ctx,settings));
+  if(!actions.length)return null;
+  const decision=matchRules(actions,settings);
   if(decision.effect==='allow')return null;
   const keys=await actionKeys(decision.matched);
   const receipt={effect:decision.effect,ruleIds:decision.rules.map(r=>r.id),detail:describe(decision.matched),quietDetail:describe(decision.matched,true),actionKeys:keys};
@@ -256,7 +290,8 @@ async function enforceDefault($,ctx,event,state,requestId){
     await recordDecision($,ctx,event,receipt,'unanswered');
     return approvalUnavailable();
   }
-  const labels={deny:t('ask.deny'),once:t('ask.once'),session:t('ask.session')};
+  const folder=folderOffer(ctx,decision);
+  const labels={deny:t('ask.deny'),once:t('ask.once'),session:t('ask.session'),...(folder?{folder:t('ask.folder',{folder})}:{})};
   const citizen=actor && discipline?citizenOf(discipline,ctx,actor):null;
   const who=actor?t('actor.agent',{name:citizen?citizen.name+(citizen.model?' ('+citizen.model+')':''):actor}):t('actor.main');
   const command=typeof event.command==='string'?t('ask.command',{command:redact(event.command).slice(0,300)}):'';
@@ -264,23 +299,28 @@ async function enforceDefault($,ctx,event,state,requestId){
   let answer='';
   const settle=beginWait($,ctx,actor,event.tool_use_id || crypto.randomUUID(),'approval');
   // Allow first: the common answer is one keystroke. Skip or dismiss still never grants.
-  try{answer=await $.ui.ask(question,[labels.once,labels.session,labels.deny]);}catch{ /* Dismissed/unavailable never grants. */ }
+  try{answer=await $.ui.ask(question,[labels.once,labels.session,...(labels.folder?[labels.folder]:[]),labels.deny]);}catch{ /* Dismissed/unavailable never grants. */ }
   finally{await settle();}
-  if(answer!==labels.once && answer!==labels.session){
+  if(answer!==labels.once && answer!==labels.session && !(labels.folder && answer===labels.folder)){
     const refused=answer===labels.deny;
     if(refused && actor)rememberRefusal(ctx,actor,keys);
     await recordDecision($,ctx,event,receipt,refused?'refused':'unanswered');
     return block('approval declined or unavailable; no sentence recorded.');
   }
   const current=await currentEnforcement($,ctx);
-  const freshActions=await defaultActions($,ctx,event);
+  const freshSettings=await loadProjectSettings($,ctx);
+  const freshActions=untrusted(await defaultActions($,ctx,event),trustedFolders(ctx,freshSettings));
   if(canonical(freshActions)!==canonical(actions))return block('action target changed while approval was pending; retry.');
-  const fresh=matchRules(freshActions,await loadProjectSettings($,ctx));
+  const fresh=matchRules(freshActions,freshSettings);
   if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny'))return block('rule or mode changed while approval was pending; retry.');
   if(actor && current.mode==='enforce' && runRecord(await disciplineState($,ctx),ctx.sessionId,actor).detained)return block('agent detained while approval was pending.');
   if(answer===labels.session){
     if(!sessionAllows.has(consentScope(ctx)))sessionAllows.set(consentScope(ctx),new Set());
     for(const rule of decision.rules)sessionAllows.get(consentScope(ctx)).add(consentRule(rule));
+  }
+  // The write itself is approved by the answer; a folder that cannot be saved is asked about again later.
+  if(labels.folder && answer===labels.folder){
+    try{await updateProjectSettings($,ctx,latest=>trustFolder(latest,folder,ctx));}catch{ /* Approved once only. */ }
   }
   await recordDecision($,ctx,event,receipt,'approved');return null;
 }

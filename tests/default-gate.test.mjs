@@ -125,3 +125,13 @@ test('a git worktree of the same repository is inside the project; a forged work
  // The worktree's own Claude settings stay protected.
  assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:tree+'/.claude/settings.json'},{},'three'),null);assert.equal(asks,2);
 });
+test('Claude settings, agent definitions and Arbiter data are protected in any letter case',async t=>{
+ const w=await fresh(t);let asks=0;w.$.ui.ask=async()=>{asks++;return 'Deny'};const ctx=await observationContext(w.$);
+ for(const file_path of [w.root+'/.Claude/Settings.json',w.root+'/.CLAUDE/settings.local.json',w.root+'/.claude/Agents/dev.md'])
+  assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path,content:'x'},{},'req')).deny,/declined|denied/i,file_path);
+ assert.equal(asks,3);
+ const upper=ctx.archiveRoot.replace(/agent-arbiter/i,'Agent-Arbiter');
+ assert.notEqual(upper,ctx.archiveRoot);
+ assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path:upper+'/projects/x/preferences.json',content:'x'},{},'req')).deny,/denied by rule: file\.arbiter/);
+ assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/src/Settings.json',content:'x'},{},'req'),null);
+});

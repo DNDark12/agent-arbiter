@@ -18,10 +18,36 @@ const CHECKS = [
   ['build', /^(?:go|cargo|make|dotnet) build\b/],
 ];
 
+function kindOf(text) {
+  const task = PACKAGE_TASK.exec(text)?.[1];
+  return task ? (task.includes('type') ? 'typecheck' : task) : CHECKS.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
+}
+
+// Runners that start a check inside a container: the check is what follows them.
+// An option that takes a separate value (docker exec -u www-data) is not unwrapped.
+const CONTAINER = /^(?:docker(?:-compose| compose) (?:exec|run)|docker exec)(?: --?[\w-]+(?:=\S+)?)* [\w.-]+ /;
+const SAIL = /^(?:\.\/)?(?:vendor\/bin\/)?sail /;
+const ENV = /^(?:[A-Za-z_]\w*=\S* )+/;
+
+// The kind of check anywhere in a command, wrappers and chains included, for the
+// judge's evidence only: which part's exit code the command returned is unknown.
+export function checkKind(command) {
+  if (typeof command !== 'string') return null;
+  for (const part of command.split(/&&|\|\||[;|\n]/)) {
+    let text = part.trim().replace(/\s+/g, ' ').replace(ENV, '');
+    if (SAIL.test(text)) {
+      text = text.replace(SAIL, '');
+      if (/^(?:php )?(?:artisan )?test\b/.test(text)) return 'test';
+    } else text = text.replace(CONTAINER, '').replace(ENV, '');
+    const kind = kindOf(text);
+    if (kind) return kind;
+  }
+  return null;
+}
+
 export async function verificationCheck(command, scope) {
   const text = typeof command === 'string' ? command.trim() : '';
-  const task = PACKAGE_TASK.exec(text)?.[1];
-  const kind = task ? (task.includes('type') ? 'typecheck' : task) : CHECKS.find(([, pattern]) => pattern.test(text))?.[0];
+  const kind = kindOf(text);
   if (!kind) return null;
   // Quoting, interpolation and compound shell commands cannot prove which check returned.
   const simple = text.length <= 4096 && /^[\w ./=:@,%+\t-]+$/.test(text);

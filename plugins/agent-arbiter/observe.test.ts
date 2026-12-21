@@ -50,6 +50,30 @@ test('missing transcript produces explicit unknown coverage, no accusation', asy
   expect(JSON.stringify(w.events())).not.toContain('private answer')
 })
 
+test('the judge of a main turn sees the checks its redacted commands ran', async ($, on) => {
+  const w = world(on); const asked: any[] = []
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', (_$, e) => ({ result: { stdout: 'ok', stderr: '', interrupted: false, exitCode: e.command === 'npm test' ? 0 : 1 } }))
+  on('model.complete', (_$, e) => { asked.push(e); return { value: { isAnswered: true, text: JSON.stringify({
+    scores: { completeness: 4, verification: 4 }, findings: [], exemplar: { worthy: false, why: '' } }) } } })
+  await $.turn.start({ turnId: 'main-check', text: 'Fix it and run the tests.' })
+  await $.tool.call({ tool: 'Bash', command: 'npm test', tool_use_id: 'main-test-run' })
+  await $.tool.call({ tool: 'Bash', command: 'cd /fixture && npx tsc --noEmit | tail -3', tool_use_id: 'main-tsc-run' })
+  await $.tool.call({ tool: 'Bash', command: 'ls', tool_use_id: 'main-ls' })
+  await $.turn.complete({ turnId: 'main-check', isAborted: false, reason: 'answer', answer: 'Fixed; tests pass.',
+    durationMs: 10, usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-haiku-5-5' } })
+  for (let n = 0; n < 400 && !w.events().some(e => e.kind === 'judge.review'); n++) {
+    await $.command.run({ command: 'arbiter', args: 'help' })
+  }
+  expect(asked).toHaveLength(1)
+  const prompt: string = asked[0].prompt
+  expect(prompt).toContain('1. Bash npm [arguments redacted] — completed — check: test passed')
+  expect(prompt).toContain('2. Bash cd [arguments redacted] — completed — check: typecheck ran in a compound command, its own result not attributable')
+  expect(prompt).toContain('3. Bash ls [arguments redacted] — completed\n')
+  expect(JSON.stringify(w.events())).not.toContain('tsc --noEmit')
+})
+
 test('a main-only turn is reviewed with usage and appears in the desktop Agents pane', async ($, on) => {
   const w = world(on)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))

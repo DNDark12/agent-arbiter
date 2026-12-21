@@ -141,6 +141,13 @@ test('native lessons reach the next agent of the same type; the pane shows score
  const library=JSON.parse(w.files.get('/fixture-home/.claude/plugins/data/agent-arbiter/v1/library/lessons.json') || '[]')
  expect(library).toHaveLength(1)
  expect(library[0].id).toBe(lessonId)
+ // Writing it as a project rule shows the line and the file first, and only the confirmation writes it.
+ await ui.press({key:'promote:'+lessonId})
+ expect(await ui.find({type:'Text',text:'- Avoid: file.write secrets/** — stopped for: file.write on secrets/key'})).toBeDefined()
+ expect(await ui.find({type:'Text',text:/CLAUDE\.md/})).toBeDefined()
+ expect(w.files.has('/fixture/CLAUDE.md')).toBe(false)
+ await ui.press({key:'confirm-promote'})
+ expect(w.files.get('/fixture/CLAUDE.md')).toBe('## Agent Arbiter lessons\n\n- Avoid: file.write secrets/** — stopped for: file.write on secrets/key\n')
  await ui.press({key:'tab-settings'})
  await ui.press({key:'toggle-lessons'})
  expect(JSON.parse(w.files.get(path)!).lessons).toBe(false)

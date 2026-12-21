@@ -21,12 +21,12 @@ import { rememberBrief, rememberMainTurn, mainTurnId, noteActivity, judgeRun } f
 import { briefProfile } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
 import { beginActivity, beginWait, endActorActivity, recordOutputRate } from './notes.js';
-import { verificationCheck, verificationOutcome } from './history.js';
+import { checkKind, verificationCheck, verificationOutcome } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
 
 const offers = new Map();
-// Session id -> the main agent's lessons that session's conversation already holds.
+// Session id -> the main agent's lessons that session's conversation already holds ({ key, version }).
 const taughtMain = new Map();
 let failures = 0;
 let sequence = 0;
@@ -238,7 +238,9 @@ export const register = (on, options = {}) => {
       }
     }else if(armed())return {deny:'Agent Arbiter context unavailable.'};
     else if(!courtDisabled() && fallbackTool(e))return fallbackTool(e);
-    let check = null;
+    let check = null, outcome = null;
+    // The judge's view of a redacted command: which check it ran, read from its text.
+    const judgedCheck = ctx && e.tool === 'Bash' ? checkKind(e.command) : null;
     if (ctx && e.tool === 'Bash') {
       let cwd = ctx.root;
       try { cwd = await $.session.cwd() || cwd; } catch { /* Older engine or fixture. */ }
@@ -257,7 +259,7 @@ export const register = (on, options = {}) => {
       finish?.();
       if (settle) await settle();
       if (check && result?.deny === undefined) {
-        const outcome = verificationOutcome(check, result);
+        outcome = verificationOutcome(check, result);
         try {
           const previous = outcome === 'failed' && ctx.preferences.progressSounds ?
             (await readProjectShared($, ctx)).events.findLast(event => event.kind === 'progress.check' &&
@@ -269,7 +271,8 @@ export const register = (on, options = {}) => {
         void refreshStatus($, ctx);
       }
     }
-    if(ctx)noteActivity(ctx,actor,{tool:e.tool,target:data.file?.path ?? data.command,status:result.deny?'denied':result.isError?'error':'completed'},data.turnId);
+    if(ctx)noteActivity(ctx,actor,{tool:e.tool,target:data.file?.path ?? data.command,status:result.deny?'denied':result.isError?'error':'completed',
+      ...(judgedCheck?{check:check?.key?{kind:check.kind,outcome:outcome ?? 'unknown'}:{kind:judgedCheck,outcome:'unattributed'}}:{})},data.turnId);
     // A spawn the Arbiter moved to another model: say so to whoever started it.
     const spawnNote=e.tool_use_id && !result.deny?takeSpawnNote(e.tool_use_id):null;
     if(spawnNote)result={...result,context:[...(Array.isArray(result.context)?result.context:[]),spawnNote]};
@@ -310,10 +313,13 @@ export const register = (on, options = {}) => {
       ctx = await context($);
       lesson = await teachMain($, ctx, taughtMain.get(ctx.sessionId) ?? null);
     } catch { await warn($); }
-    if (!lesson) return next(e);
+    if (!lesson?.text) {
+      if (lesson?.sent) taughtMain.set(ctx.sessionId, lesson.sent);
+      return next(e);
+    }
     const result = await next({ ...e, context: [...(e.context ?? []), lesson.text] });
     if (!result.drop) {
-      taughtMain.set(ctx.sessionId, lesson.key);
+      taughtMain.set(ctx.sessionId, lesson.sent);
       try { await emit($, ctx, null, 'lessons.taught', `${boot}:${++sequence}`, { audience: 'main', lessons: lesson.lessons }); }
       catch { await warn($); }
     }

@@ -2,6 +2,10 @@ import { canonical, digest, publish, readLedger, cleanupParts, replay } from './
 const payloads = new Map();
 const inFlight = new Map();
 const projectCaches = new Map();
+// Records this process wrote, by kind: lets a reader skip a full scan when no
+// record that could change its answer was written since it last read.
+const written = new Map();
+export const writtenCount = kinds => kinds.reduce((total, kind) => total + (written.get(kind) ?? 0), 0);
 const FINAL = /^[a-f0-9]{64}\.json$/;
 const MONTH = /^\d{4}-\d{2}$/;
 
@@ -89,6 +93,7 @@ async function emitOne($, ctx, actor, kind, id, data) {
   const result = await publish($, `${ctx.dataRoot}/events/${ctx.projectId}/${month}`, event, ctx.signer);
   invalidateFinal(ctx, id);
   scans.clear();
+  written.set(kind, (written.get(kind) ?? 0) + 1);
   if (result === 'conflict') {
     // Another process may have published identical metadata with an earlier time.
     const path = `${ctx.dataRoot}/events/${ctx.projectId}/${month}/${id}.json`;
