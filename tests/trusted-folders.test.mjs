@@ -80,6 +80,8 @@ test('trusted folders are validated, kept unique and can be removed',async t=>{
  assert.throws(()=>trustFolder({},'relative/path',ctx),/folder/);
  assert.throws(()=>trustFolder({},'/opt',ctx),/folder/);
  assert.throws(()=>trustFolder({},ctx.configRoot,ctx),/folder/);
+ assert.throws(()=>trustFolder({},ctx.configRoot.toUpperCase(),ctx),/folder/,'a folder holding the config in another letter case is too broad');
+ assert.throws(()=>trustFolder({},FAKE.toUpperCase()+'/work',ctx),/folder/,'a folder holding the project in another letter case is too broad');
  let settings=trustFolder({},FAKE+'/work/notes/',ctx);
  settings=trustFolder(settings,FAKE+'/work/notes',ctx);
  assert.deepEqual(settings.trustedFolders,[FAKE+'/work/notes']);

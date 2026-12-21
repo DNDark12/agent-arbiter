@@ -25,7 +25,11 @@ function kindOf(text) {
 
 // Runners that start a check inside a container: the check is what follows them.
 // An option that takes a separate value (docker exec -u www-data) is not unwrapped.
-const CONTAINER = /^(?:docker(?:-compose| compose) (?:exec|run)|docker exec)(?: --?[\w-]+(?:=\S+)?)* [\w.-]+ /;
+// Each option can be read only one way (its name starts after the dashes with a
+// letter or digit), so an agent's long command cannot make the match backtrack.
+const CONTAINER = /^(?:docker(?:-compose| compose) (?:exec|run)|docker exec)(?: --?[A-Za-z0-9][\w-]*(?:=\S*)?)* [\w.-]+ /;
+// No check command is this long; longer parts are not read at all.
+const MAX_PART = 1024;
 const SAIL = /^(?:\.\/)?(?:vendor\/bin\/)?sail /;
 const ENV = /^(?:[A-Za-z_]\w*=\S* )+/;
 
@@ -34,6 +38,7 @@ const ENV = /^(?:[A-Za-z_]\w*=\S* )+/;
 export function checkKind(command) {
   if (typeof command !== 'string') return null;
   for (const part of command.split(/&&|\|\||[;|\n]/)) {
+    if (part.length > MAX_PART) continue;
     let text = part.trim().replace(/\s+/g, ' ').replace(ENV, '');
     if (SAIL.test(text)) {
       text = text.replace(SAIL, '');

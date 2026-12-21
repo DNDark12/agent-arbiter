@@ -41,6 +41,13 @@ test('the judge recognises a check inside a compound or container command', () =
   const { checkKind } = history;
   assert.equal(checkKind('cd /repo && npm test 2>&1 | tail -5'), 'test');
   assert.equal(checkKind('docker exec mycontainer CI=true npm test'), 'test', 'env after a container prefix');
+  // A long run of options that never finds its service must fail fast, not backtrack.
+  for (const option of [' --a=x', ' --a', ' -a-b']) {
+    const started = performance.now();
+    assert.equal(checkKind('docker exec' + option.repeat(160) + ' !'), null);
+    assert.ok(performance.now() - started < 200, `options ${option} fail in linear time`);
+  }
+  assert.equal(checkKind('npm test ' + 'x'.repeat(2000)), null, 'an overlong part is not read');
   assert.equal(checkKind('docker compose exec -T app php artisan test --filter Quote'), 'test');
   assert.equal(checkKind('./vendor/bin/sail test'), 'test');
   assert.equal(checkKind('sail artisan test'), 'test');

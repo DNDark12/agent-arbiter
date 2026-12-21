@@ -57,6 +57,8 @@ const normalizeCommand = value => value.trim().replace(/\s+/g, ' ');
 // for file.external there (Claude settings and Arbiter data stay protected).
 const MAX_TRUSTED = 50;
 const inside = (path, folder) => path === folder || path.startsWith(folder + '/');
+// Case and Unicode form folded, as most macOS and Windows file systems compare names.
+const fold = path => path.normalize('NFC').toLowerCase();
 function trustedFolderValue(value) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.length > 512 || /[\x00-\x1f\x7f]/.test(value)) throw new Error('Invalid trusted folder');
   const folder = normalizeTarget(value);
@@ -70,7 +72,7 @@ export function trustableFolder(value, ctx) {
   let folder;
   try { folder = trustedFolderValue(value); } catch { return null; }
   const holds = [ctx?.home, ctx?.configRoot, ctx?.projectRoot, ctx?.root].filter(path => typeof path === 'string' && path.startsWith('/'));
-  return holds.some(path => inside(path, folder)) ? null : folder;
+  return holds.some(path => inside(fold(path), fold(folder))) ? null : folder;
 }
 
 export function trustFolder(settings, value, ctx) {
