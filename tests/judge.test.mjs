@@ -56,6 +56,21 @@ test('a main-only session keeps per-turn usage and review evidence without a spa
  assert.equal(row.durationMs,1000);
 });
 
+test('the judge sees which checks the court recorded and how they ended, not only a redacted command',async t=>{
+ const {w,ctx}=await fresh(t);
+ judge.rememberMainTurn(ctx,{turnId:'main-c',text:'Fix it and run the tests.'});
+ judge.noteActivity(ctx,null,{tool:'Edit',target:'src/a.js',status:'completed'});
+ judge.noteActivity(ctx,null,{tool:'Bash',target:'npm [arguments redacted]',status:'completed',check:{kind:'test',outcome:'passed'}});
+ judge.noteActivity(ctx,null,{tool:'Bash',target:'cd [arguments redacted]',status:'error',check:{kind:'typecheck',outcome:'unattributed'}});
+ judge.noteActivity(ctx,null,{tool:'Bash',target:'ls [arguments redacted]',status:'completed',check:{kind:'deploy',outcome:'passed'}});
+ assert.ok(await judge.judgeRun(w.$,ctx,{turnId:'main-c',reason:'answer',answer:'Fixed; tests pass.',usage:{model:'claude-sonnet-5-5'}}));
+ const prompt=w.requests[0].prompt;
+ assert.match(prompt,/2\. Bash npm \[arguments redacted\] — completed — check: test passed/);
+ assert.match(prompt,/3\. Bash cd \[arguments redacted\] — error — check: typecheck ran in a compound command, its own result not attributable/);
+ assert.match(prompt,/4\. Bash ls \[arguments redacted\] — completed$/m,'an unknown check kind is not evidence');
+ assert.match(prompt,/A line marked check: is the court's own record/);
+});
+
 test('main-only interrupted turns and warnings stay visible without a quality grade',async t=>{
  const {w,ctx}=await fresh(t);
  await emit(w.$,ctx,null,'turn.complete','main-2',{turnId:'main-2',model:'claude-haiku-5-5',reason:'aborted',durationMs:20,usage:{}});

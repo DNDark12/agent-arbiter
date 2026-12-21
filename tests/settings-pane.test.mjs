@@ -69,7 +69,12 @@ test('pin is project-bound, reopens on Desktop and honors a manual close within 
  const close=p.hooks.find(([name])=>name==='ui.close').at(-1);
  const connect=async()=>attach(p.$,{surface:'desktop'},async()=>({clientId:'desktop'}));
  await connect();assert.equal(opens,0);
+ // Each control says what it does: the pin opens the panel later, the scope filters data, the status is the mode.
+ assert.equal(p.find('pin-project').props.label,'Pin: open this panel in new sessions');
+ assert.equal(p.find('panel-scope').props.label,'Showing');
+ assert.match(p.text(),/^Mode: Observe$/m);
  await p.press('pin-project');assert.equal((await loadProjectSettings(p.$,p.ctx)).panelPinned,true);
+ assert.equal(p.find('pin-project').props.label,'Unpin (opens in new sessions)');
  p.$.session.id=async()=> 'same-project-next-thread';
  await connect();desktopAttached.resolve();
  await paneRequested.promise;assert.equal(opens,1);
@@ -155,7 +160,7 @@ test('refresh is beside status and only shows ledger health inside Data; purge c
  assert.ok(p.find('panel-status').props.children.some(child=>child.props?.key==='refresh-rules'));
  await p.press('refresh-rules');assert.doesNotMatch(p.text(),/Events:/);
  await p.press('show-maintenance');await p.press('refresh-rules');assert.match(p.text(),/Events: 1/);
- assert.doesNotMatch(p.text(),/Mode:/);
+ assert.equal(p.text().match(/Mode:/g)?.length,1,'the mode appears once, as the header status, not again in Data');
  let scans=0;const list=p.$.fs.list;p.$.fs.list=async path=>{if(path.includes('/events/'))scans++;return list(path);};
  await p.draw();await p.draw();assert.equal(scans,0);
  p.$.ui.ask=async()=> 'Cancel';await p.press('purge-project');await p.press('confirm-purge-project');

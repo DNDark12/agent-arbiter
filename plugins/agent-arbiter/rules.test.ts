@@ -64,3 +64,15 @@ test('opening pane with corrupt preferences can recover without a prior cached c
  await ui.press({key:'confirm-reset'});expect(JSON.parse(w.files.get(await pref())!).rules).toEqual([])
  await ui.unmount()
 })
+
+test('the Rules tab lists trusted folders and removing one makes the gate ask again',async($,on)=>{
+ const w=world(on);const path=await pref();on('ui.open',()=>({value:{isPlaced:true}}))
+ w.files.set(path,JSON.stringify({trustedFolders:['/work/notes']}))
+ await $.command.run({command:'arbiter',args:'rules'});const ui=await mount($,'desktop')
+ await ui.press({key:'tab-rules'})
+ expect(await ui.find({type:'Text',text:'/work/notes'})).toBeDefined()
+ await ui.press({key:'untrust:/work/notes'})
+ expect(JSON.parse(w.files.get(path)!).trustedFolders).toBeUndefined()
+ expect(await ui.find({key:'untrust:/work/notes'})).toBeUndefined()
+ await ui.unmount()
+})

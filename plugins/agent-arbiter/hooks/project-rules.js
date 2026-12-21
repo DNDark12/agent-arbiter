@@ -53,6 +53,39 @@ function normalizeTarget(value) {
 
 const normalizeCommand = value => value.trim().replace(/\s+/g, ' ');
 
+// Folders outside the project the person trusts for writes: no question is asked
+// for file.external there (Claude settings and Arbiter data stay protected).
+const MAX_TRUSTED = 50;
+const inside = (path, folder) => path === folder || path.startsWith(folder + '/');
+// Case and Unicode form folded, as most macOS and Windows file systems compare names.
+const fold = path => path.normalize('NFC').toLowerCase();
+function trustedFolderValue(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.length > 512 || /[\x00-\x1f\x7f]/.test(value)) throw new Error('Invalid trusted folder');
+  const folder = normalizeTarget(value);
+  if (folder.split('/').filter(Boolean).length < 2) throw new Error('Trusted folder is too broad');
+  return folder;
+}
+
+// The folder in a form that can be trusted, or null when it is too broad: a
+// top-level folder, or one that holds the home, the Claude config or the project.
+export function trustableFolder(value, ctx) {
+  let folder;
+  try { folder = trustedFolderValue(value); } catch { return null; }
+  const holds = [ctx?.home, ctx?.configRoot, ctx?.projectRoot, ctx?.root].filter(path => typeof path === 'string' && path.startsWith('/'));
+  return holds.some(path => inside(fold(path), fold(folder))) ? null : folder;
+}
+
+export function trustFolder(settings, value, ctx) {
+  const current = validate(settings), folder = trustableFolder(value, ctx);
+  if (!folder) throw new Error('This folder is too broad to trust');
+  return validate({ ...current, trustedFolders: [...(current.trustedFolders ?? []), folder] });
+}
+
+export function untrustFolder(settings, folder) {
+  const current = validate(settings);
+  return validate({ ...current, trustedFolders: (current.trustedFolders ?? []).filter(item => item !== folder) });
+}
+
 function validate(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid project preferences');
   const mode = input.mode ?? 'enforce', hardened = input.hardened ?? false;
@@ -81,6 +114,9 @@ function validate(input) {
   if (!JUDGE_MODELS.includes(judgeModel)) throw new Error('Invalid judge model');
   if (!roles || typeof roles !== 'object' || Array.isArray(roles) || Object.keys(roles).length > MAX_RULES ||
       Object.entries(roles).some(([name, role]) => !/^[A-Za-z0-9:_. -]{1,128}$/.test(name) || !ROLES.includes(role))) throw new Error('Invalid agent role');
+  const trusted = input.trustedFolders ?? [];
+  if (!Array.isArray(trusted) || trusted.length > MAX_TRUSTED) throw new Error('Invalid trusted folder list');
+  const trustedFolders = [...new Set(trusted.map(trustedFolderValue))].sort();
   const display = {};
   for (const key of DISPLAY_SWITCHES) {
     if (input[key] === undefined) continue;
@@ -89,7 +125,7 @@ function validate(input) {
   }
   return { mode, hardened, disabledRules: [...new Set(disabledRules)], enabledRules: [...new Set(enabledRules)], rules: validated,
     lessons, judge, judgeModel, lessonExperiment, roles: Object.fromEntries(Object.entries(roles).sort(([left], [right]) => left < right ? -1 : 1)),
-    ...(input.panelPinned === true ? {panelPinned:true} : {}), ...display };
+    ...(input.panelPinned === true ? {panelPinned:true} : {}), ...(trustedFolders.length ? { trustedFolders } : {}), ...display };
 }
 
 export async function loadProjectSettings($, ctx) {
@@ -129,6 +165,17 @@ async function pause($, ms) {
 // two sessions changing rules at once never lose either change. The lock is a
 // hard link, created only if absent; a lock older than ten seconds is abandoned.
 async function editProjectSettings($, ctx, edit, recoverInvalid=false) {
+  return withProjectLock($, ctx, async () => {
+    let latest;
+    try{latest=await loadProjectSettings($,ctx);}
+    catch(error){if(!recoverInvalid || error.code!=='ARBITER_INVALID_PREFERENCES')throw error;latest=validate({});}
+    return await saveProjectSettings($,ctx,edit(latest));
+  });
+}
+
+// Run work under the project's lock: no other session changes its preferences,
+// or the project files Arbiter writes for the person, at the same time.
+export async function withProjectLock($, ctx, work) {
   const path = settingsPath(ctx), lock = `${path}.lock`, mine = `${lock}.${crypto.randomUUID()}`;
   await $.fs.write(mine, String(Date.now()));
   try {
@@ -140,12 +187,7 @@ async function editProjectSettings($, ctx, edit, recoverInvalid=false) {
       if (attempt >= LOCK_TRIES) throw new Error('Rules are being changed in another session; try again.');
       await pause($, 50);
     }
-    try {
-      let latest;
-      try{latest=await loadProjectSettings($,ctx);}
-      catch(error){if(!recoverInvalid || error.code!=='ARBITER_INVALID_PREFERENCES')throw error;latest=validate({});}
-      return await saveProjectSettings($,ctx,edit(latest));
-    }
+    try { return await work(); }
     finally { await $.process.run(['/bin/rm', '-f', lock]); }
   } finally { await $.process.run(['/bin/rm', '-f', mine]); }
 }

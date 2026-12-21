@@ -37,6 +37,28 @@ test('overlapping prompt intervals yield one wait duration and partial history i
   assert.equal(history.sessionMetrics(events).partial, false);
 });
 
+test('the judge recognises a check inside a compound or container command', () => {
+  const { checkKind } = history;
+  assert.equal(checkKind('cd /repo && npm test 2>&1 | tail -5'), 'test');
+  assert.equal(checkKind('docker exec mycontainer CI=true npm test'), 'test', 'env after a container prefix');
+  // A long run of options that never finds its service must fail fast, not backtrack.
+  for (const option of [' --a=x', ' --a', ' -a-b']) {
+    const started = performance.now();
+    assert.equal(checkKind('docker exec' + option.repeat(160) + ' !'), null);
+    assert.ok(performance.now() - started < 200, `options ${option} fail in linear time`);
+  }
+  assert.equal(checkKind('npm test ' + 'x'.repeat(2000)), null, 'an overlong part is not read');
+  assert.equal(checkKind('docker compose exec -T app php artisan test --filter Quote'), 'test');
+  assert.equal(checkKind('./vendor/bin/sail test'), 'test');
+  assert.equal(checkKind('sail artisan test'), 'test');
+  assert.equal(checkKind('sail npm run build'), 'build');
+  assert.equal(checkKind('FOO=1 npx tsc --noEmit; echo done'), 'typecheck');
+  assert.equal(checkKind('git status && ./vendor/bin/phpstan analyse'), 'lint');
+  assert.equal(checkKind('grep test file.txt'), null);
+  assert.equal(checkKind('echo npm test'), null);
+  assert.equal(checkKind(undefined), null);
+});
+
 test('a failed check is only resolved by a reported pass of the same check', async () => {
   const { verificationCheck, verificationHistory } = history;
   const first = await verificationCheck('npm test -- tests/a.test.mjs', 'checkout');

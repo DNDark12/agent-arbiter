@@ -141,12 +141,38 @@ test('native lessons reach the next agent of the same type; the pane shows score
  const library=JSON.parse(w.files.get('/fixture-home/.claude/plugins/data/agent-arbiter/v1/library/lessons.json') || '[]')
  expect(library).toHaveLength(1)
  expect(library[0].id).toBe(lessonId)
+ // Writing it as a project rule shows the line and the file first, and only the confirmation writes it.
+ await ui.press({key:'promote:'+lessonId})
+ expect(await ui.find({type:'Text',text:'- Avoid: file.write secrets/** — stopped for: file.write on secrets/key'})).toBeDefined()
+ expect(await ui.find({type:'Text',text:/CLAUDE\.md/})).toBeDefined()
+ expect(w.files.has('/fixture/CLAUDE.md')).toBe(false)
+ await ui.press({key:'confirm-promote'})
+ expect(w.files.get('/fixture/CLAUDE.md')).toBe('## Agent Arbiter lessons\n\n- Avoid: file.write secrets/** — stopped for: file.write on secrets/key\n')
  await ui.press({key:'tab-settings'})
  await ui.press({key:'toggle-lessons'})
  expect(JSON.parse(w.files.get(path)!).lessons).toBe(false)
  await spawn('l3')
  expect(spawns[2].prompt).toBe('Build it')
  await ui.unmount()
+})
+
+test('native main agent reads its lessons beside the first prompt, once, and they count as taught',async($,on)=>{
+ const w=world(on);const prompts:any[]=[]
+ w.files.set(await preferences(),secret('deny'))
+ on('tool.call',()=>({result:'ran'}))
+ on('prompt.submit',(_$,e)=>{prompts.push(e);return {text:e.text,context:e.context}})
+ await $.prompt.submit({text:'First task'})
+ expect(prompts[0].context).toBeUndefined()
+ expect((await $.tool.call({tool:'Write',tool_use_id:'mw',file_path:'/fixture/secrets/key',content:'x'})).deny).toBeDefined()
+ await $.prompt.submit({text:'Second task'})
+ expect(prompts[1].context).toHaveLength(1)
+ expect(prompts[1].context[0]).toContain('Agent Arbiter lessons for this session')
+ expect(prompts[1].context[0]).toContain('file.write secrets/** — stopped for: file.write on secrets/key')
+ await $.prompt.submit({text:'Third task'})
+ expect(prompts[2].context).toBeUndefined()
+ const taught=w.events().filter(e=>e.kind==='lessons.taught')
+ expect(taught).toHaveLength(1)
+ expect((await $.command.run({command:'arbiter',args:'lessons'})).text).toContain('taught 1×')
 })
 
 test('native judge reviews a finished run in the background; the pane confirms its finding',async($,on)=>{

@@ -38,7 +38,7 @@ Requires Claude Code 2.1.325 or later, on macOS or Linux.
 - **Gate.** Asks before force pushes, hard resets, recursive removals, database resets, dependency changes and writes outside the project, including commands wrapped in Docker, Sail, `bash -c` or `ssh`.
 - **Rules.** Switch built-in rules on or off and add your own by path or command pattern. A rule can ask, deny, or deny and detain.
 - **Discipline.** A warning for the main agent; a fine, then detention, for a subagent. A detained agent type restarts on another model.
-- **Scores and lessons.** Compare main agent turns and subagent runs by model, time, token usage and rule history in the project or across projects. Quality is grouped by role and difficulty with the number of scored reviews. New subagents can receive lessons from earlier violations.
+- **Scores and lessons.** Compare main agent turns and subagent runs by model, time, token usage and rule history in the project or across projects. Quality is grouped by role and difficulty with the number of scored reviews. New subagents, and the main agent at the start of each session, receive lessons from earlier violations and from judge findings you confirmed. A lesson can also be written, after a preview, as one line in the project's `AGENTS.md` (or `CLAUDE.md` when there is none) under `## Agent Arbiter lessons`.
 - **Judge.** Advisory reviews of main agent turns and subagent runs with recorded work evidence. A finding counts only when you confirm it.
 - **Band and notes.** The [progress band](#progress-band) above the prompt shows items waiting for you and work in progress. **Open** takes you to the relevant panel, and a toast says when something new arrives. Under each tool call Arbiter stopped to check, a short note names the rule and its outcome. The desktop app's right-click menu opens the panel too.
 - **Role icons.** Each agent role has a pixel icon that idles with a small bob and blink, held still when your system asks for reduced motion; a detained agent stands behind bars. Scores, quality and clean runs are drawn as bars against their known totals.
@@ -57,7 +57,7 @@ Open **`/arbiter`** to see the Inbox.
 | **Violations** | Filter and inspect violations; release one or all with a reason and confirmation |
 | **Agents** | Project/all-project scores, project role overrides, lessons/shared library, and judge decisions |
 
-Use **This thread** or **This project** to filter activity. On Claude Desktop, **Pin project** opens Arbiter when a thread in that project connects. Closing the pane dismisses it for the current session.
+Use **This thread** or **This project** to filter activity. On Claude Desktop, **Pin: open this panel in new sessions** opens Arbiter when a thread in that project connects. The status beside the refresh button shows the project's mode, such as **Mode: Enforce**. Closing the pane dismisses it for the current session.
 
 Global enable and language apply across projects on this computer. Mode, rules, judge, lessons and roles are saved per project. The pane shows when a global disable makes a project's rules inactive.
 
@@ -89,7 +89,7 @@ Every project starts with one standard set that fits any language. Each rule ask
 | Publish a package or deploy | `npm publish`, `cargo publish`, `twine upload`, `docker push`, `gh release create`, `terraform apply`, `kubectl apply`, `helm upgrade`, `vercel --prod`, `fly deploy`, `wrangler deploy` |
 | Run code downloaded from the internet | `curl … \| sh`, `wget -O- … \| bash`, `curl … \| python3` |
 | Run commands as administrator | `sudo`, `doas` |
-| Write outside the project | writes outside the project and its git worktrees, except temporary folders and `/dev/null` |
+| Write outside the project | writes outside the project and its git worktrees, except temporary folders, `/dev/null`, this project's own Claude memory folder and folders you chose to always allow (their `.claude` and `.git` folders still ask; the list is in the Rules tab) |
 | Change Claude settings or agent definitions | `.claude/settings*.json`, agent definitions |
 | Change Agent Arbiter data or code | always denied |
 | Commit, Push, Run database migrations or seeders | off until you switch them on |

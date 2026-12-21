@@ -1,5 +1,5 @@
 import { observationContext } from './context.js';
-import { ACTIONS, EFFECTS, JUDGE_MODELS, loadProjectSettings, updateProjectSettings, listRules, toggleBuiltin, createUserRule, updateUserRule, deleteUserRule } from './project-rules.js';
+import { ACTIONS, EFFECTS, JUDGE_MODELS, loadProjectSettings, updateProjectSettings, listRules, toggleBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
 import { disciplineState, docket, releaseViolations } from './discipline.js';
 import { t, ruleLabel, actionLabel, currentLanguage } from './i18n.js';
 import { checkFinding, translateTexts, translated } from './review-assist.js';
@@ -11,7 +11,7 @@ import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
 import { progressGraph, progressItems, progressTitle } from './progress-view.js';
 import { readProjectShared } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
-import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
+import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults,promotionFile,promotionLine,promoteLesson,PROMOTED_HEADING} from './lessons.js';
 import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
@@ -85,6 +85,13 @@ async function confirmAction($,ctx){
       if(lesson.text!==confirmation.lesson.text || lesson.role!==confirmation.lesson.role)throw new Error(t('settings.changed'));
       const added=await shareLessons($,ctx,[lesson]);return t(added.length?'pane.shared':'pane.sharedAlready');
     }
+    if(confirmation.type==='promote'){
+      const lesson=(await projectLessons($,ctx,await loadProjectSettings($,ctx))).find(lesson=>lesson.id===confirmation.lesson.id);
+      if(!lesson)throw new Error(t('cmd.lessonNone'));
+      if(lesson.text!==confirmation.lesson.text || lesson.kind!==confirmation.lesson.kind)throw new Error(t('settings.changed'));
+      if(await promotionFile($,ctx)!==ctx.projectRoot.replace(/\/+$/,'')+'/'+confirmation.file)throw new Error(t('settings.changed'));
+      const result=await promoteLesson($,ctx,lesson);return t(result.added?'pane.promoted':'pane.promotedAlready',{file:result.file});
+    }
     if(confirmation.type==='unshare'){const removed=await unshareLessons($,ctx,confirmation.lesson.id);return t('cmd.unshared',{count:removed.length});}
     if(confirmation.type==='quarantine'){
       const result=await quarantineProject($,ctx);return t('settings.quarantined',{count:result.paths.length,conflicts:result.conflicts.length});
@@ -107,8 +114,9 @@ function confirmationView($,h,ctx,state){
   const label=c.type==='reset'?'pane.confirm.reset':c.type==='delete'?'pane.confirm.delete':
     c.type==='release-all' && state.scope==='thread'?'settings.confirm.release-thread':'settings.confirm.'+c.type;
   return h.Box({flexDirection:'column',gap:1,children:[
-    h.Text({children:t(label,{rule:c.rule?ruleLabel(c.rule):'',count:c.count || 1,days:RETENTION_DAYS,name:ctx.projectRoot.split('/').at(-1)})}),
-    ...(c.lesson?[h.Text({children:c.lesson.text})]:[]),
+    h.Text({children:t(label,{rule:c.rule?ruleLabel(c.rule):'',count:c.count || 1,days:RETENTION_DAYS,name:ctx.projectRoot.split('/').at(-1),file:c.file || ''})}),
+    ...(c.lesson && c.type!=='promote'?[h.Text({children:c.lesson.text})]:[]),
+    ...(c.type==='promote'?[h.Box({mono:true,flexDirection:'column',children:[h.Text({children:PROMOTED_HEADING}),h.Text({children:promotionLine(c.lesson)})]})]:[]),
     ...(['release','release-all'].includes(c.type)?[h.Input({key:'release-reason',label:t('settings.reason'),value:c.reason || '',onInput:value=>{c.reason=value;},onSubmit:value=>{c.reason=value;}})]:[]),
     h.Box({flexDirection:'row',gap:1,children:[
       h.Button({key:'confirm-'+c.type,label:t('pane.confirm.yes'),onPress:()=>confirmAction($,ctx)}),
@@ -163,7 +171,21 @@ function rulesView($,h,ctx,state,settings){
     ]})),
     ...(visible.length?[]:[h.Text({dimColor:true,children:t('pane.empty')})]),
     ...controls,
+    ...trustedView($,h,ctx,state,settings),
   ]});
+}
+// Folders the person trusted from an approval: removing one makes the gate ask again.
+function trustedView($,h,ctx,state,settings){
+  const folders=settings.trustedFolders ?? [];
+  if(!folders.length || state.search || !['all','file'].includes(state.group))return [];
+  return [h.Box({flexDirection:'column',gap:1,children:[
+    h.Text({bold:true,children:t('pane.trustedHead')}),
+    h.Text({dimColor:true,children:t('pane.trustedHint')}),
+    ...folders.map(folder=>h.Box({key:'trusted:'+folder,flexDirection:'row',gap:1,alignItems:'center',children:[
+      h.Box({flexGrow:1,flexShrink:1,minWidth:0,children:[h.Text({children:folder})]}),
+      iconButton(h,'untrust:'+folder,'🗑︎',()=>mutate($,ctx,latest=>untrustFolder(latest,folder))),
+    ]})),
+  ]})];
 }
 // The ledger-backed views refresh on entry, an explicit refresh or a successful
 // action. Search/filters and input redraws reuse the same snapshot.
@@ -395,7 +417,12 @@ async function lessonsView($,h,ctx,state,settings,data){
         h.Text({bold:true,children:`${lesson.agentName} · ${lesson.role}`}),h.Text({children:lesson.text}),
         ...(!library?[h.Text({dimColor:true,children:t('settings.lessonStats',{count:lesson.count,taught:effect.taught,repeats:effect.repeatsAfter})})]:[]),
         ...(library?[h.Button({key:'unshare:'+lesson.id,label:t('settings.unshare'),onPress:()=>askConfirmation($,state,'unshare',{lesson})})]:
-          shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
+          [h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
+            ...(shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
+            h.Button({key:'promote:'+lesson.id,label:t('pane.promote'),onPress:async()=>{
+              try{askConfirmation($,state,'promote',{lesson,file:(await promotionFile($,ctx)).split('/').at(-1)});}catch(error){change($,state,{message:errorText(error)});}
+            }}),
+          ]})]),
       ]});
     }):[h.Text({dimColor:true,children:t(library?'cmd.libraryNone':'pane.lessonsNone')})]),...controls,
   ]});
@@ -707,12 +734,12 @@ export function registerRulesPane(on,failures=()=>0){
       h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,justifyContent:'space-between',children:[
         h.Text({bold:true,children:ctx.projectRoot.split('/').filter(Boolean).at(-1) || '/'}),
         h.Box({key:'panel-status',flexDirection:'row',alignItems:'center',gap:1,children:[
-          h.Text({dimColor:true,children:!masterIsEnabled()?t('settings.disabledGlobally'):settings?t('pane.modeLabel.'+settings.mode):t('pane.unavailable')}),
+          h.Text({dimColor:true,children:!masterIsEnabled()?t('settings.disabledGlobally'):settings?t('panel.modeStatus',{mode:t('pane.modeLabel.'+settings.mode)}):t('pane.unavailable')}),
           iconButton(h,'refresh-rules','↻',()=>refreshPane($,ctx,state,failures)),
         ]}),
       ]}),
       ...(settings && !state.confirm && !state.editor && (showScope || e.surface==='desktop')?[h.Box({flexDirection:'row',alignItems:'center',flexWrap:'wrap',gap:1,children:[
-        ...(showScope?[h.Select({key:'panel-scope',value:state.scope,options:['thread','project'].map(value=>({value,label:t('panel.scope.'+value)})),
+        ...(showScope?[h.Select({key:'panel-scope',label:t('panel.scopeLabel'),value:state.scope,options:['thread','project'].map(value=>({value,label:t('panel.scope.'+value)})),
           onSelect:value=>{if(!state.pending && !state.autoRun)change($,state,{scope:value,data:null,pages:{},scoreScope:'project',historySession:null,detail:null,message:'',autoResult:null,translationMessage:null});}})]:[]),
         ...(e.surface==='desktop'?[h.Button({key:'pin-project',label:t(settings.panelPinned?'panel.unpin':'panel.pin'),plain:true,
           onPress:()=>mutate($,ctx,latest=>({...latest,panelPinned:!latest.panelPinned}))})]:[]),
