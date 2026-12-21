@@ -8,7 +8,7 @@ import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, PULSE_MS } from './status.js';
 import { currentActivity, decisionNote, outputRate, pendingWaits, sessionAsks } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
-import { COLORS, RUN_COLORS, agentStripSvg, fraction, pillTrackSvg, pillWidth, roleIcon, svgOf } from './visuals.js';
+import { COLORS, FOOTER_ICON_PX, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, svgOf } from './visuals.js';
 import { durationText } from './history.js';
 import { checklistTaskRows, runState } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
@@ -326,10 +326,13 @@ export function registerBand(on) {
     if (!count && rate === null) return below;
     const h = $.ui.resolve(e);
     const color = snapshot?.detained ? COLORS.jail : COLORS.review;
-    const label = (snapshot?.detained ? '⛓ ' : '⚖ ') + count;
+    const Svg = svgOf(h, e.surface), kind = snapshot?.detained ? 'chain' : 'scales';
+    const mark = Svg ? [Svg({ key: 'arbiter-footer-icon', source: footerIconSvg(kind, color), alt: kind === 'chain' ? '⛓' : '⚖',
+      width: FOOTER_ICON_PX, height: FOOTER_ICON_PX })] : [];
+    const label = Svg ? String(count) : (snapshot?.detained ? '⛓ ' : '⚖ ') + count;
     return h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, children: [
       ...(count ? [h.Button({ key: 'arbiter-footer', plain: true, label: t('menu.waiting', { count }), onPress: () => void openAtWaiting($),
-        children: [h.Text({ color, children: label })] })] : []),
+        children: [h.Box({ flexDirection: 'row', alignItems: 'center', gap: 'xs', children: [...mark, h.Text({ color, children: label })] })] })] : []),
       ...(rate === null ? [] : [h.Text({ key: 'arbiter-speed', dimColor: true, children: t('progress.rate', { rate: Math.round(rate) }) })]),
       ...(below ? [below] : []),
     ] });

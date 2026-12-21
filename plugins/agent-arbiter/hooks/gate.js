@@ -217,7 +217,13 @@ function trustedFolders(ctx,settings){
 // Windows file systems usually do, so .Claude is the same folder as .claude.
 const RUNS_CODE=/\/\.(?:claude|git)(?:\/|$)/i;
 const covers=(folder,path)=>within(path,folder) && !RUNS_CODE.test(path.slice(folder.length));
-const untrusted=(actions,folders)=>actions.filter(item=>item.action!=='file.external' || !folders.some(folder=>covers(folder,item.target)));
+// Trust waives only the built-in question for a write outside the project: a
+// custom rule on the same path still denies, detains or asks.
+const trustWaiver=(ctx,settings)=>{
+  const folders=trustedFolders(ctx,settings);
+  return (rule,action)=>rule.source==='builtin' && rule.id==='file.external' && action.action==='file.external' &&
+    folders.some(folder=>covers(folder,action.target));
+};
 
 // The folder "always allow" would trust for this write: the file's own folder,
 // never a wider one an agent could suggest by planting a marker such as .git above
@@ -266,12 +272,10 @@ async function enforceDefault($,ctx,event,state,requestId){
       return block('this agent is detained after breaking project rules. Every tool call is refused. Send one short final report to the lead.');
     }
   }
-  let actions=await defaultActions($,ctx,event);
+  const actions=await defaultActions($,ctx,event);
   if(!actions.length)return null;
   const settings=await loadProjectSettings($,ctx);
-  actions=untrusted(actions,trustedFolders(ctx,settings));
-  if(!actions.length)return null;
-  const decision=matchRules(actions,settings);
+  const decision=matchRules(actions,settings,trustWaiver(ctx,settings));
   if(decision.effect==='allow')return null;
   const keys=await actionKeys(decision.matched);
   const receipt={effect:decision.effect,ruleIds:decision.rules.map(r=>r.id),detail:describe(decision.matched),quietDetail:describe(decision.matched,true),actionKeys:keys};
@@ -309,9 +313,9 @@ async function enforceDefault($,ctx,event,state,requestId){
   }
   const current=await currentEnforcement($,ctx);
   const freshSettings=await loadProjectSettings($,ctx);
-  const freshActions=untrusted(await defaultActions($,ctx,event),trustedFolders(ctx,freshSettings));
+  const freshActions=await defaultActions($,ctx,event);
   if(canonical(freshActions)!==canonical(actions))return block('action target changed while approval was pending; retry.');
-  const fresh=matchRules(freshActions,freshSettings);
+  const fresh=matchRules(freshActions,freshSettings,trustWaiver(ctx,freshSettings));
   if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny'))return block('rule or mode changed while approval was pending; retry.');
   if(actor && current.mode==='enforce' && runRecord(await disciplineState($,ctx),ctx.sessionId,actor).detained)return block('agent detained while approval was pending.');
   if(answer===labels.session){

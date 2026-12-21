@@ -89,8 +89,7 @@ async function confirmAction($,ctx){
       const lesson=(await projectLessons($,ctx,await loadProjectSettings($,ctx))).find(lesson=>lesson.id===confirmation.lesson.id);
       if(!lesson)throw new Error(t('cmd.lessonNone'));
       if(lesson.text!==confirmation.lesson.text || lesson.kind!==confirmation.lesson.kind)throw new Error(t('settings.changed'));
-      if(await promotionFile($,ctx)!==ctx.projectRoot.replace(/\/+$/,'')+'/'+confirmation.file)throw new Error(t('settings.changed'));
-      const result=await promoteLesson($,ctx,lesson);return t(result.added?'pane.promoted':'pane.promotedAlready',{file:result.file});
+      const result=await promoteLesson($,ctx,lesson,confirmation.target);return t(result.added?'pane.promoted':'pane.promotedAlready',{file:result.file});
     }
     if(confirmation.type==='unshare'){const removed=await unshareLessons($,ctx,confirmation.lesson.id);return t('cmd.unshared',{count:removed.length});}
     if(confirmation.type==='quarantine'){
@@ -420,7 +419,10 @@ async function lessonsView($,h,ctx,state,settings,data){
           [h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
             ...(shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
             h.Button({key:'promote:'+lesson.id,label:t('pane.promote'),onPress:async()=>{
-              try{askConfirmation($,state,'promote',{lesson,file:(await promotionFile($,ctx)).split('/').at(-1)});}catch(error){change($,state,{message:errorText(error)});}
+              try{
+                const target=await promotionFile($,ctx);
+                askConfirmation($,state,'promote',{lesson,target,file:target.slice(ctx.projectRoot.replace(/\/+$/,'').length+1)});
+              }catch(error){change($,state,{message:errorText(error)});}
             }}),
           ]})]),
       ]});

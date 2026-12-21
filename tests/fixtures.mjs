@@ -7,9 +7,16 @@ import { handleCourt } from '../plugins/agent-arbiter/hooks/controls.js';
 const exec=promisify(execFile);
 export async function world(t) {
  const root=await fs.mkdtemp(join(tmpdir(),'court-phase2-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
- const stat=async p=>{const s=await fs.lstat(p);return {kind:s.isDirectory()?'dir':'file',isLink:s.isSymbolicLink(),realPath:await fs.realpath(p),mtimeMs:s.mtimeMs}};
+ // version: as the engine gives it, from the name's own size and times.
+ const versionOf=async p=>{try{const s=await fs.lstat(p,{bigint:true});return Number(s.mtimeNs%(2n**40n))*1000+Number(s.size%1000n)+1}catch(e){if(e.code==='ENOENT')return 0;throw e}};
+ const stat=async p=>{const s=await fs.lstat(p);return {kind:s.isDirectory()?'dir':'file',isLink:s.isSymbolicLink(),realPath:await fs.realpath(p),mtimeMs:s.mtimeMs,version:await versionOf(p)}};
  const $={plugin:{root},clock:{sleep:ms=>new Promise(resolve=>setTimeout(resolve,ms))},settings:{read:async()=>({})},tool:{list:async()=>[]},session:{root:async()=>root,id:async()=>'s',repo:async()=>null,surfaces:async()=>['terminal']},env:{get:async k=>k==='CLAUDE_CONFIG_DIR'?root:undefined},ui:{ask:async()=> 'Allow'},fs:{
-  stat, read:p=>fs.readFile(p,'utf8'),write:async(p,s)=>{await fs.mkdir(dirname(p),{recursive:true});await fs.writeFile(p,s)},
+  stat, read:p=>fs.readFile(p,'utf8'),write:async(p,s,options)=>{await fs.mkdir(dirname(p),{recursive:true});
+   if(options?.ifVersion===undefined){await fs.writeFile(p,s);return;}
+   if((await fs.lstat(p).then(x=>x.isSymbolicLink(),()=>false)))throw new Error('a link is not followed');
+   const version=await versionOf(p);
+   if(version!==options.ifVersion)return {isSet:false,version};
+   await fs.writeFile(p,s);return {isSet:true,version:await versionOf(p)}},
   exists:async p=>{try{await fs.lstat(p);return true}catch(e){if(e.code==='ENOENT')return false;throw e}},
   list:async p=>Promise.all((await fs.readdir(p)).map(async name=>({name,...await stat(join(p,name))})))},
   process:{run:async argv=>{try{return {exitCode:0,...await exec(argv[0],argv.slice(1))}}catch(e){if(typeof e.code!=='number')throw e;return{exitCode:e.code}}}}};

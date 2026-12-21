@@ -69,7 +69,7 @@ test('the judge of a main turn sees the checks its redacted commands ran', async
   expect(asked).toHaveLength(1)
   const prompt: string = asked[0].prompt
   expect(prompt).toContain('1. Bash npm [arguments redacted] — completed — check: test passed')
-  expect(prompt).toContain('2. Bash cd [arguments redacted] — completed — check: typecheck ran in a compound command, its own result not attributable')
+  expect(prompt).toContain('2. Bash cd [arguments redacted] — completed — check: typecheck inside a compound command; whether it ran and how it ended are not known')
   expect(prompt).toContain('3. Bash ls [arguments redacted] — completed\n')
   expect(JSON.stringify(w.events())).not.toContain('tsc --noEmit')
 })

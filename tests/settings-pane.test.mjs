@@ -232,6 +232,22 @@ test('lessons can be shared and withdrawn in the pane, while review decisions ke
  assert.equal(event.data.source.origin,'ui');assert.equal(event.data.decision,'confirmed');
 });
 
+test('Promote previews the instruction file that will be written and rejects a stale preview',async t=>{
+ const p=await pane(t,'citizens');
+ await recordViolation(p.$,p.ctx,{tool_use_id:'promotion'},{ruleIds:['git.push'],reason:'fixture'});
+ await fs.writeFile(p.root+'/rules.md','# Actual instructions\n');
+ await fs.symlink('rules.md',p.root+'/AGENTS.md');
+ await p.select('agent-section','lessons');
+ await p.press(p.first('promote:'));
+ assert.match(p.text(),/Add this line to rules\.md/);
+ await fs.unlink(p.root+'/AGENTS.md');
+ await fs.writeFile(p.root+'/AGENTS.md','# Replacement instructions\n');
+ await p.press('confirm-promote');
+ assert.match(p.text(),/changed while confirming/);
+ assert.equal(await fs.readFile(p.root+'/AGENTS.md','utf8'),'# Replacement instructions\n');
+ assert.equal(await fs.readFile(p.root+'/rules.md','utf8'),'# Actual instructions\n');
+});
+
 test('a stale callback cannot change another project and a failed save preserves the prior mode',async t=>{
  const p=await pane(t),select=p.find('court-mode').props.onSelect;
  const root=p.$.session.root;p.$.session.root=async()=>p.root+'/another';await select('enforce');p.$.session.root=root;

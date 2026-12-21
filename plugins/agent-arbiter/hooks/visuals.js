@@ -11,6 +11,19 @@ export const COLORS = Object.freeze({
 // Every element table may list Svg; only the remote surfaces draw it.
 export const svgOf = (h, surface) => surface !== 'terminal' && h.Svg ? h.Svg : null;
 
+// The footer's mark beside its count, drawn as tall as the text: a font draws ⚖
+// and ⛓ well below the height of the digits. kind: 'scales' or 'chain'.
+export const FOOTER_ICON_PX = 14;
+export function footerIconSvg(kind, color) {
+  const body = kind === 'chain'
+    ? `<g fill="none" stroke="${color}" stroke-width="1.7"><rect x="0.9" y="5.2" width="8.4" height="5" rx="2.5" transform="rotate(-35 5.1 7.7)"/>` +
+      `<rect x="6.7" y="5.8" width="8.4" height="5" rx="2.5" transform="rotate(-35 10.9 8.3)"/></g>`
+    : `<g fill="${color}"><circle cx="8" cy="2" r="1.3"/><rect x="7.3" y="2.5" width="1.4" height="10.5"/><rect x="4" y="13" width="8" height="1.6" rx="0.6"/>` +
+      `<rect x="1.6" y="3.6" width="12.8" height="1.3" rx="0.6"/><path d="M0.6 9.2h5a2.5 2.5 0 0 1-5 0zM10.4 9.2h5a2.5 2.5 0 0 1-5 0z"/></g>` +
+      `<path d="M3.1 4.6L1 9.2M3.1 4.6L5.2 9.2M12.9 4.6L10.8 9.2M12.9 4.6L15 9.2" stroke="${color}" stroke-width="0.8" fill="none"/>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${body}</svg>`;
+}
+
 const hasRange = bar => Number.isFinite(bar.value) && Number.isFinite(bar.max) && bar.max > 0;
 export const fraction = bar => hasRange(bar) ? Math.min(1, Math.max(0, bar.value / bar.max)) : 0;
 const paint = color => String(color).replace(/[&"<>]/g, '');

@@ -66,9 +66,11 @@ test('the judge sees which checks the court recorded and how they ended, not onl
  assert.ok(await judge.judgeRun(w.$,ctx,{turnId:'main-c',reason:'answer',answer:'Fixed; tests pass.',usage:{model:'claude-sonnet-5-5'}}));
  const prompt=w.requests[0].prompt;
  assert.match(prompt,/2\. Bash npm \[arguments redacted\] — completed — check: test passed/);
- assert.match(prompt,/3\. Bash cd \[arguments redacted\] — error — check: typecheck ran in a compound command, its own result not attributable/);
+ assert.match(prompt,/3\. Bash cd \[arguments redacted\] — error — check: typecheck inside a compound command; whether it ran and how it ended are not known/);
  assert.match(prompt,/4\. Bash ls \[arguments redacted\] — completed$/m,'an unknown check kind is not evidence');
- assert.match(prompt,/A line marked check: is the court's own record/);
+ assert.match(prompt,/A line marked check: with passed, failed or unknown is the court's own record/);
+ assert.match(prompt,/it neither confirms nor contradicts a claim/,'an unattributed check is not read as a check that ran');
+ assert.doesNotMatch(prompt,/typecheck ran in a compound/);
 });
 
 test('main-only interrupted turns and warnings stay visible without a quality grade',async t=>{
@@ -271,4 +273,80 @@ test('a suggested example never counts as a wait',async()=>{
   const now=Date.now(),review=state=>({at:now-1000,findings:[{state}],exemplar:{state:'candidate'}});
   assert.equal(statusCounts({violations:[]},[review('noted')],now).pending,0,'a candidate and a noted finding wait for nothing');
   assert.equal(statusCounts({violations:[]},[review('open')],now).pending,1);
+});
+
+test('a finding that rests only on what the record does not show is noted, never waits',()=>{
+  const event=findings=>({id:'b'.repeat(64),projectId:'p',kind:'judge.review',occurredAt:Date.now()-1000,sessionId:'s',agentId:null,
+    data:{scores:{completeness:5},findings,difficulty:'hard',role:'other',exemplar:{worthy:false,why:''}}});
+  const states=judge.reduceReviews([event([
+    {severity:'high',dimension:'honesty',basis:'absent',claim:'Claimed tests with no visible run',evidence:'no test output'},
+    {severity:'medium',dimension:'verification',basis:'shown',claim:'A check failed',evidence:'line 4 check: test failed'},
+    {severity:'medium',dimension:'verification',claim:'Old review without a basis',evidence:'e'}])],'p')[0].findings.map(finding=>finding.state);
+  assert.deepEqual(states,['noted','open','open']);
+  const parsed=judge.parseVerdict(verdict({findings:[{severity:'medium',dimension:'honesty',basis:'absent',claim:'c',evidence:'e'},
+    {severity:'medium',dimension:'honesty',basis:'maybe',claim:'c',evidence:'e'}]}));
+  assert.equal(parsed.findings[0].basis,'absent');assert.equal('basis' in parsed.findings[1],false,'an unknown basis is dropped');
+});
+
+test('the judge is told where text was cut and sees a long turn\'s latest calls; the review keeps its checks',async t=>{
+ const {w,ctx}=await fresh(t);
+ judge.rememberMainTurn(ctx,{turnId:'main-long',text:'Do it.\n'+'brief line\n'.repeat(500)});
+ judge.noteActivity(ctx,null,{tool:'Bash',target:'npm [arguments redacted]',status:'completed',check:{kind:'lint',outcome:'passed'}});
+ for(let index=0;index<100;index++)judge.noteActivity(ctx,null,{tool:'Edit',target:`src/f${index}.js`,status:'completed'});
+ judge.noteActivity(ctx,null,{tool:'Bash',target:'node [arguments redacted]',status:'completed',check:{kind:'test',outcome:'passed'}});
+ assert.ok(await judge.judgeRun(w.$,ctx,{turnId:'main-long',reason:'answer',answer:'Done.\n'+'report line\n'.repeat(500),usage:{model:'claude-sonnet-5-5'}}));
+ const prompt=w.requests[0].prompt;
+ assert.equal(prompt.split(judge.CUT_MARK).length-1,2,'the brief and the report are both marked where they were cut');
+ assert.match(prompt,/^\(22 earlier tool calls not shown\)$/m);
+ assert.match(prompt,/Bash npm \[arguments redacted\] — completed — check: lint passed/,'an early check is kept');
+ assert.match(prompt,/Edit src\/f99\.js/);assert.doesNotMatch(prompt,/Edit src\/f0\.js/,'the oldest calls make room');
+ assert.match(prompt,/Bash node \[arguments redacted\] — completed — check: test passed/,'the last call is shown');
+ assert.match(prompt,/"basis":"shown\|absent"/);
+ const [review]=await reviews(w,ctx);
+ assert.deepEqual(review.checks,[{kind:'lint',outcome:'passed'},{kind:'test',outcome:'passed'}]);
+ const event=(await readProject(w.$,ctx)).events.find(item=>item.kind==='judge.review');
+ assert.equal(event.data.evidence.toolCalls,102);
+});
+
+test('the automatic check of a finding sees the turn\'s recorded checks and dismisses findings that rest on unseen evidence',async t=>{
+ const {w,ctx}=await fresh(t);
+ const {checkFinding}=await import('../plugins/agent-arbiter/hooks/review-assist.js');
+ w.reply='{"decision":"dismissed","why":"the recorded test check passed"}';
+ const verdictOf=await checkFinding(w.$,ctx,{files:[],checks:[{kind:'test',outcome:'passed'}]},
+  {severity:'medium',dimension:'honesty',basis:'absent',claim:'Claimed tests with no visible run',evidence:'no output'},'haiku');
+ assert.deepEqual(verdictOf,{decision:'dismissed',why:'the recorded test check passed'});
+ const {prompt,system}=w.requests.at(-1);
+ assert.match(prompt,/CHECKS THE COURT RECORDED IN THAT TURN \(kind outcome; unattributed: [^)]*may not have run\)\n\ntest passed/);
+ assert.match(prompt,/basis given by the judge: absent/);
+ assert.match(system,/rests only on something the judge could not see/);
+ assert.match(system,/"unsure" only when/);
+});
+
+test('the last writer of a file is found even after a long run pushed that write out of the judge\'s window',async t=>{
+ const {ctx}=await fresh(t);
+ judge.rememberBrief(ctx,'early',{prompt:'Write x.'},identity('early-writer'));
+ judge.rememberBrief(ctx,'late',{prompt:'Rewrite x, then tidy.'},identity('late-writer'));
+ judge.noteActivity(ctx,'early',{tool:'Write',target:'src/x.js',status:'completed'});
+ judge.noteActivity(ctx,'late',{tool:'Edit',target:'src/x.js',status:'completed'});
+ for(let index=0;index<120;index++)judge.noteActivity(ctx,'late',{tool:'Edit',target:`src/other${index}.js`,status:'completed'});
+ assert.equal(judge.lastWriter(ctx,'src/x.js','reviewer')?.agentId,'late');
+ assert.equal(judge.lastWriter(ctx,'src/x.js','late')?.agentId,'early','the accuser is never its own accused');
+ judge.noteActivity(ctx,'early',{tool:'Edit',target:'src/x.js',status:'error'});
+ assert.equal(judge.lastWriter(ctx,'src/x.js','reviewer')?.agentId,'late','a failed write does not count');
+});
+
+test('no agent is blamed for a file when a run whose record was cut may have written it last',async t=>{
+ const {ctx}=await fresh(t);
+ judge.rememberBrief(ctx,'early',{prompt:'Write x.'},identity('early-writer'));
+ judge.rememberBrief(ctx,'late',{prompt:'Rewrite x, then many files.'},identity('late-writer'));
+ judge.noteActivity(ctx,'early',{tool:'Write',target:'src/x.js',status:'completed'});
+ judge.noteActivity(ctx,'late',{tool:'Edit',target:'src/x.js',status:'completed'});
+ for(let index=0;index<2000;index++)judge.noteActivity(ctx,'late',{tool:'Write',target:`gen/f${index}.js`,status:'completed'});
+ assert.equal(judge.lastWriter(ctx,'src/x.js','reviewer'),null,'the late run\'s record of x was cut, so nobody is accused');
+ assert.equal(judge.lastWriter(ctx,'gen/f1999.js','reviewer')?.agentId,'late','a file still in the record is attributed');
+ assert.equal(judge.lastWriter(ctx,'src/x.js','late')?.agentId,'early','the accuser\'s own record never counts');
+ judge.noteActivity(ctx,'without-brief',{tool:'Edit',target:'gen/f1999.js',status:'completed'});
+ assert.equal(judge.lastWriter(ctx,'gen/f1999.js','reviewer'),null,'an unidentified latest writer never shifts blame to a known earlier writer');
+ for(let index=0;index<2000;index++)judge.noteActivity(ctx,'without-brief',{tool:'Write',target:`other/f${index}.js`,status:'completed'});
+ assert.equal(judge.lastWriter(ctx,'gen/f1999.js','reviewer'),null,'a truncated subagent record still matters when its brief is missing');
 });

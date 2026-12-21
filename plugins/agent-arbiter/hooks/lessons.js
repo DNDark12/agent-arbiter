@@ -264,55 +264,92 @@ export const promotionLine = lesson => `- ${lesson.kind === 'exemplar' ? 'Keep d
 // The file's own line ending is kept, so a CRLF file stays CRLF.
 export function withPromotion(current, line) {
   const text = typeof current === 'string' ? current : '', eol = text.includes('\r\n') ? '\r\n' : '\n';
-  const lines = text.split(/\r?\n/);
-  if (lines.includes(line)) return null;
-  const start = lines.findIndex(item => item.trim() === PROMOTED_HEADING);
-  if (start < 0) {
-    const base = text.replace(/\s+$/, '');
-    return `${base}${base ? eol + eol : ''}${PROMOTED_HEADING}${eol}${eol}${line}${eol}`;
+  const records = text ? text.split(/(?<=\n)/) : [];
+  const lines = records.map(record => record.replace(/\r?\n$/, ''));
+  let start = -1, end = lines.length, fence = '', comment = false;
+  for (const [index, item] of lines.entries()) {
+    const boundary = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(item);
+    if (fence) {
+      if (boundary && boundary[1].startsWith(fence) && !boundary[2].trim()) fence = '';
+      continue;
+    }
+    if (comment || /^ {0,3}<!--/.test(item)) {
+      comment = !item.includes('-->');
+      continue;
+    }
+    if (boundary) { fence = boundary[1]; continue; }
+    const heading = /^ {0,3}(#{1,2})[ \t]+(.+?)\s*$/.exec(item);
+    if (heading && start >= 0) { end = index; break; }
+    if (heading && `${heading[1]} ${heading[2].replace(/[ \t]+#+$/, '')}` === PROMOTED_HEADING) start = index;
+    if (start >= 0 && item === line) return null;
   }
-  let end = lines.findIndex((item, index) => index > start && /^#{1,2} /.test(item));
-  if (end < 0) end = lines.length;
+  if (fence || comment) throw new Error(t('pane.promoteUnclosedMarkdown'));
+  if (start < 0) {
+    const separator = !text ? '' : !text.endsWith('\n') ? eol + eol : lines.at(-1).trim() ? eol : '';
+    return `${text}${separator}${PROMOTED_HEADING}${eol}${eol}${line}${eol}`;
+  }
   let at = end;
   while (at > start + 1 && !lines[at - 1].trim()) at -= 1;
-  lines.splice(at, 0, ...(at === start + 1 ? ['', line] : [line]));
-  const joined = lines.join(eol);
-  return joined.endsWith(eol) ? joined : joined + eol;
+  const prefix = records[at - 1].endsWith('\n') ? '' : eol;
+  records.splice(at, 0, `${prefix}${at === start + 1 ? eol : ''}${line}${eol}`);
+  return records.join('');
 }
 
 export async function promotionFile($, ctx) {
+  return (await promotionTarget($, ctx)).target;
+}
+
+async function promotionTarget($, ctx) {
   const root = ctx.projectRoot.replace(/\/+$/, '');
-  return await $.fs.exists(`${root}/AGENTS.md`) ? `${root}/AGENTS.md` : `${root}/CLAUDE.md`;
+  const agents = `${root}/AGENTS.md`;
+  const hasAgents = await $.fs.exists(agents);
+  const path = hasAgents ? agents : `${root}/CLAUDE.md`;
+  if (!hasAgents && !await $.fs.exists(path)) return { root, target: path, exists: false };
+  const info = await $.fs.stat(path, { resolve: true });
+  const target = info.realPath || path;
+  if (!target.startsWith(root + '/')) throw new Error('The instruction file links outside the project');
+  if (info.kind !== 'file') throw new Error('The instruction file is not a file');
+  return { root, target, exists: true };
 }
 
 // Returns { file, added }: the file written, relative to the project. The caller
 // has already checked a person asked. A link is followed only inside the project.
 // Under the project lock, so two sessions promoting at once both keep their line.
-export function promoteLesson($, ctx, lesson) {
-  return withProjectLock($, ctx, () => promoteLocked($, ctx, lesson));
+export function promoteLesson($, ctx, lesson, expectedTarget) {
+  return withProjectLock($, ctx, () => promoteLocked($, ctx, lesson, expectedTarget));
 }
-async function promoteLocked($, ctx, lesson) {
-  const path = await promotionFile($, ctx);
-  const root = (await $.fs.stat(ctx.projectRoot, { resolve: true })).realPath || ctx.projectRoot.replace(/\/+$/, '');
-  let target = `${root}/${path.slice(path.lastIndexOf('/') + 1)}`, current = '';
-  if (await $.fs.exists(path)) {
-    const info = await $.fs.stat(path, { resolve: true });
-    target = info.realPath || path;
-    if (!target.startsWith(root + '/')) throw new Error('The instruction file links outside the project');
-    if (info.kind !== 'file') throw new Error('The instruction file is not a file');
+async function promoteLocked($, ctx, lesson, expectedTarget) {
+  const { root, target, exists } = await promotionTarget($, ctx);
+  if (expectedTarget && target !== expectedTarget) throw new Error(t('settings.changed'));
+  let current = '', version = 0;
+  if (exists) {
+    // The version is taken before the read: a save in between makes the write below miss.
+    version = (await $.fs.stat(target)).version;
     current = await $.fs.read(target);
     if (typeof current !== 'string' || current.length > MAX_INSTRUCTIONS) throw new Error('The instruction file is too large to change');
   }
   const file = target.slice(root.length + 1), text = withPromotion(current, promotionLine(lesson));
   if (text === null) return { file, added: false };
-  const temporary = `${target}.${crypto.randomUUID()}.part`;
-  try {
-    await $.fs.write(temporary, text);
-    if ((await $.process.run(['/bin/mv', '-f', temporary, target])).exitCode !== 0) throw new Error('Could not write the instruction file');
-  } catch (error) {
-    try { await $.process.run(['/bin/rm', '-f', temporary]); } catch { /* Preserve the write failure. */ }
-    throw error;
+  // An in-place write keeps permissions, owner and links. The version check
+  // rejects an earlier editor save. An existing file needs a host that reports
+  // its version (Claude Code 2.1.333 or later).
+  if (!Number.isInteger(version)) throw new Error(t('pane.promoteUnsupported', { file }));
+  if (await promotionFile($, ctx) !== target) throw new Error(t('settings.changed'));
+  let written = await $.fs.write(target, text, { ifVersion: version });
+  if (written?.isSet === false) {
+    const retryVersion = written.version;
+    // The first write can change macOS file metadata alone. Use the version
+    // from the miss so a save after re-reading still conflicts on the retry.
+    if (version > 0 && Number.isInteger(retryVersion) && retryVersion > 0 && retryVersion !== version &&
+        await $.fs.read(target) === current) {
+      if (await promotionFile($, ctx) !== target) throw new Error(t('settings.changed'));
+      written = await $.fs.write(target, text, { ifVersion: retryVersion });
+    }
+    if (written?.isSet === false) throw new Error(t('pane.promoteChanged', { file }));
   }
+  // Read back to catch a later save that is still on disk. A save overwritten
+  // between the version check and the write cannot be seen by this read.
+  if (await $.fs.read(target) !== text) throw new Error(t('pane.promoteRaced', { file }));
   return { file, added: true };
 }
 

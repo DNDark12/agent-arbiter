@@ -98,3 +98,18 @@ test('a planted .git marker above the file never widens the folder offered',asyn
  assert.ok(w.asked.at(-1).options.includes(text('ask.folder',{folder:FAKE+'/work/vault/docs'})),'only the file\'s own folder is offered');
  assert.ok(!w.asked.at(-1).options.some(option=>option===text('ask.folder',{folder:FAKE+'/work/vault'}) || option===text('ask.folder',{folder:FAKE+'/work'})));
 });
+
+test('a trusted folder waives only the built-in question: a custom rule on a path inside it still applies',async t=>{
+ const {w,ctx}=await fresh(t);
+ const notes=FAKE+'/work/notes';await w.mkdir(notes);
+ await saveProjectSettings(w.$,ctx,{mode:'enforce',trustedFolders:[notes],rules:[
+  {id:'user:deny-secret',action:'file.external',target:notes+'/private/**',effect:'deny'},
+  {id:'user:ask-drafts',action:'file.external',target:notes+'/drafts/**',effect:'ask'}]});
+ assert.equal(await write(w,ctx,notes+'/a.md'),null);
+ assert.equal(w.asked.length,0,'the trusted folder itself needs no question');
+ assert.match((await write(w,ctx,notes+'/private/key.md')).deny,/denied by rule: user:deny-secret/);
+ await write(w,ctx,notes+'/drafts/a.md');
+ assert.equal(w.asked.length,1,'a custom ask rule still asks');
+ assert.match(w.asked[0].question,/user:ask-drafts|drafts/);
+ assert.ok(!w.asked[0].question.includes('Write outside the project'),'the waived built-in rule is not named');
+});

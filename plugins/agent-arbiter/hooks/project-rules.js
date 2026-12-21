@@ -248,14 +248,17 @@ function applies(rule, action) {
 
 // effect is what the gate does: allow, ask, or deny. severe marks a jail rule.
 // matched lists the classified actions some enabled rule applies to.
-export function matchRules(actions, settings) {
+// exempt(rule, action): true where a rule is waived for one action, as a trusted
+// folder waives the built-in outside-the-project question but no custom rule.
+export function matchRules(actions, settings, exempt = () => false) {
   if (!Array.isArray(actions)) throw new Error('Expected classified actions');
-  const rules = listRules(settings).filter(rule => rule.enabled && actions.some(action => applies(rule, action)));
+  const hits = (rule, action) => !exempt(rule, action) && applies(rule, action);
+  const rules = listRules(settings).filter(rule => rule.enabled && actions.some(action => hits(rule, action)));
   const blocking = rules.filter(rule => rule.effect !== 'ask');
   const decisive = blocking.length ? blocking : rules;
   return { effect: blocking.length ? 'deny' : rules.length ? 'ask' : 'allow', rules,
     severe: rules.some(rule => rule.effect === 'jail'),
-    matched: actions.filter(action => decisive.some(rule => applies(rule, action))) };
+    matched: actions.filter(action => decisive.some(rule => hits(rule, action))) };
 }
 
 export function createUserRule(settings, rule) {
