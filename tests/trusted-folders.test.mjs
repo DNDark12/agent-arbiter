@@ -40,6 +40,21 @@ test('the project\'s own Claude memory folder is trusted; another project\'s is 
  assert.equal(w.asked.length,2,'only the memory folder is trusted, not the transcripts beside it');
 });
 
+test('writing a project rule file asks, in the repo and in the memory folder',async t=>{
+ const {w,project,ctx}=await fresh(t);
+ const memory=`${ctx.configRoot}/projects/${project.replace(/[^A-Za-z0-9]/g,'-')}/memory`;
+ w.answer=()=>text('ask.deny');
+ for(const path of [`${memory}/ARBITER.md`,`${memory}/arbiter.md`,`${project}/ARBITER.md`]){
+  const asked=w.asked.length;
+  assert.ok((await write(w,ctx,path))?.deny,path);
+  assert.equal(w.asked.length,asked+1,path);
+ }
+ const asked=w.asked.length;
+ const shell=await enforceTool(w.$,ctx,{tool:'Bash',command:'echo "- Mine." >> ARBITER.md'},{},'req');
+ assert.ok(shell?.deny);assert.equal(w.asked.length,asked+1);
+ assert.equal(await write(w,ctx,`${project}/docs/ARBITER.md`),null,'an unrelated file of the same name is ordinary work');
+});
+
 test('"always allow this folder" trusts the file\'s own folder, for this project, without a second question',async t=>{
  const {w,ctx}=await fresh(t);
  const repo=FAKE+'/work/notes';await w.mkdir(repo+'/docs/deep');

@@ -11,7 +11,7 @@ import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
 import {classifyReview} from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import {rememberRuleMemory} from '../plugins/agent-arbiter/hooks/rule-files.js';
+import {rememberRuleMemory,rulesForPrompt} from '../plugins/agent-arbiter/hooks/rule-files.js';
 
 async function pane(t,tab='settings'){
  setMasterEnabled(true);setLanguage('en');resetDiscipline();t.after(()=>{setMasterEnabled(true);setLanguage('en');});
@@ -281,6 +281,20 @@ test('Inbox opens the per-turn rule batch and export rejects a stale instruction
  assert.match(p.text(),/changed after preview/);
  assert.equal(await fs.readFile(p.root+'/AGENTS.md','utf8'),'# Replacement instructions\n');
  assert.equal(await fs.readFile(p.root+'/rules.md','utf8'),'# Actual instructions\n');
+});
+
+test('Inbox shows unapproved ARBITER.md lines and only the confirmed ones reach agents',async t=>{
+ const p=await pane(t,'inbox');
+ await fs.writeFile(p.root+'/ARBITER.md','- Line from the repo.\u200b\n'+Array.from({length:20},(_,n)=>`- Line ${n}.\n`).join(''));
+ await p.press('refresh-rules');
+ await p.press('overview-rule-lines');
+ await p.press('review-rule-lines');
+ assert.match(p.text(),/Line from the repo\.\\u\{200b\}/);
+ assert.match(p.text(),/1 more line/);assert.doesNotMatch(p.text(),/- Line 19\./);
+ await p.press('confirm-rule-lines');
+ const {lines,unapproved}=await rulesForPrompt(p.$,p.ctx,'','other');
+ assert.equal(lines.length,20);assert.deepEqual(unapproved.lines,['- Line 19.']);
+ assert.ok(p.find('review-rule-lines'),'the remaining line still waits');
 });
 
 test('a stale callback cannot change another project and a failed save preserves the prior mode',async t=>{

@@ -99,6 +99,11 @@ test('check history identifies literal checks and keeps the reason for ambiguous
   assert.equal(history.verificationResult(quoted,{result:'Exit code 2\nprivate output',isError:true}).exitCode,2);
   assert.equal(await history.verificationCheck('npx tsc --showConfig', 'checkout'),null);
   assert.equal(await history.verificationCheck('"npm test"', 'checkout'),null);
+  for(const forged of ['A=1 B="x npm test " true','A="npm test" true','A=1 "pytest x"','docker exec app B="x npm test " true']){
+    assert.equal(await history.verificationCheck(forged, 'checkout'),null,forged);
+    assert.equal(history.checkKind(forged),null,forged);
+  }
+  assert.equal((await history.verificationCheck('A="two words" npm test', 'checkout')).kind,'test');
   assert.equal(await history.verificationCheck('npm test:typo', 'checkout'),null);
   const attempt=(check,outcome,at,agentId)=>({kind:'progress.check',id:String(at),occurredAt:at,agentId,data:{...check,outcome}});
   const rows=history.verificationHistory([attempt(quoted,'unknown',1,'a'),attempt(quoted,'passed',2,'b'),attempt(quoted,'passed',3,'a')]);

@@ -13,7 +13,7 @@ import { readProjectShared, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
 import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
 import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview} from './rule-batches.js';
-import {ruleCatalogs,ruleLocations,rememberRuleMemory,exportRulesPreview,exportProjectRules} from './rule-files.js';
+import {ruleCatalogs,ruleLocations,rememberRuleMemory,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
@@ -23,7 +23,7 @@ import {COLORS,levelRow,roleIcon,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
 import {pruneProject,RETENTION_DAYS} from './retention.js';
 
-const PANE='arbiter-rules', PAGE_SIZE=6;
+const PANE='arbiter-rules', PAGE_SIZE=6, RULE_LINES_SHOWN=20;
 const TITLE_CACHE_MS=10000;
 const MAX_AUTO_TRANSLATION_ATTEMPTS=500;
 const SCALES='<path d="M7 2v10M4.5 12h5M2.5 4h9M3.5 4l-2 4h4l-2-4Zm7 0-2 4h4l-2-4Z"/>';
@@ -111,6 +111,7 @@ async function confirmAction($,ctx){
       const items=confirmation.batch.items.filter(item=>confirmation.scopes[item.id]!=='skip').map(item=>({...item,scope:confirmation.scopes[item.id]}));
       return t('pane.ruleBatchSaved',{count:await decideRuleBatch($,current,confirmation.batch,items)});
     }
+    if(confirmation.type==='rule-lines')return t('pane.ruleLinesSaved',{count:await acceptRuleLines($,current,confirmation.preview)});
     if(confirmation.type==='export-arbiter'){
       await exportProjectRules($,current,confirmation.preview);
       return t('pane.ruleExported');
@@ -149,6 +150,11 @@ function confirmationView($,h,ctx,state){
     h.Text({children:t(label,{rule:c.rule?ruleLabel(c.rule):'',count:c.count || 1,days:RETENTION_DAYS,name:ctx.projectRoot.split('/').at(-1)})}),
     ...(c.lesson?[h.Text({children:c.lesson.text})]:[]),
     ...(c.type==='rule-memory'?[h.Text({children:c.directory})]:[]),
+    ...(c.type==='rule-lines'?[
+      h.Text({dimColor:true,children:c.preview.path}),
+      ...c.preview.lines.map((line,index)=>h.Text({key:'rule-line:'+index,children:visibleLine(line)})),
+      ...(c.more?[h.Text({dimColor:true,children:t('pane.ruleLinesMore',{count:c.more})})]:[]),
+    ]:[]),
     ...(c.type==='export-arbiter'?[h.Text({children:c.preview.repo.path}),h.Text({children:c.preview.entry})]:[]),
     ...(c.type==='rule-batch'?c.batch.items.map(item=>h.Box({key:'rule-candidate:'+item.id,flexDirection:'column',children:[
       h.Text({children:item.text}),
@@ -512,11 +518,17 @@ async function lessonsView($,h,ctx,state,settings,data){
   ]});
 }
 async function ruleBatchesView($,h,ctx,state,data){
-  const [batches,locations,catalogs]=await Promise.all([
-    pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),
+  const [batches,locations,catalogs,unapproved]=await Promise.all([
+    pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),pendingRuleLines($,ctx),
   ]);
   const {visible,controls}=paged($,h,state,'rule-batches',batches.filter(batch=>inScope(ctx,state,batch)));
   return h.Box({flexDirection:'column',gap:1,children:[
+    ...(unapproved?[h.Box({key:'rule-lines',flexDirection:'column',children:[
+      h.Text({children:t('pane.ruleLinesHint',{count:unapproved.lines.length})}),
+      h.Button({key:'review-rule-lines',label:t('pane.ruleLinesReview'),onPress:()=>askConfirmation($,state,'rule-lines',{
+        preview:{path:unapproved.path,lines:unapproved.lines.slice(0,RULE_LINES_SHOWN)},more:Math.max(0,unapproved.lines.length-RULE_LINES_SHOWN),
+      })}),
+    ]})]:[]),
     ...(visible.length?visible.map(batch=>h.Box({key:'rule-batch:'+batch.id,flexDirection:'column',children:[
       h.Text({children:t('pane.ruleBatchRow',{count:batch.items.length,time:localTime(batch.at)})}),
       h.Button({key:'review-rule-batch:'+batch.id,label:t('pane.ruleBatchReview'),onPress:()=>askConfirmation($,state,'rule-batch',{
@@ -856,6 +868,7 @@ async function inboxView($,h,ctx,state,settings){
   const data=await dataset($,ctx,state);
   const ruleBatches=data.projectEvents.some(event=>event.kind==='rule.batch')?
     (await pendingRuleBatches($,ctx,data.projectEvents).catch(()=>[])).filter(batch=>inScope(ctx,state,batch)).length:0;
+  const ruleLines=(await pendingRuleLines($,ctx).catch(()=>null))?.lines.length ?? 0;
   const detained=docket(data.discipline,Number.MAX_SAFE_INTEGER).filter(record=>record.sanction==='detain' && record.status==='active');
   const needsReview=data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
   const noted=data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted').length,0);
@@ -884,7 +897,9 @@ async function inboxView($,h,ctx,state,settings){
     }})]:[]),
     ...(ruleBatches?[h.Button({key:'overview-rule-batches',label:t('pane.ruleBatchesWaiting',{count:ruleBatches}),
       onPress:()=>change($,state,{tab:'citizens',agentSection:'ruleBatches',detail:null})})]:[]),
-    ...(!waits.length && !detained.length && !needsReview && !ruleBatches && !state.autoRun && !state.autoResult?[h.Text({dimColor:true,children:t('overview.calm')})]:[]),
+    ...(ruleLines?[h.Button({key:'overview-rule-lines',label:t('pane.ruleLinesWaiting',{count:ruleLines}),
+      onPress:()=>change($,state,{tab:'citizens',agentSection:'ruleBatches',detail:null})})]:[]),
+    ...(!waits.length && !detained.length && !needsReview && !ruleBatches && !ruleLines && !state.autoRun && !state.autoResult?[h.Text({dimColor:true,children:t('overview.calm')})]:[]),
   ]});
 }
 

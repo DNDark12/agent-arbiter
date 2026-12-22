@@ -5,7 +5,7 @@ import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit } from '../plugins/agent-arbiter/hooks/events.js';
 import { classifyReview, pendingRuleBatches, decideRuleBatch, repeatRulePenalties } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { exportRulesPreview, exportProjectRules, rulesForPrompt, rememberRuleMemory } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
 import { withProjectLock } from '../plugins/agent-arbiter/hooks/project-rules.js';
@@ -63,6 +63,8 @@ test('the first export copies the exact memory file and the repo copy wins after
   assert.equal(await fs.readFile(w.root+'/ARBITER.md','utf8'),original);
   assert.match(await fs.readFile(w.root+'/CLAUDE.md','utf8'),/\.\/ARBITER\.md/);
   await fs.writeFile(w.root+'/ARBITER.md','# Rules\n\n- Verify the log archived by the editor.\n');
+  assert.equal((await rulesForPrompt(w.$,w.ctx,'verify tests','other')).text,'','an edit waits for the person');
+  await acceptRuleLines(w.$,w.ctx,await pendingRuleLines(w.$,w.ctx));
   const delivered=await rulesForPrompt(w.$,w.ctx,'verify tests','other');
   assert.match(delivered.text,/log archived by the editor/);
   assert.doesNotMatch(delivered.text,/Confirm the tool result/);
@@ -165,6 +167,7 @@ test('a repo rule works on a fresh profile and new approvals still append to the
   const w=await fixture(t);
   await fs.writeFile(w.ctx.projectRoot+'/ARBITER.md','# Project rules\n\n- Keep local verification transcripts.\n');
   const read=async()=>rulesForPrompt(w.$,w.ctx,'verification','other');
+  await acceptRuleLines(w.$,w.ctx,await pendingRuleLines(w.$,w.ctx));
   assert.match((await read()).text,/Keep local verification transcripts/);
   assert.deepEqual((await read()).receipts,[]);
   w.$.model={complete:async()=>result([draft])};
@@ -172,6 +175,37 @@ test('a repo rule works on a fresh profile and new approvals still append to the
   const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
   await decideRuleBatch(w.$,w.ctx,batch,batch.items);
   assert.match((await read()).text,/Keep local verification transcripts[\s\S]*Confirm the tool result/);
+});
+
+test('text nobody approved in a repo or memory ARBITER.md never reaches an agent',async t=>{
+  const w=await fixture(t),repo=w.ctx.projectRoot+'/ARBITER.md',read=()=>rulesForPrompt(w.$,w.ctx,'verification','other');
+  await fs.writeFile(w.memory+'/ARBITER.md','- An agent wrote this for itself.\n');
+  assert.equal((await read()).text,'');
+  await fs.writeFile(repo,'# Agent Arbiter rules\n\n- First repo line.\n- Second repo line.\n');
+  const before=await read();
+  assert.equal(before.text,'');
+  assert.deepEqual(before.unapproved,{path:repo,lines:['- First repo line.','- Second repo line.']});
+  const preview=await pendingRuleLines(w.$,w.ctx);
+  await acceptRuleLines(w.$,w.ctx,{path:repo,lines:['- First repo line.']});
+  assert.deepEqual((await read()).lines,['- First repo line.']);
+  await assert.rejects(acceptRuleLines(w.$,w.ctx,preview),/changed after preview/,'a stale preview approves nothing');
+  // An approved rule is appended without asking about the accepted line again.
+  w.$.model={complete:async()=>result([draft])};
+  await classifyReview(w.$,w.ctx,await review(w,'beside-accepted'));
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+  await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+  assert.deepEqual((await read()).lines,['- First repo line.','- '+draft.text]);
+  await fs.writeFile(repo,(await fs.readFile(repo,'utf8')).replace('First repo line.','First repo line, changed.'));
+  assert.deepEqual((await read()).lines,['- '+draft.text]);
+  await fs.writeFile(w.ctx.archiveRoot+'/projects/'+w.ctx.projectId+'/rules.json','{');
+  const damaged=await read();
+  assert.equal(damaged.text,'');
+  assert.match(damaged.warnings.join(),/could not be read/);
+});
+
+test('hidden characters in a waiting line are shown to the person',()=>{
+  assert.equal(visibleLine('- Safe\u202e text\u200b.'),'- Safe\\u{202e} text\\u{200b}.');
+  assert.equal(visibleLine('- Kiểm tra kết quả.'),'- Kiểm tra kết quả.');
 });
 
 test('skipping the newest occurrence does not resurrect the same older proposal',async t=>{

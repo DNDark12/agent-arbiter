@@ -1,6 +1,7 @@
 import { digest, canonical } from './ledger.js';
 import { withProjectLock, projectInstructionFile } from './project-rules.js';
 import { redact } from './privacy.js';
+import { t } from './i18n.js';
 
 export const RULE_FILE = 'ARBITER.md';
 const HEADING = '# Agent Arbiter rules';
@@ -377,8 +378,52 @@ export async function activeRuleCatalogs($, ctx, catalogs) {
   return { project: active('project'), global: active('global') };
 }
 
+// A repository or an agent can put any text in the project's ARBITER.md. A line
+// reaches an agent only when it is an approved rule or the person accepted that
+// exact line for this project; the catalog keeps the digests of accepted lines.
+async function reviewedLines(lines, catalog) {
+  const managed = new Set(catalog.rules.map(ruleLine));
+  const accepted = new Set(Array.isArray(catalog.accepted) ? catalog.accepted : []);
+  const approved = [], pending = [];
+  for (const line of new Set(lines.filter(line => line.trim() && line !== HEADING))) {
+    if (managed.has(line) || accepted.size && accepted.has(await digest(line))) approved.push(line);
+    else if (size(line) <= CONTEXT_LIMIT) pending.push(line);
+  }
+  return { approved, pending };
+}
+
+// Characters a person cannot see are written out, so what is accepted is what is shown.
+export const visibleLine = line => line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, char => `\\u{${char.codePointAt(0).toString(16)}}`);
+
+export async function pendingRuleLines($, ctx) {
+  const [catalog, { project }] = await Promise.all([getCatalog($, ctx, 'project'), ruleDocuments($, ctx, false)]);
+  const { pending } = await reviewedLines(project?.exists ? project.lines : [], catalog);
+  return pending.length ? { path: project.path, lines: pending } : null;
+}
+
+export function acceptRuleLines($, ctx, preview) {
+  return withRuleLock($, ctx, async () => {
+    const current = await pendingRuleLines($, ctx);
+    if (!current || current.path !== preview.path || preview.lines.some(line => !current.lines.includes(line))) {
+      throw new Error('A file changed after preview. Open a new preview.');
+    }
+    const catalog = await getCatalog($, ctx, 'project');
+    const accepted = new Set([...(Array.isArray(catalog.accepted) ? catalog.accepted : []), ...await Promise.all(preview.lines.map(line => digest(line)))]);
+    await saveJson($, scopePath(ctx, 'project'), { ...catalog, accepted: [...accepted] });
+    return preview.lines.length;
+  });
+}
+
 const warnedRules = new Map();
-export function reportRuleWarnings($, { warnings }) {
+const announcedLines = new Set();
+export function reportRuleWarnings($, { warnings, unapproved }) {
+  if (unapproved) {
+    const key = canonical([unapproved.path, unapproved.lines]);
+    if (!announcedLines.has(key)) {
+      announcedLines.add(key);
+      try { void Promise.resolve($.ui.log('Agent Arbiter: ' + t('pane.ruleLinesNotice', { count: unapproved.lines.length, path: unapproved.path }))).catch(() => {}); } catch { /* Best effort. */ }
+    }
+  }
   for (const text of warnings) {
     if (Date.now() - (warnedRules.get(text) ?? 0) < 60000) continue;
     warnedRules.set(text, Date.now());
@@ -387,17 +432,21 @@ export function reportRuleWarnings($, { warnings }) {
 }
 
 export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false) {
-  const [project,global]=await Promise.all([getCatalog($,ctx,'project').catch(emptyCatalog),getCatalog($,ctx,'global').catch(emptyCatalog)]);
+  let unreadable = false;
+  const [project,global]=await Promise.all([getCatalog($,ctx,'project').catch(()=>{unreadable=true;return emptyCatalog();}),getCatalog($,ctx,'global').catch(emptyCatalog)]);
   const lines = [], receipts = [];
   const docs = await ruleDocuments($, ctx, global.rules.length > 0);
+  if (unreadable) docs.warnings.push('Approved project rules could not be read. No project rule is supplied.');
   const globalDoc = docs.global, globalLines = globalDoc?.lines ?? [];
   const live = new Set(globalLines);
   const overrides = new Set(global.rules.filter(rule=>live.has(ruleLine(rule))).map(rule=>rule.id));
   const file = docs.project;
-  let available = [], managedRules = [];
+  let available = [], managedRules = [], unapproved = null;
   if (file?.exists) {
     const managed = new Map(project.rules.map(rule => [ruleLine(rule), rule]));
-    available = file.lines.filter(line => line.trim() && line !== HEADING);
+    const reviewed = await reviewedLines(file.lines, project);
+    available = reviewed.approved;
+    if (reviewed.pending.length && !unreadable) unapproved = { path: file.path, lines: reviewed.pending };
     const query=prompt.toLowerCase();
     const relevant = available.filter(line => {
       const rule = managed.get(line);
@@ -408,7 +457,7 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     if (managedCopy) managedRules = project.rules.filter(rule => !overrides.has(rule.id))
       .map(rule => ({ line: ruleLine(rule), receipt: { id: rule.id, revision: rule.revision } }));
     let bytes = 0;
-    for (const line of [...new Set(relevant)]) {
+    for (const line of relevant) {
       const rule = managed.get(line);
       const cost = size(line) + 1;
       if (bytes + cost > CONTEXT_LIMIT) continue;
@@ -435,5 +484,5 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
   ]);
   return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.join('\n') : '',
-    lines, available, managedRules, receipts, warnings: docs.warnings };
+    lines, available, managedRules, receipts, unapproved, warnings: docs.warnings };
 }

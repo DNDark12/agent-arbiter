@@ -43,7 +43,18 @@ const ENV = /^(?:[A-Za-z_]\w*=\S* )+/;
 // The kind of check anywhere in a command, wrappers and chains included, for the
 // judge's evidence only: which part's exit code the command returned is unknown.
 export function checkKind(command) {
-  return findCheck(command)?.kind ?? null;
+  const found = commandCheck(command);
+  return found && !(found.words?.join(' ').length > MAX_PART) ? found.check.kind : null;
+}
+
+// Each literal word stays one word: whitespace inside a quoted argument must not
+// read as a separate command, as in B="x npm test " true.
+function commandCheck(command) {
+  const text = typeof command === 'string' ? command.trim() : '';
+  const words = text.length <= 4096 ? literalCommandWords(text) : null;
+  if (words?.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word))) return null;
+  const check = words ? checkPart(words.map(word => word.replace(/\s/g, '_') || '_').join(' ')) : findCheck(text);
+  return check && { check, words };
 }
 
 function checkPart(part) {
@@ -70,11 +81,9 @@ function findCheck(command) {
 }
 
 export async function verificationCheck(command, scope) {
-  const text = typeof command === 'string' ? command.trim() : '';
-  const words = text.length <= 4096 ? literalCommandWords(text) : null;
-  if (words && (/\s/.test(words[0]) || words.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word)))) return null;
-  const check = words ? checkPart(words.join(' ')) : findCheck(text);
-  if (!check) return null;
+  const found = commandCheck(command);
+  if (!found) return null;
+  const { check, words } = found;
   // Keep the existing fingerprints for plain commands. For quoted arguments,
   // hash the decoded words so whitespace within an argument remains significant.
   const plain = words?.every(word => /^[\w./=:@,%+-]+$/.test(word));

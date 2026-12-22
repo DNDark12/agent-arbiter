@@ -155,8 +155,11 @@ function protectedKind(path,ctx,removal=false){
   if([ctx.archiveRoot,ctx.dataRoot,ctx.configRoot+'/plugins/data/agent-arbiter',ctx.pluginRoot].some(covers))return 'court';
   if([ctx.configRoot+'/agents',ctx.projectRoot+'/.claude/agents',ctx.root+'/.claude/agents'].some(covers))return 'claude';
   const globalFiles=[ctx.home?ctx.home+'/.claude.json':null,ctx.configRoot+'/.claude.json',
-    ctx.configRoot+'/arbiter.md',ctx.configRoot+'/claude.md'];
+    ctx.configRoot+'/arbiter.md',ctx.configRoot+'/claude.md',
+    ...[ctx.projectRoot,ctx.root].map(root=>root && root+'/arbiter.md')];
   if(globalFiles.some(file=>file && (path===file || removal && within(file,path))))return 'claude';
+  // The project rule file in Claude's memory: the rest of that folder stays free to write.
+  if(within(path,ctx.configRoot+'/projects') && path.endsWith('/memory/arbiter.md'))return 'claude';
   return [ctx.configRoot,ctx.projectRoot+'/.claude',ctx.root+'/.claude'].some(root=>
     path===root+'/settings.json' || path===root+'/settings.local.json' || path===root+'/settings.local.json.bak' || removal && within(root+'/settings.json',path))?'claude':null;
 }
