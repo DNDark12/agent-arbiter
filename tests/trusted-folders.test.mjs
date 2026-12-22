@@ -52,6 +52,14 @@ test('writing a project rule file asks, in the repo and in the memory folder',as
  const asked=w.asked.length;
  const shell=await enforceTool(w.$,ctx,{tool:'Bash',command:'echo "- Mine." >> ARBITER.md'},{},'req');
  assert.ok(shell?.deny);assert.equal(w.asked.length,asked+1);
+ for(const command of ['cp x/ARBITER.md .','mv x/ARBITER.md ./','cp -t . x/ARBITER.md',`cp x/ARBITER.md ${memory}/`,'cp x/settings.json .claude/',
+  'cp x/*.md .','cp x/arb?ter.md .','cp x/{ARBITER,a}.md .','cp "$FILE" .','cp -R x/. .','cp $(ls x) .',`mv *.md ${memory}/`]){
+  const before=w.asked.length;
+  assert.ok((await enforceTool(w.$,ctx,{tool:'Bash',command},{},'req'))?.deny,command);
+  assert.equal(w.asked.length,before+1,command);
+ }
+ for(const command of ['cp x/ARBITER.md docs/','cp x/*.md docs/','cp x/*.js .','cp "$DIR/out.txt" .','cp a b','cp -R x/. docs'])
+  assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command},{},'req'),null,command);
  assert.equal(await write(w,ctx,`${project}/docs/ARBITER.md`),null,'an unrelated file of the same name is ordinary work');
 });
 
@@ -106,12 +114,68 @@ test('trusted folders are validated, kept unique and can be removed',async t=>{
  await assert.rejects(saveProjectSettings(w.$,ctx,{trustedFolders:['/']}),/folder/);
 });
 
-test('a planted .git marker above the file never widens the folder offered',async t=>{
- const {w,ctx}=await fresh(t);
- await w.mkdir(FAKE+'/work/.git');await w.mkdir(FAKE+'/work/vault/.git');
- await write(w,ctx,FAKE+'/work/vault/docs/a.md');
- assert.ok(w.asked.at(-1).options.includes(text('ask.folder',{folder:FAKE+'/work/vault/docs'})),'only the file\'s own folder is offered');
- assert.ok(!w.asked.at(-1).options.some(option=>option===text('ask.folder',{folder:FAKE+'/work/vault'}) || option===text('ask.folder',{folder:FAKE+'/work'})));
+test('the folder offered comes from its place: the project beside this one, else the file\'s own folder',async t=>{
+ const {w,ctx}=await fresh(t),offers=folder=>w.asked.at(-1).options.includes(text('ask.folder',{folder}));
+ await write(w,ctx,FAKE+'/work/vault/docs/deep/a.md');
+ assert.ok(offers(FAKE+'/work/vault'),'one answer covers the whole neighbouring project');
+ await w.mkdir(FAKE+'/work/.git');await w.mkdir(FAKE+'/other/.git');
+ await write(w,ctx,FAKE+'/other/docs/a.md');
+ assert.ok(offers(FAKE+'/other/docs'),'a planted .git marker never widens the offer');
+ await write(w,{...ctx,home:FAKE+'/work'},FAKE+'/work/Documents/taxes/a.md');
+ assert.ok(offers(FAKE+'/work/Documents/taxes'),'a project in the home folder has no neighbouring projects');
+ assert.ok(!w.asked.some(({options})=>options.includes(text('ask.folder',{folder:FAKE+'/work'}))));
+});
+
+test('Claude\'s permission mode and granted folders decide which outside writes ask',async t=>{
+ const {w,ctx}=await fresh(t),state={};
+ w.$.state={get:async({plugin,key})=>({value:plugin==='engine'?state[key]:undefined})};
+ const home='/Users/person',at={...ctx,home};
+ const asks=async(path,context=at)=>{const n=w.asked.length;await write(w,context,path);return w.asked.length>n;};
+ for(const mode of ['default','acceptEdits','plan',undefined]){state.mode=mode;assert.equal(await asks('/Volumes/Disk/other/a.md'),true,String(mode));}
+ for(const mode of ['auto','bypassPermissions','dontAsk']){
+  state.mode=mode;
+  for(const path of ['/Volumes/Disk/other/a.md',home+'/Projects/other/a.md'])assert.equal(await asks(path),false,mode+' '+path);
+  for(const path of [home+'/.zshrc',home+'/.ssh/config',home+'/Library/LaunchAgents/a.plist','/etc/hosts','/Volumes/Disk/other/.git/hooks/pre-commit','/Volumes/Disk/other/.claude/settings.json',ctx.configRoot+'/settings.json'])
+   assert.equal(await asks(path),true,mode+' '+path);
+ }
+ await saveProjectSettings(w.$,ctx,{mode:'enforce',rules:[{id:'user:ask-out',action:'file.external',target:'/Volumes/**',effect:'ask'}]});
+ assert.equal(await asks('/Volumes/Disk/other/a.md'),true,'the person\'s own rule still asks');
+ await saveProjectSettings(w.$,ctx,{mode:'enforce'});
+ state.mode='default';
+ const granted=FAKE+'/granted',repo=FAKE+'/from-repo';await w.mkdir(granted);await w.mkdir(repo);
+ state.rules={rules:[],directories:[{path:granted,source:'session'},{path:repo,source:'projectSettings'}]};
+ assert.equal(await asks(granted+'/deep/a.md'),false,'a folder the person added to the session');
+ assert.equal(await asks(repo+'/a.md'),true,'a folder only the repository asked for');
+});
+
+test('a removal asks only when it would lose something older than the session',async t=>{
+ const {w,ctx,project}=await fresh(t),git=(...args)=>w.$.process.run(['git','-C',project,'-c','user.name=t','-c','user.email=t@t',...args]);
+ const put=(path,value='x')=>w.$.fs.write(project+'/'+path,value);
+ let started=Date.now()-1000,cwd=project;
+ w.$.session.cwd=async()=>cwd;w.$.session.usage=async()=>({startedAt:started});
+ const asks=async command=>{const n=w.asked.length;await enforceTool(w.$,ctx,{tool:'Bash',command},{},'req');return w.asked.length>n;};
+ await put('.gitignore','cache/\n');await put('src/kept.js');await put('src/old/kept.js');
+ await git('init','-q');await git('add','.');await git('commit','-qm','x');
+ await put('cache/made/a');await put('notes/b');
+ for(const command of ['rm -rf src/old','rm -rf cache/made','rm -rf notes','rm -rf cache/made/*','N=notes; rm -rf $N','rm -rf not-there','git checkout -- src/kept.js'])assert.equal(await asks(command),false,command);
+ for(const command of ['rm -rf .','rm -rf *','rm -rf ../ap*','rm -rf .git','rm -rf .*','rm -rf {notes,src}','mv /work/keep notes/ && rm -rf notes','rm -rf missing/dir/x','rm -rf $UNKNOWN'])assert.equal(await asks(command),true,command);
+ cwd=project+'/src';assert.equal(await asks('rm -rf old'),false,'relative to where the shell stands');cwd=project;
+ // The same files, seen from a session that began after they were made.
+ started=Date.now()+5000;
+ for(const command of ['rm -rf notes','rm -rf cache/made'])assert.equal(await asks(command),true,command);
+ // Linux: find cannot read the creation time, stat can.
+ const run=w.$.process.run,linux=lines=>{w.$.process.run=async argv=>argv[0]!=='find'?run(argv):
+  argv.includes('-newerBt')?{exitCode:1,stdout:'',stderr:'invalid predicate'}:{exitCode:0,stdout:lines.join('\n')+'\n',stderr:''};};
+ const second=Math.floor(started/1000);
+ linux([second+1,second+2]);assert.equal(await asks('rm -rf notes'),false,'every file is new');
+ for(const lines of [[second+1,second-60],[second+1,0],['-']]){linux(lines);assert.equal(await asks('rm -rf notes'),true,lines.join());}
+ w.$.process.run=run;
+ assert.equal(await asks('rm -rf src/old'),false,'Git still has it');
+ await put('src/old/kept.js','changed');
+ assert.equal(await asks('rm -rf src/old'),true,'an uncommitted change');
+ assert.equal(await asks('git checkout -- src/old/kept.js'),true,'an uncommitted change');
+ await saveProjectSettings(w.$,ctx,{mode:'enforce',rules:[{id:'user:no-src',action:'fs.remove',target:'src/**',effect:'deny'}]});
+ assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'rm -rf src/old'},{},'req')).deny,/user:no-src/,'the person\'s own rule still applies');
 });
 
 test('a trusted folder waives only the built-in question: a custom rule on a path inside it still applies',async t=>{

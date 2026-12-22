@@ -82,18 +82,24 @@ Every project starts with one standard set that fits any language. Each rule ask
 |---|---|
 | Force push | `git push --force`, `+ref` pushes |
 | Hard reset | `git reset --hard` |
-| Discard uncommitted work or delete branches | `git checkout -- .`, `git restore`, `git clean -f`, `git branch -D`, `git stash drop` |
-| Remove files or directories | `rm -rf`, `find -delete` (temporary and rebuildable folders excepted) |
+| Discard uncommitted work or delete branches | `git checkout -- .`, `git restore`, `git clean -f`, `git branch -D`, `git stash drop` (a named file with no uncommitted change is let through) |
+| Remove files or directories | `rm -rf`, `find -delete`, except temporary and rebuildable folders, empty folders, and removals that [lose nothing](#fewer-questions) |
 | Reset database | `migrate:fresh`, `db:reset`, `prisma migrate reset`, `flyway clean`, `alembic downgrade base`, `mix ecto.reset`, `dotnet ef database drop`, `docker compose down -v` |
 | Drop or empty databases, tables or schemas | `DROP` and `TRUNCATE` in SQL, `dropdb`, `sequelize db:drop` |
-| Change dependencies | npm, yarn, pnpm, bun, composer, pip, uv, poetry, pipenv, cargo, go, bundle, dotnet, deno, conda |
+| Change dependencies | npm, yarn, pnpm, bun, composer, pip, uv, poetry, pipenv, cargo, go, bundle, dotnet, deno, conda (trial runs and npm, composer, cargo or go projects in a temporary folder excepted) |
 | Publish a package or deploy | `npm publish`, `cargo publish`, `twine upload`, `docker push`, `gh release create`, `terraform apply`, `kubectl apply`, `helm upgrade`, `vercel --prod`, `fly deploy`, `wrangler deploy` |
 | Run code downloaded from the internet | `curl … \| sh`, `wget -O- … \| bash`, `curl … \| python3` |
 | Run commands as administrator | `sudo`, `doas` |
-| Write outside the project | writes outside the project and its git worktrees, except temporary folders, `/dev/null`, this project's own Claude memory folder and folders you chose to always allow (their `.claude` and `.git` folders still ask; the list is in the Rules tab) |
+| Write outside the project | writes outside the project and its git worktrees, except temporary folders, `/dev/null`, this project's own Claude memory folder, folders you added to the Claude Code session and folders you chose to always allow (their `.claude` and `.git` folders still ask; the list is in the Rules tab) |
 | Change Claude settings or agent definitions | `.claude/settings*.json`, agent definitions |
 | Change Agent Arbiter data or code | always denied |
 | Commit, Push, Run database migrations or seeders | off until you switch them on |
+
+### Fewer questions
+
+- **Removals.** Arbiter does not ask when everything a removal would take away is either unchanged in Git or was created in the current session within the last 24 hours. It still asks for the project folder itself, anything under `.git`, a target it cannot read from the command, and a command that also moves files. An older untracked file that a program rewrote during the session can count as new.
+- **Permission mode.** In Claude Code's auto, bypass permissions and don't ask modes, a plain write outside the project goes through. System folders, dotfiles and `Library` in your home folder, and any `.claude` or `.git` folder still ask. So does everything the other rules cover. Add a custom rule on **Write outside the project** to keep asking in every mode.
+- **Neighbouring projects.** "Always allow" on a file in a project beside this one covers that whole project, so you answer once.
 
 ## Update
 

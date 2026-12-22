@@ -85,14 +85,16 @@ const within = (base, path) => path === base || path.startsWith(base + '/');
 async function verifyMemoryPath($, ctx, directory, allowMissing = false) {
   const path = typeof directory === 'string' ? directory.trim().replace(/\/+$/, '') : '';
   if (!path.startsWith('/') || /[\x00-\x1f]/.test(path) || path.split('/').some(part => part === '..' || part === '.') ||
-      within(ctx.projectRoot, path) || within(path, ctx.projectRoot) || within(path, ctx.configRoot) || within(ctx.archiveRoot, path)) {
-    throw new Error('Choose the absolute Claude project memory folder outside the repository.');
+      // A project can contain the Claude folder itself, such as a home folder kept in Git.
+      within(ctx.projectRoot, path) && !within(`${ctx.configRoot}/projects`, path) ||
+      within(path, ctx.projectRoot) || within(path, ctx.configRoot) || within(ctx.archiveRoot, path)) {
+    throw new Error('The project memory folder must be outside the repository.');
   }
-  const exists = await $.fs.exists(path);
-  const checked = exists || !allowMissing ? path : path.slice(0, path.lastIndexOf('/'));
+  let checked = path;
+  while (allowMissing && checked.lastIndexOf('/') > 0 && !await $.fs.exists(checked)) checked = checked.slice(0, checked.lastIndexOf('/'));
   const info = await $.fs.stat(checked, { resolve: true });
   if (info.kind !== 'dir' || info.isLink || (info.realPath && info.realPath !== checked)) {
-    throw new Error('Choose the canonical Claude project memory folder.');
+    throw new Error('The project memory folder must not be a link.');
   }
   return path;
 }
@@ -121,11 +123,9 @@ export function rememberRuleMemory($, ctx, directory) {
   return withRuleLock($, ctx, () => claimMemory($, ctx, directory));
 }
 
-async function resolveMemory($, ctx) {
-  const confirmed = await declaredMemory($, ctx);
-  if (confirmed) return verifyMemoryPath($, ctx, confirmed, true);
-  // An explicit host override might be shared by several projects. Require the
-  // operator to confirm it before adopting it as a project-specific destination.
+// Where Claude keeps this session's own files, when that shows one folder.
+async function sessionMemory($, ctx) {
+  // An explicit host override might be shared by several projects.
   if ((await $.settings.read()).autoMemoryDirectory || ctx.root !== ctx.projectRoot ||
       !/^[A-Za-z0-9_-]+$/.test(ctx.sessionId)) return null;
   const projects = `${ctx.configRoot}/projects`;
@@ -137,7 +137,22 @@ async function resolveMemory($, ctx) {
     if (await $.fs.exists(`${parent}/${ctx.sessionId}.jsonl`)) matches.push(`${parent}/memory`);
     if (matches.length > 1) return null;
   }
-  return matches.length === 1 ? claimMemory($, ctx, matches[0], true) : null;
+  return matches[0] ?? null;
+}
+
+// The person never picks this folder. Claude names a project's folder after its
+// path; two paths can share that name, so the last choice adds the project's id.
+async function resolveMemory($, ctx) {
+  const confirmed = await declaredMemory($, ctx);
+  if (confirmed) return verifyMemoryPath($, ctx, confirmed, true);
+  const name = ctx.projectRoot.replace(/[^A-Za-z0-9]/g, '-');
+  const folder = value => `${ctx.configRoot}/projects/${value}/memory`;
+  const choices = [await sessionMemory($, ctx), name.length <= 200 ? folder(name) : null].filter(Boolean);
+  for (const path of new Set(choices)) {
+    try { return await claimMemory($, ctx, path, true); }
+    catch { /* Another project or a link holds it: use the next choice. */ }
+  }
+  return claimMemory($, ctx, folder(`${name.slice(0, 200)}-${ctx.projectId.slice(0, 12)}`), true);
 }
 
 export async function ruleLocations($, ctx) {
@@ -221,7 +236,6 @@ async function prepareScope($, ctx, scope, additions, catalog) {
     updates = [prepare(file, text), reference ? null : prepare(entry, appendLines(entry.text, [link]))];
   } else {
     const memory = await resolveMemory($, ctx);
-    if (!memory) throw new Error('Choose this project’s Claude memory folder before approving project rules.');
     const file = await inspectFile($, `${memory}/${RULE_FILE}`);
     const entry = await inspectFile($, `${memory}/MEMORY.md`);
     const local = prepare(file, publish(file.text));
@@ -393,7 +407,7 @@ async function reviewedLines(lines, catalog) {
 }
 
 // Characters a person cannot see are written out, so what is accepted is what is shown.
-export const visibleLine = line => line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, char => `\\u{${char.codePointAt(0).toString(16)}}`);
+export const visibleLine = line => line.replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]|(?! )\p{Zs}/gu, char => `\\u{${char.codePointAt(0).toString(16)}}`);
 
 export async function pendingRuleLines($, ctx) {
   const [catalog, { project }] = await Promise.all([getCatalog($, ctx, 'project'), ruleDocuments($, ctx, false)]);

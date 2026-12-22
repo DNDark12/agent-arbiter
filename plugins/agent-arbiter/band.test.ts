@@ -164,3 +164,23 @@ test('the open list releases a detainee in place, after the person says so once 
   expect(w.events().find(e => e.kind === 'discipline.released')?.data.source.origin).toBe('ui')
   await band.unmount()
 })
+
+test('the time beside a working agent counts in the band without a hook running', async ($, on) => {
+  world(on)
+  on('agent.spawn', () => ({ agentId: 'clock-child', model: 'sonnet' }))
+  await $.agent.spawn({ tool_use_id: 'clock-spawn', prompt: 'Read the fixture.', description: 'Read the fixture.',
+    subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false })
+  await (await $.ui.mount({ ...BAND, surface: 'desktop' })).unmount()
+  for (let n = 0; n < 20; n++) await new Promise(resolve => setTimeout(resolve, 2))
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.key({ in: 'band-toggle-agents', key: 'return' })
+  expect(await band.find({ key: 'strip:clock-child' })).toBeDefined()
+  const time = async () => (await band.find({ in: 'strip-time:clock-child', type: 'Text' }))?.text ?? ''
+  const before = await time()
+  expect(before).toMatch(/call\(s\) · \d+s$/)
+  await new Promise(resolve => setTimeout(resolve, 2100))
+  await band.advance(2000)
+  const after = await time(), seconds = (text: string) => Number(/(\d+)s$/.exec(text)?.[1])
+  expect(seconds(after) - seconds(before)).toBeGreaterThan(1)
+  await band.unmount()
+})

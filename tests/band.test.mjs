@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js';
-import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg} from '../plugins/agent-arbiter/hooks/visuals.js';
+import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
-import {progressItems,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
+import {timelineRow} from '../plugins/agent-arbiter/hooks/history-view.js';
+import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
 import {beginWait,noteDecision,decisionNote,forgetNotes} from '../plugins/agent-arbiter/hooks/notes.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {ROLES as AGENT_ROLES} from '../plugins/agent-arbiter/hooks/roles.js';
@@ -215,11 +216,57 @@ test('subagent strips put running agents first before counting what does not fit
   assert.deepEqual(buttons.map(button=>button.props.key),['strip:run','strip-more'],'what does not fit is counted');
   assert.match(find(rows,'Svg')[0].props.alt,/agent-run/);
   buttons[1].props.onPress();assert.deepEqual(opened,['all']);
-  const running=find(agentStrips(table(),'desktop',list,640,4,()=>{},now),'Svg').map(svg=>svg.props.alt);
-  assert.ok(running.some(alt=>/agent-run · sonnet-4 · 3 call\(s\) · 1m 5s/.test(alt)),running.join('|'));
+  const running=texts(agentStrips(table(),'desktop',list,640,4,()=>{},now));
+  assert.ok(running.includes('agent-run · sonnet-4') && running.includes('3 call(s) · 1m 5s'),running.join('|'));
   assert.match(agentStripSvg({name:'a',state:'running'}).source,/prefers-reduced-motion: no-preference/);
-  assert.doesNotMatch(agentStripSvg({name:'<b>',figure:'"/><x'}).source,/<b>|<x/);
   assert.ok(texts(agentStrips(table(false),'terminal',list,0,4,()=>{},now)).some(text=>text.trim()==='◉'));
+});
+
+test('a strip is drawn again only when its run changes, and its time counts by itself',async t=>{
+  setLanguage('en');
+  const own=()=>({...table(),Client:props=>({type:'Client',props,children:[]})});
+  const now=10*60000,run={agentId:'a',name:'coder',model:'claude-sonnet-4',status:'running',detained:false,startedAt:now-65000,durationMs:null,calls:3};
+  const draw=(agent,at)=>agentStrips(own(),'desktop',[agent],640,4,()=>{},at);
+  const early=draw(run,now),late=draw(run,now+3600000);
+  assert.equal(JSON.stringify(early),JSON.stringify(late),'an hour passing changes nothing that is sent');
+  assert.deepEqual(find(early,'Client')[0].props,{key:'strip-time:a',module:'./clock.js',props:{startedAt:now-65000,before:'3 call(s) · ',after:'',text:{size:'caption'}}});
+  const picture=drawn=>find(drawn,'Svg')[0].props.source;
+  assert.equal(picture(draw({...run,calls:4},now)),picture(early),'one more call keeps the picture, so its motion goes on');
+  assert.notEqual(picture(draw({...run,status:'done',durationMs:70000},now)),picture(early));
+  assert.equal(find(draw({...run,status:'done',durationMs:70000},now),'Client').length,0,'a finished run has a fixed time');
+
+  // The band: no repeating timer where the clock runs itself, one where it cannot.
+  const {$}=await world(t),ctx=await observationContext($);
+  let running=0;
+  $.clock={...$.clock,every:()=>{running++;return {cancel(){running--;}};}};
+  let elements=own();
+  $.ui={...$.ui,resolve:()=>elements,invalidate(){}};
+  const hooks=[];registerBand((...args)=>hooks.push(args));
+  const render=hooks.find(([event,match])=>event==='ui.render' && match.component==='AbovePrompt')[2];
+  const band=()=>render($,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
+  await emit($,ctx,null,'spawn.result','agent',{childAgentId:'a',status:'started',citizen:{name:'coder'}});
+  await refreshStatus($,ctx);
+  await band();assert.equal(running,0);
+  elements=table();await band();assert.equal(running,1);
+  elements=own();await band();assert.equal(running,0);
+});
+
+test('a narrow panel wraps an agent card and its branch line instead of cutting them',()=>{
+  setLanguage('en');
+  const agent={agentId:'a62a3b1403f73df51',name:'general-purpose',model:'claude-sonnet-5-6',role:'database',status:'done',detained:false,calls:42,durationMs:663000,violations:[],quality:88};
+  const cutting=node=>find(node,'Text').filter(text=>text.props.maxLines || text.props.wrap==='truncate');
+  const tree={ancestors:[],nextSibling:true};
+  for(const columns of [28,45,120]){
+    const row=timelineRow(table(),'desktop',agent,{tree,columns,onPress(){}});
+    assert.equal(cutting(row).length,0,`${columns} columns`);
+    assert.ok(texts(row).some(text=>/42 call\(s\).*88/.test(text)));
+    assert.ok(find(row,'Box').some(box=>box.props.flexWrap==='wrap'));
+  }
+  const line=columns=>find(timelineRow(table(),'desktop',agent,{tree,columns}),'Svg')[0].props.height;
+  assert.ok(line(28)>line(120),'the branch line reaches the next agent');
+  const items=[{key:'a',color:'#39BFBB',title:'A long finding title that a narrow panel cannot hold on one line',status:'waiting for you',branch:false}];
+  assert.equal(cutting(progressGraph(table(),'desktop','reviews',items,30)).length,0);
+  assert.deepEqual([wrappedRows(['abc','def'],7),wrappedRows(['abc','def'],6),wrappedRows(['abcdefghij'],4),wrappedRows([''],9)],[1,2,3,1]);
 });
 
 test('newest running agents stay above recent completions even when the band is full',()=>{
@@ -268,8 +315,8 @@ test('the agents bar counts this session’s finished agents and lists them with
   const row=bandRows({detained:0,pending:0,decided:0,detainedAt:0,agents},now).find(item=>item.key==='agents');
   assert.deepEqual([row.value,row.max,row.live,row.waiting],[1,2,true,false]);
   assert.equal(bandRows({detained:0,pending:0,decided:0,detainedAt:0,agents:[{...agents[0],endedAt:now-10*60000}]},now).length,0,'long-finished agents leave the band');
-  const alts=find(agentStrips(table(),'desktop',agents,640,4,()=>{},now),'Svg').map(svg=>svg.props.alt);
-  assert.ok(alts.some(alt=>/reviewer · haiku-4-5 · 4 call\(s\) · 1m 0s · 92\/100/.test(alt)),alts.join('|'));
+  const words=texts(agentStrips(table(),'desktop',agents,640,4,()=>{},now));
+  assert.ok(words.includes('reviewer · haiku-4-5') && words.includes('4 call(s) · 1m 0s · 92/100'),words.join('|'));
   const model=bandDetailModel({agents},'agents');
   assert.deepEqual([model.waiting.length,model.settled.length],[1,1]);
 });

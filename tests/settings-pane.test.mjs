@@ -288,6 +288,7 @@ test('Inbox shows unapproved ARBITER.md lines and only the confirmed ones reach 
  await fs.writeFile(p.root+'/ARBITER.md','- Line from the repo.\u200b\n'+Array.from({length:20},(_,n)=>`- Line ${n}.\n`).join(''));
  await p.press('refresh-rules');
  await p.press('overview-rule-lines');
+ assert.equal(p.find('set-arbiter-memory'),undefined,'the person is never asked for a folder');
  await p.press('review-rule-lines');
  assert.match(p.text(),/Line from the repo\.\\u\{200b\}/);
  assert.match(p.text(),/1 more line/);assert.doesNotMatch(p.text(),/- Line 19\./);
@@ -522,6 +523,19 @@ test('opening and paging lessons uses the warm panel snapshot without a second l
  await emit(p.$,other,null,'session.start','other-project',{});scans=0;
  await p.press('tab-violations');await p.press('tab-citizens');
  assert.equal(scans,0,'a write in another project does not discard the warm snapshot');
+});
+
+test('sub-tabs sit in one strip named after their main tab and are not drawn like main tabs',async t=>{
+ const p=await pane(t,'citizens');
+ for(const [tab,strip,parent,count] of [['citizens','agent-sections','Agents',5],['settings','settings-sections','Settings',3]]){
+  await p.press('tab-'+tab);
+  const [name,...buttons]=p.find(strip).props.children;
+  assert.equal(name.props.children,parent+' ›');
+  assert.equal(buttons.length,count);
+  assert.ok(buttons.every(button=>button.props.plain));
+  assert.equal(buttons.filter(button=>button.props.variant==='primary').length,1);
+  assert.equal(p.find('tab-'+tab).props.plain,undefined);
+ }
 });
 
 test('a slow Agent subtab cannot replace a newer selection or mix its label and content',async t=>{

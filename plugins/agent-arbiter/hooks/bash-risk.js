@@ -17,9 +17,12 @@ function resolve(base, path) {
 
 // A bounded literal recognizer for approval hints, not a shell interpreter or
 // security boundary. Unknown syntax is reported for observation, never a risk.
+const VARIABLE = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}|\{TMPDIR:-\/tmp\/?\})/y;
 function lex(command) {
   const tokens = [];
   let value = '', active = false, literal = true, unknown = false, quote = null;
+  // refs: plain variables in the word. glob: an unquoted wildcard. opaque: anything else only a shell can expand.
+  let refs = [], glob = false, opaque = false;
   const heredocs = [];
   const skipHeredocs = position => {
     for (const { delimiter, stripTabs } of heredocs.splice(0)) {
@@ -40,9 +43,9 @@ function lex(command) {
         heredocs.push({ delimiter: value, stripTabs: tokens.at(-1).value.endsWith('-') });
         unknown = true;
       }
-      tokens.push({ type: 'word', value, literal });
+      tokens.push({ type: 'word', value, literal, ...(refs.length ? { refs } : {}), ...(glob ? { glob } : {}), ...(opaque ? { opaque } : {}) });
     }
-    value = ''; active = false; literal = true;
+    value = ''; active = false; literal = true; refs = []; glob = false; opaque = false;
   };
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
@@ -61,6 +64,10 @@ function lex(command) {
     if (char === '"') { active = true; quote = quote === '"' ? null : '"'; continue; }
     if (!quote && char === "'") { active = true; quote = "'"; continue; }
     if (char === '$' || char === '`') {
+      VARIABLE.lastIndex = i;
+      const variable = VARIABLE.exec(command);
+      if (variable) refs.push({ name: variable[1] ?? variable[2] ?? 'TMPDIR', start: value.length, end: value.length + variable[0].length });
+      else opaque = true;
       active = true; literal = false; unknown = true; value += char;
       // Keep substitutions opaque so their content never becomes a literal
       // neighboring command. Deliberately do not evaluate/expand substitutions.
@@ -108,7 +115,8 @@ function lex(command) {
       tokens.push({ type: 'separator', value: operator }); continue;
     }
     active = true; value += char;
-    if ('*?['.includes(char) || (char === '~' && value.length === 1)) { literal = false; unknown = true; }
+    if ('*?['.includes(char)) { literal = false; unknown = true; glob = true; }
+    if (char === '~' && value.length === 1) { literal = false; unknown = true; opaque = true; }
   }
   if (quote) unknown = true;
   flush();
@@ -218,6 +226,10 @@ const SAIL_PASSTHROUGH = new Set(['composer', 'npm', 'npx', 'yarn', 'pnpm', 'bun
 const MAX_DEPTH = 4;
 const MAX_COMMANDS = 64;
 
+// The working directory inside a container or on another host: its paths are not this machine's.
+const REMOTE = false;
+const TEMPORARY = /^\/(?:private\/)?(?:tmp|var\/(?:tmp|folders))\/./;
+
 function unwrap(words, directory) {
   let index = 0, elevated = false;
   while (assignment(words[index] ?? { value: '' })) index++;
@@ -233,11 +245,11 @@ function unwrap(words, directory) {
       if (!arg.startsWith('-')) break;
       index++;
       if (['env', 'sudo'].includes(name) && arg.startsWith('--chdir=')) {
-        directory = words[index - 1].literal && directory ? resolve(directory, arg.slice(8)) : null;
+        directory = directory === REMOTE ? REMOTE : words[index - 1].literal && directory ? resolve(directory, arg.slice(8)) : null;
       }
       if ((name === 'env' && ['-C', '--chdir'].includes(arg)) ||
           (name === 'sudo' && ['-D', '--chdir'].includes(arg))) {
-        directory = words[index]?.literal && directory ? resolve(directory, words[index].value) : null;
+        directory = directory === REMOTE ? REMOTE : words[index]?.literal && directory ? resolve(directory, words[index].value) : null;
       }
       if ((name === 'sudo' && ['-u', '-g', '-h', '-p', '-C', '-D', '-T', '--user', '--group', '--host', '--prompt', '--chdir'].includes(arg)) ||
           (name === 'env' && ['-u', '--unset', '-C', '--chdir'].includes(arg)) ||
@@ -249,6 +261,28 @@ function unwrap(words, directory) {
     if (name === 'timeout' && words[index]) index++;
   }
   return { words: words.slice(index), directory, elevated };
+}
+
+// The name a copied source gets inside a folder. '*' and '?' stay as wildcards;
+// a name only the shell knows, or a folder's whole contents, is any name: '*'.
+function copiedName(word) {
+  const name = word.value.replace(/\/+$/, '').split('/').at(-1);
+  return ['', '.', '..'].includes(name) || /[$`{}[\]]/.test(name) || name.length > 255 || name.split('*').length > 5 ? '*' : name;
+}
+
+// docker run --rm whose every mount is a temporary folder of this machine.
+function throwaway(options) {
+  let removed = false;
+  for (let i = 0; i < options.length; i++) {
+    const value = options[i].value;
+    if (value === '--rm') removed = true;
+    if (/^(?:--mount|--volumes-from|--privileged|--volume=|-v.)/.test(value)) return false;
+    if (['-v', '--volume'].includes(value)) {
+      const mount = options[++i];
+      if (!mount?.literal || !TEMPORARY.test(mount.value) || mount.value.split(/[/:]/).includes('..')) return false;
+    }
+  }
+  return removed;
 }
 
 function operands(words, takesValue = []) {
@@ -275,6 +309,22 @@ function skipOptions(words, index, valued) {
   return index;
 }
 
+// A variable's value is used only when the command shows it beyond doubt: one plain
+// assignment, never changed by a loop, read or a second assignment.
+const PLAIN_VALUE = /^[\w@%+=:,./-]+$/;
+function assignedOnce(command, name) {
+  const set = command.match(new RegExp(`(?<![\\w$])${name}\\+?=(?!"?\\$\\{?${name}\\b)`, 'g'))?.length ?? 0;
+  return set === 1 && !new RegExp(`\\b(?:for|select)\\s+${name}\\b|-v\\s+${name}\\b|\\b(?:read|unset|getopts|mapfile|readarray|declare|typeset|local|let)\\b[^;\\n|&]*\\b${name}\\b`).test(command);
+}
+// A new temporary file or folder: its name is not known, its place is.
+function temporaryName(value) {
+  if (/^\$\(mktemp(?:\s+-d)?(?:\s+-t\s+[\w.-]+)?\)$/.test(value)) return '/tmp/new-temporary-item';
+  return /^\$\(mktemp\s+(?:-d\s+)?(\/tmp\/[\w./-]+)\)$/.exec(value)?.[1] ?? null;
+}
+const OPENERS = new Set(['if', 'for', 'while', 'until', 'case', 'select', '{', 'function']);
+const CLOSERS = new Set(['fi', 'done', 'esac', '}']);
+const KEYWORDS = new Set([...OPENERS, ...CLOSERS, 'then', 'else', 'elif', 'do', '!', 'time']);
+
 // actions: operations a built-in rule asks about. optional: operations only a
 // rule the person switched on cares about (commit, push, migrate). commands:
 // each recognized command line, outer and unwrapped, for command-pattern rules.
@@ -283,54 +333,93 @@ export function analyzeBash(command, cwd = '/') {
 }
 
 function analyze(command, cwd, depth) {
-  if (typeof command !== 'string') return { actions: [], unknown: true, optional: [], commands: [] };
+  if (typeof command !== 'string') return { actions: [], unknown: true, optional: [], commands: [], worktrees: [] };
   const parsed = lex(command);
-  const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [] };
-  let directory = typeof cwd === 'string' && isAbsolute(cwd) ? cwd : null;
+  const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], worktrees: [] };
+  let directory = typeof cwd === 'string' && isAbsolute(cwd) ? cwd : cwd === REMOTE ? REMOTE : null;
+  let vars = new Map(), remoteScratch = false;
   if (!directory) result.unknown = true;
-  const target = (word, path, base) => word?.literal && word.value ?
-    (path ? (base ? resolve(base, word.value) : '*') : word.value) : '*';
+  const expand = word => {
+    if (word.type !== 'word' || word.literal || word.opaque || !word.refs) return word;
+    let value = '', at = 0;
+    for (const { name, start, end } of word.refs) {
+      const known = vars.get(name) ?? (name === 'TMPDIR' && !/\bTMPDIR\+?=/.test(command) && /^\/[\w.]/.test(word.value.slice(end)) ? '/tmp' : null);
+      if (!known) return word;
+      value += word.value.slice(at, start) + known; at = end;
+    }
+    return { type: 'word', value: value + word.value.slice(at), raw: word.value, literal: !word.glob, ...(word.glob ? { glob: true } : {}) };
+  };
+  // A path may end in a wildcard; one earlier in it could lead anywhere.
+  const target = (word, path, base) => {
+    if (!word?.value || word.opaque || word.refs || !(word.literal || path && word.glob)) return '*';
+    if (!path) return word.value;
+    if (base === REMOTE || !base && !isAbsolute(word.value)) return '*';
+    if (word.literal) return resolve(base || '/', word.value);
+    const cut = word.value.lastIndexOf('/') + 1, name = word.value.slice(cut);
+    return !name || /[*?[]/.test(word.value.slice(0, cut)) ? '*' : resolve(resolve(base || '/', word.value.slice(0, cut) || '.'), name);
+  };
   const add = (action, word, path = false, base = directory) => {
     result.actions.push({ action, target: target(word, path, base) });
   };
   const optional = (action, word) => { result.optional.push({ action, target: target(word, false, null) }); };
   const note = text => { if (text && result.commands.length < MAX_COMMANDS && !result.commands.includes(text)) result.commands.push(text); };
   const merge = inner => {
-    result.actions.push(...inner.actions); result.optional.push(...inner.optional);
+    result.actions.push(...inner.actions); result.optional.push(...inner.optional); result.worktrees.push(...inner.worktrees);
     for (const text of inner.commands) note(text);
     if (inner.unknown) result.unknown = true;
   };
   const literalWord = value => ({ type: 'word', value, literal: true });
+  // Temporary folders inside a container are as disposable as the ones here.
+  const remove = (word, base) => {
+    if (base === REMOTE && /^\/(?:var\/)?tmp\/[^{]+$/.test(target(word, true, '/'))) return;
+    add('fs.remove', word, true, base);
+  };
 
   // Classify one command given as words. base is the directory its relative
   // paths resolve against; null when it runs in a container or another host.
   const run = (input, base, level, top = false) => {
     if (level > MAX_DEPTH) { result.unknown = true; return; }
     const unwrapped = unwrap(input, base);
-    const args = [...unwrapped.words], childDirectory = unwrapped.directory;
-    note(input.map(word => word.value).join(' '));
-    if (args.length !== input.length) note(args.map(word => word.value).join(' '));
+    const args = [...unwrapped.words];
+    let childDirectory = unwrapped.directory;
+    note(input.map(word => word.raw ?? word.value).join(' '));
+    if (args.length !== input.length) note(args.map(word => word.raw ?? word.value).join(' '));
     if (unwrapped.elevated) add('system.sudo');
     const first = args.shift();
     if (!first) return;
     if (!first.literal) { result.unknown = true; return; }
     const name = basename(first.value);
     const values = args.map(word => word.value);
+    // Packages of a project in a temporary folder, or a trial run, change nothing that stays.
+    const changePackage = word => {
+      const scratch = childDirectory === REMOTE ? remoteScratch : TEMPORARY.test(childDirectory ?? '') && !(TEMPORARY.test(cwd || '') && (childDirectory + '/').startsWith(cwd + '/'));
+      const local = ['npm', 'yarn', 'pnpm', 'bun', 'composer', 'cargo', 'go'].includes(name) &&
+        !values.some(value => /^(?:-g|--global|global|-C|--location|--(?:prefix|cwd|dir|working-dir|manifest-path)(?:=.*)?)$/.test(value) || /^(?:--location=|-d)/.test(value));
+      if (!(values.includes('--dry-run') || scratch && local)) add('package.change', word);
+    };
     if (name === 'cd') {
       if (!top) return;
-      if (args.length === 1 && args[0].literal && directory) directory = resolve(directory, args[0].value);
+      if (directory === REMOTE) { remoteScratch = args[0]?.literal === true && TEMPORARY.test(resolve('/', args[0].value)) && isAbsolute(args[0].value); return; }
+      if (args.length === 1 && args[0].literal && !args[0].value.startsWith('-') && (directory || isAbsolute(args[0].value))) directory = resolve(directory || '/', args[0].value);
       else { directory = null; result.unknown = true; }
       return;
     }
+    if (['pushd', 'popd'].includes(name)) { if (directory !== REMOTE) directory = null; result.unknown = true; return; }
     if (name === 'git') {
       let i = 0;
       while (args[i]?.value.startsWith('-')) {
         const option = args[i++].value;
+        if (option === '-C' && childDirectory !== REMOTE) childDirectory = args[i]?.literal && (childDirectory || isAbsolute(args[i].value)) ? resolve(childDirectory || '/', args[i].value) : null;
+        else if (/^--(?:git-dir|work-tree)/.test(option) && childDirectory !== REMOTE) childDirectory = null;
         if (['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'].includes(option)) i++;
       }
       const subcommand = args[i++]?.value, rest = args.slice(i);
       const flags = rest.filter(word => word.value.startsWith('-')).map(word => word.value);
       if (subcommand === 'commit') optional('git.commit');
+      if (subcommand === 'worktree' && rest[0]?.value === 'add') {
+        const path = target(operands(rest.slice(1), ['-b', '-B', '--reason'])[0], true, childDirectory);
+        if (path !== '*') result.worktrees.push(path);
+      }
       if (subcommand === 'push') {
         const refs = operands(rest, ['--repo', '--receive-pack', '--exec', '--push-option', '-o']);
         const hasRepo = rest.some(word => /^--repo(?:=|$)/.test(word.value));
@@ -384,7 +473,7 @@ function analyze(command, cwd, depth) {
       if (recursive && force) {
         const paths = operands(args);
         if (!paths.length) add('fs.remove');
-        for (const word of paths) add('fs.remove', word, true, childDirectory);
+        for (const word of paths) remove(word, childDirectory);
       }
       return;
     }
@@ -394,9 +483,12 @@ function analyze(command, cwd, depth) {
       const roots = [];
       while (args[i] && !/^[-(!]/.test(args[i].value)) roots.push(args[i++]);
       const expression = args.slice(i);
-      if (expression.some(word => word.value === '-delete')) {
-        if (!roots.length) add('fs.remove', literalWord('.'), true, childDirectory);
-        for (const word of roots) add('fs.remove', word, true, childDirectory);
+      // Deleting only what is empty loses nothing.
+      const emptyOnly = expression.some(word => word.value === '-empty') &&
+        !expression.some(word => ['-o', '-or', '!', '-not', ','].includes(word.value));
+      if (expression.some(word => word.value === '-delete') && !emptyOnly) {
+        if (!roots.length) remove(literalWord('.'), childDirectory);
+        for (const word of roots) remove(word, childDirectory);
       }
       for (let k = 0; k < expression.length; k++) {
         if (!['-exec', '-execdir', '-ok', '-okdir'].includes(expression[k].value)) continue;
@@ -426,7 +518,7 @@ function analyze(command, cwd, depth) {
       result.unknown = true;
       const remote = args.slice(skipOptions(args, 0, SSH_VALUE) + 1);
       if (remote.length && remote.every(word => word.literal)) {
-        merge(analyze(remote.map(word => word.value).join(' '), null, level + 1));
+        merge(analyze(remote.map(word => word.value).join(' '), REMOTE, level + 1));
       }
       return;
     }
@@ -441,7 +533,12 @@ function analyze(command, cwd, depth) {
       if (['exec', 'run'].includes(subcommand)) {
         // After its options comes the container, service or image, then the command.
         const inner = args.slice(skipOptions(args, i + 1, CONTAINER_VALUE) + 1);
-        if (inner.length) run(inner, null, level + 1);
+        const known = result.actions.length;
+        if (inner.length) run(inner, REMOTE, level + 1);
+        // A container removed afterwards, holding only temporary folders of this machine, keeps nothing.
+        if (!compose && subcommand === 'run' && throwaway(args.slice(i + 1, args.length - inner.length))) {
+          result.actions.push(...result.actions.splice(known).filter(item => !['fs.remove', 'package.change'].includes(item.action)));
+        }
       } else if (compose && subcommand === 'down' && values.some(value => ['-v', '--volumes'].includes(value))) {
         add('db.reset');
       } else if (!compose && (subcommand === 'push' || (subcommand === 'image' && args[i + 1]?.value === 'push'))) {
@@ -451,13 +548,13 @@ function analyze(command, cwd, depth) {
     }
     if (name === 'sail') {
       const subcommand = values[0];
-      if (['artisan', 'art'].includes(subcommand)) run([literalWord('php'), literalWord('artisan'), ...args.slice(1)], null, level + 1);
+      if (['artisan', 'art'].includes(subcommand)) run([literalWord('php'), literalWord('artisan'), ...args.slice(1)], REMOTE, level + 1);
       else if (['exec', 'run'].includes(subcommand)) {
         const inner = args.slice(skipOptions(args, 1, CONTAINER_VALUE) + 1);
-        if (inner.length) run(inner, null, level + 1);
+        if (inner.length) run(inner, REMOTE, level + 1);
       } else if (subcommand === 'down' && values.some(value => ['-v', '--volumes'].includes(value))) add('db.reset');
       else if (SAIL_PASSTHROUGH.has(subcommand)) {
-        run([subcommand === 'redis' ? literalWord('redis-cli') : args[0], ...args.slice(1)], null, level + 1);
+        run([subcommand === 'redis' ? literalWord('redis-cli') : args[0], ...args.slice(1)], REMOTE, level + 1);
       }
       return;
     }
@@ -476,7 +573,12 @@ function analyze(command, cwd, depth) {
         const inline = args.find(word => word.value.startsWith('--target-directory='));
         const destination = optionIndex >= 0 ? args[optionIndex + 1] : inline ?
           { ...inline, value: inline.value.slice('--target-directory='.length) } : destinations.at(-1);
-        if (destination) add('file.write', destination, true, childDirectory);
+        if (destination) {
+          add('file.write', destination, true, childDirectory);
+          // Into a folder, the file written is the source's name there. The gate checks those paths too.
+          const names = (optionIndex >= 0 || inline ? destinations : destinations.slice(0, -1)).map(copiedName);
+          if (names.length) result.actions.at(-1).into = names;
+        }
       } else for (const word of destinations) add('file.write', word, true, childDirectory);
       return;
     }
@@ -540,8 +642,8 @@ function analyze(command, cwd, depth) {
       const word = value => args.find(item => item.value === value);
       if (PUBLISH[name]?.(words, values)) add('deploy.publish');
       const packages = PACKAGES[name]?.(words, values);
-      if (packages && !packages.length) add('package.change');
-      for (const value of packages ?? []) add('package.change', word(value));
+      if (packages && !packages.length) changePackage();
+      for (const value of packages ?? []) changePackage(word(value));
       const database = DATABASES[name]?.(words, values);
       if (database === 'reset') add('db.reset');
       else if (database === 'drop') add('db.drop');
@@ -563,8 +665,8 @@ function analyze(command, cwd, depth) {
         // Installing what the project already declares changes no dependency.
         const declaredInstall = ['install', 'i'].includes(verb) && !packages.length;
         if (!declaredInstall) {
-          if (!packages.length) add('package.change');
-          for (const word of packages) add('package.change', word);
+          if (!packages.length) changePackage();
+          for (const word of packages) changePackage(word);
         }
       }
       return;
@@ -592,11 +694,44 @@ function analyze(command, cwd, depth) {
     run(words, directory, depth, true);
     return inner[0]?.literal === true && DOWNLOADERS.has(basename(inner[0].value));
   };
-  let segment = [], fetched = false;
-  for (const token of parsed.tokens) {
-    if (token.type === 'separator') { fetched = classify(segment, fetched) && token.value === '|'; segment = []; }
-    else segment.push(token);
+  // Follow variables and the working directory only where their value is certain:
+  // not from a loop or condition, a subshell, or a chain that may have stopped.
+  let segment = [], fetched = false, before = ';', nesting = 0, chained = [], moved = false;
+  const outer = [];
+  const learn = (words, after) => {
+    const leading = [];
+    for (const word of words) { if (!KEYWORDS.has(word.value) || word.literal === false) break; leading.push(word.value); }
+    const compound = nesting > 0 || leading.length > 0;
+    for (const word of leading) nesting += OPENERS.has(word) ? 1 : CLOSERS.has(word) && nesting > 0 ? -1 : 0;
+    if (['eval', 'source', '.'].includes(words[0]?.value)) vars.clear();
+    const conditional = before === '||' || before === '|' || compound;
+    if (words.some(word => word.value === 'cd') && (conditional || after === '|' || after === '&') && directory !== REMOTE) directory = null;
+    else if (words[0]?.value === 'cd' && before === '&&') moved = true;
+    const set = words[0]?.value === 'export' ? words.slice(1) : words;
+    if (conditional || after === '|' || after === '&' || !set.length || !set.every(assignment)) return;
+    for (const word of set) {
+      const name = word.value.slice(0, word.value.indexOf('=')), known = expand(word);
+      const value = known.literal ? known.value.slice(name.length + 1) : temporaryName(word.value.slice(name.length + 1));
+      if (!value || !PLAIN_VALUE.test(value) || !assignedOnce(command, name)) { vars.delete(name); continue; }
+      vars.set(name, value);
+      if (before === '&&') chained.push(name);
+    }
+  };
+  for (const token of [...parsed.tokens, { type: 'separator', value: '\n' }]) {
+    if (token.type !== 'separator') { segment.push(token); continue; }
+    const words = segment.filter((item, index) => item.type === 'word' && segment[index - 1]?.type !== 'redirect');
+    fetched = classify(segment.map(expand), fetched) && token.value === '|';
+    learn(words, token.value);
+    segment = [];
+    if (token.value === '(') outer.push([directory, new Map(vars)]);
+    if (token.value === ')' && outer.length) [directory, vars] = outer.pop();
+    if ([';', '\n', '&'].includes(token.value)) {
+      for (const name of chained.splice(0)) vars.delete(name);
+      // The chain may have stopped before its cd.
+      if (moved && directory !== REMOTE) directory = null;
+      moved = false;
+    }
+    before = token.value;
   }
-  classify(segment, fetched);
   return result;
 }

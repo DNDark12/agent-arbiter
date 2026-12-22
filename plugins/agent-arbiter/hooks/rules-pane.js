@@ -13,7 +13,7 @@ import { readProjectShared, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
 import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
 import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview} from './rule-batches.js';
-import {ruleCatalogs,ruleLocations,rememberRuleMemory,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
+import {ruleCatalogs,ruleLocations,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
@@ -34,13 +34,7 @@ const MENU_ICONS={
   rules:['⚖︎',SCALES],
   settings:['⚙︎','<circle cx="7" cy="7" r="3.7"/><circle cx="7" cy="7" r="1.2"/><path d="M7 1.5v1.8m0 7.4v1.8M1.5 7h1.8m7.4 0h1.8m-9.4-3.9 1.3 1.3m5.2 5.2 1.3 1.3m0-7.8-1.3 1.3m-5.2 5.2-1.3 1.3"/>'],
 };
-const SECTION_ICONS={
-  history:['◷','<circle cx="7" cy="7" r="5"/><path d="M7 4v3l2 1.4"/>'],
-  scores:['▥','<path d="M2 11.5h10M3 9V7m4 2V4m4 5V2.5"/>'],
-  lessons:['▤','<rect x="2.5" y="2" width="9" height="10" rx="1"/><path d="M5 5h4M5 7.5h4M5 10h2"/>'],
-  reviews:['✓','<path d="m2.5 7 3 3 6-6"/>'],
-  ruleBatches:['⚖︎',SCALES],
-};
+const AGENT_SECTIONS=['history','scores','lessons','reviews','ruleBatches'];
 function navigationIcon(Svg,shape,selected=false){
   const light=selected?'#f5f5f5':'#292929',dark=selected?'#292929':'#f5f5f5';
   const source=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><style>:root{color:${light}}@media(prefers-color-scheme:dark){:root{color:${dark}}}</style><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${shape}</g></svg>`;
@@ -61,6 +55,23 @@ const inScope=(ctx,state,item)=>state.scope==='project' || item.sessionId===ctx.
 function localTime(at){const date=new Date(at);return new Date(at-date.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');}
 function redraw($){$.ui.invalidate('ui.render');}
 function change($,state,values){Object.assign(state,values);state.viewRevision=(state.viewRevision ?? 0)+1;redraw($);}
+// The tabs inside a main tab: one strip that opens with the main tab's name, in
+// plain text, so they do not read as more main tabs.
+function sectionTabs(h,surface,{key,prefix,parent,sections,selected,onSelect}){
+  const desktop=surface==='desktop';
+  return h.Box({key,flexDirection:'row',alignItems:'center',gap:1,flexWrap:'wrap',
+    ...(desktop?{borderStyle:'round',borderColor:'promptBorder',paddingX:1,paddingY:'xs'}:{}),children:[
+      h.Text({dimColor:true,children:parent+' ›'}),
+      ...sections.map(([value,label])=>{
+        const active=value===selected;
+        return h.Button({key:prefix+value,label,...(active?{variant:'primary'}:{}),...(desktop || !active?{plain:true}:{}),
+          ...(desktop?{children:[h.Box({paddingX:'xs',...(active?{backgroundColor:'#8888883d'}:{}),children:[
+            h.Text({...(active?{bold:true}:{dimColor:true}),children:label}),
+          ]})]}:{}),
+          onPress:()=>{if(!active)onSelect(value);}});
+      }),
+    ]});
+}
 function iconButton(h,key,icon,onPress){
   return h.Button({key,label:icon,plain:true,onPress});
 }
@@ -116,11 +127,6 @@ async function confirmAction($,ctx){
       await exportProjectRules($,current,confirmation.preview);
       return t('pane.ruleExported');
     }
-    if(confirmation.type==='rule-memory'){
-      await rememberRuleMemory($,current,confirmation.directory);
-      state.ruleMemoryDraft='';
-      return t('pane.saved');
-    }
     if(confirmation.type==='unshare'){const removed=await unshareLessons($,ctx,confirmation.lesson.id);return t('cmd.unshared',{count:removed.length});}
     if(confirmation.type==='quarantine'){
       const result=await quarantineProject($,ctx);return t('settings.quarantined',{count:result.paths.length,conflicts:result.conflicts.length});
@@ -149,7 +155,6 @@ function confirmationView($,h,ctx,state){
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Text({children:t(label,{rule:c.rule?ruleLabel(c.rule):'',count:c.count || 1,days:RETENTION_DAYS,name:ctx.projectRoot.split('/').at(-1)})}),
     ...(c.lesson?[h.Text({children:c.lesson.text})]:[]),
-    ...(c.type==='rule-memory'?[h.Text({children:c.directory})]:[]),
     ...(c.type==='rule-lines'?[
       h.Text({dimColor:true,children:c.preview.path}),
       ...c.preview.lines.map((line,index)=>h.Text({key:'rule-line:'+index,children:visibleLine(line)})),
@@ -537,13 +542,7 @@ async function ruleBatchesView($,h,ctx,state,data){
       })}),
     ]})):[h.Text({dimColor:true,children:t('pane.ruleBatchesNone')})]),...controls,
     h.Text({children:t('pane.ruleCatalogCounts',{project:catalogs.project.rules.length,global:catalogs.global.rules.length})}),
-    ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[
-      h.Input({key:'arbiter-memory-dir',label:t('pane.ruleMemory'),value:state.ruleMemoryDraft || '',onInput:value=>{state.ruleMemoryDraft=value;},
-        onSubmit:value=>{if(value.trim())askConfirmation($,state,'rule-memory',{directory:value});}}),
-      h.Button({key:'set-arbiter-memory',label:t('pane.ruleMemorySet'),onPress:()=>{
-        if(state.ruleMemoryDraft?.trim())askConfirmation($,state,'rule-memory',{directory:state.ruleMemoryDraft});
-      }}),
-    ]),
+    ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[]),
     ...(locations.repo?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
     ...(catalogs.project.rules.length?[h.Button({key:'export-arbiter',label:t('pane.ruleExport'),onPress:async()=>{
       try{askConfirmation($,state,'export-arbiter',{preview:await exportRulesPreview($,ctx)});}
@@ -635,7 +634,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
         bar:review.quality===null?null:{value:review.quality,max:100,color:COLORS.quality}},state.columns)]),
       // What waits is shown here with its two answers, so a decision needs no trip into the details.
       ...visibleFindings(review).map(finding=>h.Box({key:'open:'+finding.ref,flexDirection:'column',gap:1,children:[
-        h.Text({...(inbox?{maxLines:2,wrap:'truncate'}:{}),children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
+        h.Text({children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
         ...(state.autoNotes.has(finding.ref)?[h.Text({dimColor:true,children:t('pane.autoNote',{why:shown(state.autoNotes.get(finding.ref).why)
           || t(state.autoNotes.get(finding.ref).decision==='unsure'?'pane.autoUnsure':'pane.autoModelFailed')})})]:[]),
         h.Box({flexDirection:'row',gap:1,children:[
@@ -691,7 +690,7 @@ async function historyView($,h,ctx,state,settings,data){
   const parent=agent?timeline.agents.find(run=>run.agentId===agent.parentAgentId):null;
   if(agent)return h.Box({flexDirection:'column',gap:1,children:[
     iconButton(h,'back-history','←',()=>change($,state,{detail:null})),
-    timelineRow(h,state.surface,agent,{size:32,effects:settings.effects!==false}),
+    timelineRow(h,state.surface,agent,{size:32,columns:state.columns,effects:settings.effects!==false}),
     h.Text({dimColor:true,children:`${localTime(agent.startedAt)}${agent.endedAt?' → '+localTime(agent.endedAt).slice(11):''} · ${agent.agentId}`}),
     h.Text({dimColor:true,children:parent?t('history.parent',{name:`${parent.name} · ${parent.agentId}`}):
       agent.parentAgentId===null?t('history.parent',{name:t('pane.agentKind.main')}):t('history.parentUnavailable')}),
@@ -736,10 +735,10 @@ async function historyView($,h,ctx,state,settings,data){
   const rows=[...(visible[0]?.ancestors ?? []),...visible];
   return h.Box({key:'session-agent-tree',flexDirection:'column',gap:1,children:[...header,...controls,
     h.Box({key:'history-tree-rows',flexDirection:'column',children:[
-      timelineRow(h,state.surface,{main:true,...timeline.main},{hasChildren:rows[0]?.group==='main'}),
+      timelineRow(h,state.surface,{main:true,...timeline.main},{hasChildren:rows[0]?.group==='main',columns:state.columns}),
       ...rows.flatMap((row,index)=>[
         ...(row.group==='missing' && rows[index-1]?.group!=='missing'?[timelineRow(h,state.surface,{missingParent:true},{hasChildren:true})]:[]),
-        timelineRow(h,state.surface,row.agent,{tree:row,hasChildren:rows[index+1]?.ancestors.includes(row),effects:settings.effects!==false,
+        timelineRow(h,state.surface,row.agent,{tree:row,hasChildren:rows[index+1]?.ancestors.includes(row),columns:state.columns,effects:settings.effects!==false,
           onPress:()=>change($,state,{detail:{kind:'run',id:row.agent.agentId}})}),
       ]),
     ]}),
@@ -751,16 +750,9 @@ async function citizensView($,h,ctx,state,settings){
   const section=state.agentSection;
   const body=section==='lessons'?await lessonsView($,h,ctx,state,settings,data):section==='reviews'?reviewsView($,h,ctx,state,settings,data):
     section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data):await scoresView($,h,ctx,state,settings,data);
-  const Svg=state.surface==='desktop'?svgOf(h,state.surface):null;
-  const tabs=h.Box({key:'agent-sections',flexDirection:'row',gap:1,flexWrap:'wrap',children:
-    Object.entries(SECTION_ICONS).map(([value,[glyph,shape]])=>{
-      const label=t('settings.section.'+value),selected=section===value;
-      return h.Button({key:'agent-section-'+value,label:Svg?label:glyph+' '+label,...(selected?{variant:'primary'}:{}),
-        ...(Svg?{children:[h.Box({flexDirection:'row',alignItems:'center',gap:'xs',children:[
-          navigationIcon(Svg,shape,selected),h.Text({children:label}),
-        ]})]}:{}),
-        onPress:()=>{if(!selected)change($,state,{agentSection:value,detail:null,message:''});}});
-    })});
+  const tabs=sectionTabs(h,state.surface,{key:'agent-sections',prefix:'agent-section-',parent:t('pane.tab.citizens'),selected:section,
+    sections:AGENT_SECTIONS.map(value=>[value,t('settings.section.'+value)]),
+    onSelect:value=>change($,state,{agentSection:value,detail:null,message:''})});
   return h.Box({flexDirection:'column',gap:1,children:[tabs,h.Box({key:'agent-view-'+section,flexDirection:'column',children:[body]})]});
 }
 async function settingsView($,h,ctx,state,settings){
@@ -841,9 +833,9 @@ async function settingsView($,h,ctx,state,settings){
       ]}),
     ];
   }
-  const menu=h.Box({key:'settings-sections',flexDirection:'row',gap:1,flexWrap:'wrap',children:['project','global','system'].map(value=>
-    h.Button({key:'settings-'+value,label:t('settings.'+value),...(value===section?{variant:'primary'}:{}),
-      onPress:()=>{if(!state.pending)change($,state,{settingsSection:value,message:''});}}))});
+  const menu=sectionTabs(h,state.surface,{key:'settings-sections',prefix:'settings-',parent:t('pane.tab.settings'),selected:section,
+    sections:['project','global','system'].map(value=>[value,t('settings.'+value)]),
+    onSelect:value=>{if(!state.pending)change($,state,{settingsSection:value,message:''});}});
   return h.Box({flexDirection:'column',gap:2,children:[menu,...body]});
 }
 
@@ -881,7 +873,7 @@ async function inboxView($,h,ctx,state,settings){
     ...waits.map(wait=>h.Text({key:'wait:'+wait.key,children:t('progress.wait.'+wait.kind,{time:durationText(Date.now()-wait.startedAt)})})),
     ...(detained.length?[section('other',t('overview.detained'),{detained:true}),
       ...detained.slice(0,3).map(record=>h.Box({key:'inbox-detention:'+record.id,flexDirection:'row',gap:1,alignItems:'center',children:[
-        h.Box({flexGrow:1,flexShrink:1,minWidth:0,children:[h.Text({maxLines:1,wrap:'truncate',
+        h.Box({flexGrow:1,flexShrink:1,minWidth:0,children:[h.Text({
           children:record.who+' · '+t('progress.waitAge',{time:durationText(Date.now()-record.at)})})]}),
         h.Button({key:'inbox-release:'+record.id,label:t('settings.details'),plain:true,onPress:()=>{
           focusOn(state,'jail');change($,state,{detail:{kind:'violation',id:record.id}});

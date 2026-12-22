@@ -333,8 +333,4 @@ export async function readSessionTitles($, ctx, sessions) {
   return titles;
 }
 
-export function durationText(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return '';
-  const seconds = Math.round(ms / 1000);
-  return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`;
-}
+export { durationText } from './clock.js';

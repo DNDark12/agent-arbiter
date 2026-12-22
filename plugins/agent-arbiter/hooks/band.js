@@ -8,7 +8,7 @@ import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, PULSE_MS } from './status.js';
 import { currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
-import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, svgOf } from './visuals.js';
+import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf } from './visuals.js';
 import { durationText } from './history.js';
 import { checklistTaskRows, runState } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
@@ -160,37 +160,52 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
   }
   const bar = h.Box({ position: 'relative', flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, children: content });
   // The SVG strips have the track's width. Share its right edge before the action buttons.
-  const main = strips.length ? h.Box({ key: 'band-agent-column', flexDirection: 'column', alignItems: 'flex-end', children: [bar, ...strips] }) : bar;
+  const main = strips.length ? h.Box({ key: 'band-agent-column', flexDirection: 'column', alignItems: 'flex-end', gap: 'xs', children: [bar, ...strips] }) : bar;
   return h.Box({ key: row.key, flexDirection: 'row', alignItems: strips.length ? 'flex-start' : 'center', justifyContent: 'space-between', gap: 1, children: [
     main,
     ...(tail ? [tail] : []),
   ] });
 }
 
+const redraw = $ => { try { $.ui.invalidate('ui.render'); } catch { /* Next frame. */ } };
+// Only for a surface that cannot run a clock of its own; elsewhere the band is
+// drawn again when something happens, never because time passes.
 let ticker = null;
 function tick($, on) {
   if (on === Boolean(ticker)) return;
   try {
-    if (on) ticker = $.clock.every(5000, () => { try { $.ui.invalidate('ui.render'); } catch { /* Next frame. */ } });
+    if (on) ticker = $.clock.every(5000, () => redraw($));
     else { ticker?.cancel?.(); ticker = null; }
   } catch { ticker = null; }
+}
+// One redraw at the moment a finished checklist closes.
+let closing = null;
+function redrawAt($, at) {
+  if ((closing?.at ?? null) === at) return;
+  try { closing?.timer?.cancel?.(); } catch { /* Already fired. */ }
+  closing = null;
+  if (at === null) return;
+  try { closing = { at, timer: $.clock.after(Math.max(0, at - Date.now()) + 50, () => { closing = null; redraw($); }) }; } catch { /* The next event redraws. */ }
 }
 
 // Running subagents lead the strips, newest first within each group.
 // Pressing a strip opens its run in the panel.
 const MAX_STRIPS = 6;
 const shortModel = model => typeof model === 'string' ? model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '';
+// What stands around the time at a strip's right: { before, startedAt | null, time, after }.
 function stripFigure(agent, now) {
-  if (agent.detained) return t('history.status.detained');
-  if (agent.status === 'running' && agent.activity) {
+  const running = agent.status === 'running';
+  if (agent.detained) return { before: t('history.status.detained'), startedAt: null, time: '', after: '' };
+  if (running && agent.activity) {
     const label = [...agent.activity.label];
-    return (label.length > 25 ? label.slice(0, 24).join('') + '…' : agent.activity.label) + ' · ' +
-      durationText(now - agent.activity.startedAt);
+    return { before: (label.length > 25 ? label.slice(0, 24).join('') + '…' : agent.activity.label) + ' · ',
+      startedAt: agent.activity.startedAt, time: durationText(now - agent.activity.startedAt), after: '' };
   }
-  const time = durationText(agent.durationMs ?? (agent.status === 'running' ? now - agent.startedAt : null));
-  return [t('history.calls', { count: agent.calls }), time,
-    agent.quality !== null && agent.quality !== undefined ? t('score.outOf100', { value: agent.quality }) : agent.status === 'running' ? '' : null,
-    agent.violations?.length ? t('history.violations', { count: agent.violations.length }) : ''].filter(Boolean).join(' · ');
+  const startedAt = running && !Number.isFinite(agent.durationMs) && Number.isFinite(agent.startedAt) ? agent.startedAt : null;
+  const time = durationText(startedAt === null ? agent.durationMs : now - startedAt);
+  const after = [agent.quality !== null && agent.quality !== undefined ? t('score.outOf100', { value: agent.quality }) : '',
+    agent.violations?.length ? t('history.violations', { count: agent.violations.length }) : ''].filter(Boolean).map(text => ' · ' + text).join('');
+  return { before: t('history.calls', { count: agent.calls }) + (time ? ' · ' : ''), startedAt, time, after };
 }
 export function agentStrips(h, surface, agents, trackWidth, room, onOpen, now = Date.now(), effects = true) {
   if (!agents?.length || room < 1) return [];
@@ -201,17 +216,26 @@ export function agentStrips(h, surface, agents, trackWidth, room, onOpen, now = 
     Number(right.status === 'running') - Number(left.status === 'running') ||
     (right.endedAt ?? right.startedAt) - (left.endedAt ?? left.startedAt)).slice(0, fit) : [];
   const hidden = agents.length - shown.length;
-  const rows = shown.map((agent, index) => {
+  const rows = shown.map(agent => {
     const state = runState(agent), name = [agent.name, shortModel(agent.model)].filter(Boolean).join(' · ');
-    const figure = stripFigure(agent, now);
-    const label = `${name} · ${figure}`, onPress = () => onOpen(agent), key = 'strip:' + agent.agentId;
-    if (!Svg) return h.Button({ key, plain: true, label, onPress, children: [
-      h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: state === 'running' ? '◉ ' : '● ' }),
-      h.Text({ children: name + ' ' }), h.Text({ dimColor: true, children: figure })] });
-    const drawn = agentStripSvg({ name, figure, state, width: trackWidth, first: index === 0, effects });
-    // The picture is the strip; a clear button over it takes the press.
+    const figure = stripFigure(agent, now), words = figure.before + figure.time + figure.after;
+    const label = `${name} · ${words}`, onPress = () => onOpen(agent), key = 'strip:' + agent.agentId;
+    const text = Svg ? { size: 'caption' } : { dimColor: true };
+    const shownFigure = runningTime(h, 'strip-time:' + agent.agentId, { ...figure, text })
+      ?? h.Text({ ...text, tabular: true, maxLines: 1, wrap: 'truncate', children: words });
+    if (!Svg) return h.Box({ key: 'strip-row:' + agent.agentId, flexDirection: 'row', gap: 1, children: [
+      h.Button({ key, plain: true, label, onPress, children: [
+        h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: state === 'running' ? '◉ ' : '● ' }), h.Text({ children: name })] }),
+      shownFigure ] });
+    const drawn = agentStripSvg({ state, width: trackWidth, effects });
+    // The picture and its words are the strip; a clear button over them takes the press.
     return h.Box({ key: 'strip-row:' + agent.agentId, position: 'relative', children: [
-      Svg({ source: drawn.source, alt: label, width: drawn.width, height: drawn.height }),
+      Svg({ source: drawn.source, alt: name, width: drawn.width, height: drawn.height }),
+      h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1,
+        paddingLeft: 2, paddingRight: 1, children: [
+          h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ size: 'caption', maxLines: 1, wrap: 'truncate', children: name })] }),
+          h.Box({ flexShrink: 0, children: [shownFigure] }),
+        ] }),
       h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, children: [h.Button({ key, plain: true, label: '⠀', onPress })] }),
     ] });
   });
@@ -222,6 +246,7 @@ export function agentStrips(h, surface, agents, trackWidth, room, onOpen, now = 
 const outcomeText = outcome => t('note.' + (['approved', 'session-allow', 'refused', 'unanswered', 'denied-by-rule', 'retry-after-refusal'].includes(outcome) ? outcome : 'other'));
 const ruleName = id => id.startsWith('user:') ? t('note.custom') : t('rule.' + id);
 
+const CHECKLIST_CLOSE_MS = 30000;
 function sessionRows(snapshot, ctx, now) {
   const rows = bandRows(snapshot, now);
   if (snapshot.active === false) return rows;
@@ -233,7 +258,7 @@ function sessionRows(snapshot, ctx, now) {
   }
   if (ctx.preferences.checklist) {
     const tasks = checklistSummary(snapshot.checklist);
-    const closed = ctx.preferences.autoCloseChecklist && tasks.endedAt !== null && now - tasks.endedAt >= 30000;
+    const closed = ctx.preferences.autoCloseChecklist && tasks.endedAt !== null && now - tasks.endedAt >= CHECKLIST_CLOSE_MS;
     if (tasks.total && !closed) {
       const label = tasks.truncated ? t('progress.tasksPartial', tasks) :
         t('progress.tasksCount', { ...tasks, percent: Math.floor(tasks.completed / tasks.total * 100) });
@@ -268,10 +293,11 @@ export function registerBand(on) {
     // Waiting items lead, then unfinished work, then recent completions.
     const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running) ?? rows.find(row => row.live);
     if (!compact) { tick($, false); return next(e); }
-    // A working agent's time moves: redraw now and then while one runs.
-    tick($, agents.some(agent => agent.status === 'running') ||
-      ctx.preferences.autoCloseChecklist === true && rows.some(row => row.key === 'checklist' && row.endedAt !== null));
-    const h = $.ui.resolve(e), expanded = snapshot.expanded === true;
+    const h = $.ui.resolve(e);
+    tick($, !h.Client && agents.some(agent => agent.status === 'running'));
+    const ended = ctx.preferences.autoCloseChecklist === true ? rows.find(row => row.key === 'checklist')?.endedAt ?? null : null;
+    redrawAt($, ended === null ? null : ended + CHECKLIST_CLOSE_MS);
+    const expanded = snapshot.expanded === true;
     const selected = rows.find(row => row.key === snapshot.selected);
     const icon = (key, label, onPress) => h.Button({ key, label, plain: true, dimColor: true, onPress });
     const showDetails = () => {

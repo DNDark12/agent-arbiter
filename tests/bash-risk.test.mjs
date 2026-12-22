@@ -79,12 +79,37 @@ test('quoted text and comments do not create commands', () => {
 });
 
 test('dynamic operands remain unknown with a wildcard risky target', () => {
-  for (const command of ['rm -rf "$TARGET"', 'rm -rf $(get-path)', 'rm -rf cache/*']) {
+  for (const command of ['rm -rf "$TARGET"', 'rm -rf $(get-path)', 'rm -rf */cache']) {
     assert.deepEqual(analyze(command), { actions: [action('fs.remove', '*')], unknown: true });
   }
   assert.deepEqual(actions("rm -rf '$TARGET'"), [action('fs.remove', '/project/$TARGET')]);
   assert.deepEqual(actions('echo $(rm -rf /)'), []);
   assert.equal(analyze('echo $(rm -rf /)').unknown, true);
+});
+
+test('a variable or folder is followed only where its value is certain', () => {
+  const removed = command => actions(command).filter(item => item.action === 'fs.remove').map(item => item.target).join(',');
+  for (const [command, expected] of [
+    ['S=/tmp/a; rm -rf $S/x', '/tmp/a/x'], ['export S=/tmp/a; rm -rf "${S}/x"', '/tmp/a/x'], ['S=/tmp/a; E=$S/b; rm -rf $E', '/tmp/a/b'],
+    ['true && S=/tmp/a && rm -rf $S/x', '/tmp/a/x'], ['S=/tmp/a; bash -c "rm -rf $S/x"', '/tmp/a/x'], ['S=/tmp/a; rm -rf "$S"/../../home', '/home'],
+    ['T=$(mktemp -d); rm -rf "$T"', '/tmp/new-temporary-item'], ['rm -rf $TMPDIR/x', '/tmp/x'], ['rm -rf cache/*.log', '/project/cache/*.log'],
+    ['S=/tmp/a; S=/home; rm -rf $S', '*'], ['false && S=/tmp/a; rm -rf $S/x', '*'], ['if x; then\nS=/tmp/a\nfi; rm -rf $S/x', '*'],
+    ['S=/tmp/a; read S; rm -rf $S', '*'], ['(S=/tmp/a); rm -rf $S/x', '*'], ['S=/tmp/a cmd; rm -rf $S', '*'], ['rm -rf $T/x; T=/tmp/a', '*'],
+    ['T=$(mktemp -d -p /home); rm -rf $T', '*'], ['rm -rf $TMPDIR/*', '*'], ['S=/tmp/a; eval "$Z"; rm -rf $S/x', '*'], ['rm -rf /tmp/*/../../home', '*'],
+    ['(cd sub && make); rm -rf dist', '/project/dist'], ['(cd sub; rm -rf dist)', '/project/sub/dist'], ['a && cd sub; rm -rf dist', '*'],
+    ['if cd sub; then :; fi; rm -rf dist', '*'], ['cd - ; rm -rf dist', '*'], ['pushd a; rm -rf x', '*'], ['cd $U; cd /q; rm -rf x', '/q/x'],
+  ]) assert.equal(removed(command), expected, command);
+  assert.deepEqual(actions('git -C /other checkout -- f'), [action('git.discard', '/other/f')]);
+});
+
+test('scratch work in containers, trial installs and empty folders raise no question; the rest still does', () => {
+  for (const command of ['docker exec app rm -rf /tmp/a', "docker exec app sh -c 'cd /app && build; rm -rf /tmp/out'", 'find a -type d -empty -delete',
+    'cd /tmp/probe && npm install x', "docker exec app sh -c 'mkdir -p /tmp/p && cd /tmp/p && composer require a/b'", 'composer require a/b --dry-run',
+    'docker run --rm -v /tmp/a:/app image composer require a/b']) assert.deepEqual(actions(command), [], command);
+  for (const command of ['docker exec app rm -rf /app', 'docker exec app rm -rf /tmp/../app', 'docker exec app rm -rf /tmp', 'find a -empty -o -name x -delete',
+    'cd /tmp/a && npm install -g x', 'cd /tmp/a && pip install x', 'cd /tmp/a && npm --prefix /project install x', 'docker run --rm -v /project:/app image rm -rf /app/x',
+    'docker run -v /tmp/a:/app image composer require a/b']) assert.equal(actions(command).length, 1, command);
+  assert.deepEqual(full('W=/work/trees/a; git worktree add -b fix "$W" HEAD').worktrees, ['/work/trees/a']);
 });
 
 test('Laravel fresh/wipe and explicit database drop commands are detected', () => {
@@ -123,9 +148,9 @@ test('literal shell redirection identifies write paths including descriptors and
 });
 
 test('cp/mv/tee/touch expose destination writes, not source reads', () => {
-  assert.deepEqual(actions('cp source ../outside'), [action('file.write', '/outside')]);
-  assert.deepEqual(actions('mv -f source /tmp/target'), [action('file.write', '/tmp/target')]);
-  assert.deepEqual(actions('cp -t ../outside first second'), [action('file.write', '/outside')]);
+  assert.deepEqual(actions('cp dir/source ../outside'), [{ ...action('file.write', '/outside'), into: ['source'] }]);
+  assert.deepEqual(actions('mv -f source /tmp/target'), [{ ...action('file.write', '/tmp/target'), into: ['source'] }]);
+  assert.deepEqual(actions('cp -t ../outside first second'), [{ ...action('file.write', '/outside'), into: ['first', 'second'] }]);
   assert.deepEqual(actions('tee -a first "../other file"'), [
     action('file.write', '/project/first'), action('file.write', '/other file')]);
   assert.deepEqual(actions('touch -r template first second'), [

@@ -3,7 +3,7 @@
 // name, and how the run went.
 import { t, currentLanguage } from './i18n.js';
 import { durationText } from './history.js';
-import { RUN_COLORS, roleIcon, svgOf, agentTreeGutterSvg } from './visuals.js';
+import { RUN_COLORS, roleIcon, runningTime, svgOf, agentTreeGutterSvg, wrappedRows } from './visuals.js';
 import { checklistSummary } from './checklist.js';
 
 export const runState = agent => agent.detained ? 'detained' : agent.status;
@@ -17,28 +17,34 @@ export function runFacts(agent) {
 }
 
 // agent: a run from sessionTimeline, or the main thread ({ main: true, model, turns, calls }).
-export function timelineRow(h, surface, agent, { tree = null, hasChildren = false, onPress = null, size = 18, key, effects = true } = {}) {
+export function timelineRow(h, surface, agent, { tree = null, hasChildren = false, onPress = null, size = 18, key, effects = true, columns = 80 } = {}) {
   const Svg = svgOf(h, surface), main = agent.main === true;
   const root = main || agent.missingParent === true, parents = tree?.ancestors.map(row => row.nextSibling) ?? [];
   const color = main ? '#E9A23B' : agent.missingParent ? RUN_COLORS.unfinished : RUN_COLORS[runState(agent)] ?? RUN_COLORS.done;
-  let gutter;
-  if (Svg && (root || tree)) {
-    const drawn = agentTreeGutterSvg({ parents, nextSibling: tree?.nextSibling, hasChildren, color, root });
-    gutter = Svg({ source: drawn.source, alt: '', width: drawn.width, height: drawn.height });
-  } else if (root || tree) gutter = h.Text({ dimColor: true, children: root ? '◆ ' :
-    parents.map(continues => continues ? '│  ' : '   ').join('') + (tree.nextSibling ? '├─ ' : '└─ ') });
-  if (agent.missingParent) return h.Box({ key: 'history-missing-root', flexDirection: 'row', alignItems: 'center', gap: 1,
-    children: [gutter, h.Text({ dimColor: true, children: t('history.parentUnavailable') })] });
-  const icon = roleIcon(h, surface, main ? 'main' : agent.role, size, agent.detained ? { detained: true } : { animate: effects && agent.status === 'running' }, main ? t('pane.agentKind.main') : t('role.' + agent.role));
   const name = main ? t('pane.agentKind.main') : tree ? `${agent.name} · ${agent.agentId.slice(0, 8)}` : agent.name;
   const facts = main ? [shortModel(agent.model), t('history.turns', { count: agent.turns }), t('history.calls', { count: agent.calls })].filter(Boolean).join(' · ')
     : [shortModel(agent.model), runFacts(agent)].filter(Boolean).join(' · ');
+  // A narrow panel puts what does not fit on the next line; the branch line follows it down.
+  const cells = Math.max(12, columns - 5 - (tree ? 3 * (parents.length + 1) : 0));
+  const rows = agent.missingParent || !(root || tree) ? 1 : wrappedRows([name, ...(main ? [] : [t('role.' + agent.role)]), facts], cells, Boolean(Svg));
+  let gutter;
+  if (Svg && (root || tree)) {
+    const drawn = agentTreeGutterSvg({ parents, nextSibling: tree?.nextSibling, hasChildren, color, root, rows });
+    gutter = Svg({ source: drawn.source, alt: '', width: drawn.width, height: drawn.height });
+  } else if (root || tree) gutter = h.Text({ dimColor: true, children: (root ? '◆ ' :
+    parents.map(continues => continues ? '│  ' : '   ').join('') + (tree.nextSibling ? '├─ ' : '└─ ')) +
+    ('\n' + (root ? hasChildren ? '│ ' : '  ' : parents.map(continues => continues ? '│  ' : '   ').join('') + (tree.nextSibling ? '│  ' : '   '))).repeat(rows - 1) });
+  if (agent.missingParent) return h.Box({ key: 'history-missing-root', flexDirection: 'row', alignItems: 'center', gap: 1,
+    children: [gutter, h.Text({ dimColor: true, children: t('history.parentUnavailable') })] });
+  const icon = roleIcon(h, surface, main ? 'main' : agent.role, size, agent.detained ? { detained: true } : { animate: effects && agent.status === 'running' }, main ? t('pane.agentKind.main') : t('role.' + agent.role));
   const runKey = key ?? 'run:' + (agent.agentId ?? 'main');
-  const title = h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: name });
-  return h.Box({ key: onPress ? 'row:' + runKey : runKey, flexDirection: 'row', alignItems: 'center', gap: 1, children: [...(gutter ? [gutter] : []), icon,
+  const title = h.Text({ bold: true, children: name });
+  return h.Box({ key: onPress ? 'row:' + runKey : runKey, flexDirection: 'row', alignItems: rows > 1 ? 'flex-start' : 'center', gap: 1, children: [
+    ...(gutter ? [h.Box({ flexShrink: 0, children: [gutter] })] : []), h.Box({ flexShrink: 0, children: [icon] }),
+    h.Box({ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 1, flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
     onPress ? h.Button({ key: runKey, plain: true, onPress, children: [title] }) : title,
-    ...(main ? [] : [h.Text({ color, maxLines: 1, children: t('role.' + agent.role) })]),
-    h.Text({ dimColor: true, maxLines: 1, wrap: 'truncate', children: facts })] });
+    ...(main ? [] : [h.Text({ color, children: t('role.' + agent.role) })]),
+    h.Text({ dimColor: true, children: facts })] })] });
 }
 
 export function sessionProgressDetails(h, timeline, contextPercent) {
@@ -86,10 +92,13 @@ export function historyCheckRows(h, checks, agents) {
 
 export function checklistTaskRows(h, tasks, compact = false) {
   return tasks.map(task => {
+    const words = [task.stage, task.label, t('progress.task.' + task.status)].filter(Boolean).join(' · ');
+    const cut = compact ? { maxLines: 1, wrap: 'truncate' } : {};
+    const clock = task.startedAt !== null && task.endedAt === null ? runningTime(h, 'task-time:' + task.id, { startedAt: task.startedAt, before: '· ' }) : null;
+    if (clock) return h.Box({ key: 'task:' + task.id, flexDirection: 'row', gap: 1, children: [
+      h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...cut, children: words })] }), h.Box({ flexShrink: 0, children: [clock] })] });
     const time = task.startedAt === null ? '' : durationText((task.endedAt ?? Date.now()) - task.startedAt);
-    return h.Text({ key: 'task:' + task.id, ...(compact ? { maxLines: 1, wrap: 'truncate' } : {}), children: [
-      task.stage, task.label, t('progress.task.' + task.status), time,
-    ].filter(Boolean).join(' · ') });
+    return h.Text({ key: 'task:' + task.id, ...cut, children: [words, time].filter(Boolean).join(' · ') });
   });
 }
 
@@ -104,6 +113,6 @@ export function checklistView(h, checklist, { tasks, controls, clear }) {
       ...(summary.total && clear ? [h.Button({ key: 'session-checklist-clear', plain: true, label: t('progress.clear'), onPress: clear })] : []),
     ] }),
     ...controls,
-    ...checklistTaskRows(h, tasks, true),
+    ...checklistTaskRows(h, tasks),
   ] });
 }

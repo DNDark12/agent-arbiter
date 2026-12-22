@@ -225,7 +225,6 @@ Object.assign(TEXT.vi, {
 Object.assign(TEXT.en, {
  'settings.section.ruleBatches':'Project rule batches',
  'settings.confirm.rule-batch':'Project saves to project memory. Global applies across projects in this Claude profile. Choose Skip to leave a rule out.',
- 'settings.confirm.rule-memory':'Use this folder for the current project’s private Arbiter rules?',
  'settings.confirm.export-arbiter':'Copy the memory ARBITER.md to the repo and add a reference? The repo copy takes priority after export.',
  'settings.confirm.rule-lines':'Send these lines from ARBITER.md to agents in this project? Arbiter did not write them. Accept only what you wrote or trust.',
  'pane.ruleLinesHint':'{count} line(s) in ARBITER.md are not approved, so agents do not receive them.','pane.ruleLinesReview':'Review lines',
@@ -238,7 +237,6 @@ Object.assign(TEXT.en, {
  'pane.ruleClassify':'Check this turn for project rules','pane.ruleClassified':'Checked for reusable rules. Eligible batches appear in the Inbox.',
  'pane.ruleBatchesWaiting':'Review {count} rule batch(es)','pane.ruleBatchesNone':'No rule batches waiting.',
  'pane.ruleCatalogCounts':'{project} Project rules · {global} Global rules',
- 'pane.ruleMemory':'Claude project memory folder','pane.ruleMemorySet':'Choose memory folder',
  'pane.ruleRepoPriority':'Repository ARBITER.md is the active project copy.','pane.ruleExport':'Export ARBITER.md',
  'pane.ruleWithdrawFinding':'Withdraw confirmed finding','pane.ruleRepeatPoints':'−{points} trust from repeat rule violations',
  'pane.ruleConfirmFinding':'Confirm finding manually',
@@ -247,7 +245,6 @@ Object.assign(TEXT.en, {
 Object.assign(TEXT.vi, {
  'settings.section.ruleBatches':'Lô rule của project',
  'settings.confirm.rule-batch':'Project lưu rule vào memory riêng. Global áp dụng cho các project dùng chung profile Claude. Chọn Bỏ qua để loại một rule khỏi lô.',
- 'settings.confirm.rule-memory':'Dùng thư mục này để lưu rule riêng cho project hiện tại?',
  'settings.confirm.export-arbiter':'Sao chép ARBITER.md từ memory vào repo và thêm dòng dẫn? Bản repo sẽ được ưu tiên sau khi xuất.',
  'settings.confirm.rule-lines':'Gửi các dòng này trong ARBITER.md cho agent của project? Arbiter không viết các dòng này. Chỉ duyệt nội dung bạn tự viết hoặc tin cậy.',
  'pane.ruleLinesHint':'{count} dòng trong ARBITER.md chưa được duyệt nên agent không nhận được.','pane.ruleLinesReview':'Xem các dòng',
@@ -260,7 +257,6 @@ Object.assign(TEXT.vi, {
  'pane.ruleClassify':'Tìm rule từ lượt này','pane.ruleClassified':'Đã kiểm tra. Lô rule đủ điều kiện sẽ hiện trong Việc cần xử lý.',
  'pane.ruleBatchesWaiting':'Duyệt {count} lô rule','pane.ruleBatchesNone':'Không có lô rule chờ duyệt.',
  'pane.ruleCatalogCounts':'{project} rule Project · {global} rule Global',
- 'pane.ruleMemory':'Thư mục memory của project trong Claude','pane.ruleMemorySet':'Chọn thư mục memory',
  'pane.ruleRepoPriority':'Project đang ưu tiên ARBITER.md trong repo.','pane.ruleExport':'Xuất ARBITER.md',
  'pane.ruleWithdrawFinding':'Thu hồi finding đã xác nhận','pane.ruleRepeatPoints':'−{points} điểm tín nhiệm do vi phạm rule đã có',
  'pane.ruleConfirmFinding':'Xác nhận finding thủ công',

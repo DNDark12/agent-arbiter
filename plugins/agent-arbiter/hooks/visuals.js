@@ -225,63 +225,78 @@ const LANE = 10, GUTTER_HEIGHT = 22, SHOWN_LANES = 4;
 // The left edge of one timeline row: the main thread as a line at the left, and
 // this run as a dot on its lane, joined to the thread when it ran beside others.
 // first/last: the thread starts or ends at this row. Lanes past the fourth share it.
-export function timelineGutterSvg({ lane = 0, lanes = 1, color, first = false, last = false, main = false }) {
+// rows: how many lines of text stand beside the edge.
+const ROW_HEIGHT = 20;
+const gutterHeight = rows => GUTTER_HEIGHT + (rows - 1) * ROW_HEIGHT;
+export function timelineGutterSvg({ lane = 0, lanes = 1, color, first = false, last = false, main = false, rows = 1 }) {
   const shown = Math.min(SHOWN_LANES, Math.max(1, lanes)), at = Math.min(lane, shown - 1);
-  const width = shown * LANE + 4, x0 = 6, x = x0 + at * LANE, mid = GUTTER_HEIGHT / 2, fill = paint(color);
-  const parts = [`<rect x="${x0 - 0.75}" y="${first ? mid : 0}" width="1.5" height="${first && last ? 0 : first || last ? mid : GUTTER_HEIGHT}" fill="#8F9BB1" opacity="0.55"/>`];
+  const width = shown * LANE + 4, x0 = 6, x = x0 + at * LANE, mid = GUTTER_HEIGHT / 2, fill = paint(color), height = gutterHeight(rows);
+  const parts = [`<rect x="${x0 - 0.75}" y="${first ? mid : 0}" width="1.5" height="${first && last ? 0 : last ? mid : first ? height - mid : height}" fill="#8F9BB1" opacity="0.55"/>`];
   if (at > 0) parts.push(`<path d="M${x0} ${mid - 6} Q${x0} ${mid} ${x0 + 6} ${mid} L${x} ${mid}" stroke="${fill}" stroke-width="1.5" fill="none" opacity="0.8"/>`);
   parts.push(main ? `<rect x="${x - 4}" y="${mid - 4}" width="8" height="8" rx="2" fill="${fill}"/>` : `<circle cx="${x}" cy="${mid}" r="3.5" fill="${fill}"/>`);
-  return { width, height: GUTTER_HEIGHT, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${GUTTER_HEIGHT}" viewBox="0 0 ${width} ${GUTTER_HEIGHT}">${parts.join('')}</svg>` };
+  return { width, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${parts.join('')}</svg>` };
 }
 
 // The same edge in a terminal: the thread, and a branch per lane past the first.
-export function timelineGutterText({ lane = 0, lanes = 1, last = false }) {
+export function timelineGutterText({ lane = 0, lanes = 1, last = false, rows = 1 }) {
   const shown = Math.min(SHOWN_LANES, Math.max(1, lanes)), at = Math.min(lane, shown - 1);
-  return (last && at === 0 ? '└' : '├') + '─'.repeat(1 + 2 * at) + ' ';
+  return (last && at === 0 ? '└' : '├') + '─'.repeat(1 + 2 * at) + ' ' + (last ? '' : '\n│').repeat(rows - 1);
 }
 
-export function agentTreeGutterSvg({ parents = [], nextSibling = false, hasChildren = false, color, root = false }) {
+export function agentTreeGutterSvg({ parents = [], nextSibling = false, hasChildren = false, color, root = false, rows = 1 }) {
   const depth = root ? 0 : parents.length + 1;
   const xAt = index => 6 + index * LANE;
-  const x = xAt(depth), mid = GUTTER_HEIGHT / 2, width = x + 8, fill = paint(color);
-  const segments = parents.flatMap((continues, index) => continues ? [`M${xAt(index)} 0V${GUTTER_HEIGHT}`] : []);
+  const x = xAt(depth), mid = GUTTER_HEIGHT / 2, width = x + 8, fill = paint(color), height = gutterHeight(rows);
+  const segments = parents.flatMap((continues, index) => continues ? [`M${xAt(index)} 0V${height}`] : []);
   if (depth) {
     const parent = xAt(depth - 1);
-    segments.push(`M${parent} 0V${nextSibling ? GUTTER_HEIGHT : mid}`, `M${parent} ${mid}H${x}`);
+    segments.push(`M${parent} 0V${nextSibling ? height : mid}`, `M${parent} ${mid}H${x}`);
   }
-  if (hasChildren) segments.push(`M${x} ${mid}V${GUTTER_HEIGHT}`);
+  if (hasChildren) segments.push(`M${x} ${mid}V${height}`);
   const edge = `<path d="${segments.join(' ')}" stroke="#8F9BB1" stroke-width="1.5" opacity="0.75" fill="none"/>`;
   const node = root ? `<rect x="${x - 4}" y="${mid - 4}" width="8" height="8" rx="2" fill="${fill}"/>`
     : `<circle cx="${x}" cy="${mid}" r="3.5" fill="${fill}"/>`;
-  return { width, height: GUTTER_HEIGHT, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${GUTTER_HEIGHT}">${edge}${node}</svg>` };
+  return { width, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${edge}${node}</svg>` };
 }
 
 // One subagent as a thin strip under the band's bar: tinted by how its run
-// stands, a twinkle while it works, its name at the left and a figure at the
-// right. Drawn as one picture so the strip and its words never drift apart.
+// stands, a twinkle while it works. Its words are native text over the picture,
+// so the picture, and its animation, stays the same until the run's state changes.
 export const STRIP_HEIGHT = 16;
 export const MIN_STRIP_WIDTH = 80;
-// Room around a strip inside its picture, so strips stand apart from the bar and from each other.
+// Room around a strip inside its picture, so strips stand apart from each other.
 const STRIP_PAD = 4;
-export function agentStripSvg({ name, figure = '', state = 'running', width = 300, first = false, effects = true }) {
+export function agentStripSvg({ state = 'running', width = 300, effects = true }) {
   const color = paint(RUN_COLORS[state] ?? RUN_COLORS.done), w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
-  const top = first ? STRIP_PAD * 2 : STRIP_PAD, height = top + STRIP_HEIGHT + STRIP_PAD, mid = top + r;
-  const font = 'font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11"';
-  const figureLimit = Math.max(4, Math.floor((w * 0.48 - 8) / 6.4));
-  const chars = [...String(figure)];
-  const visibleFigure = chars.length > figureLimit ? chars.slice(0, figureLimit - 1).join('') + '…' : figure;
-  const room = Math.max(0, Math.floor((w - 24 - (visibleFigure ? textWidth(visibleFigure) + 14 : 0)) / 6.4));
-  const shown = [...String(name)].length > room ? [...String(name)].slice(0, Math.max(1, room - 1)).join('') + '…' : String(name);
+  const height = STRIP_HEIGHT + STRIP_PAD * 2, mid = height / 2, moving = effects && state === 'running';
+  // The twinkle stays clear of the time at the right.
   const twinkle = [];
-  if (effects && state === 'running') for (let x = 22; x < w - 10; x += 6) {
-    const y = top + 4 + Math.floor(hash(x * 31) * 3) * 3;
+  if (moving) for (let x = 22; x < w - (w > 240 ? 150 : 10); x += 6) {
+    const y = STRIP_PAD + 4 + Math.floor(hash(x * 31) * 3) * 3;
     if (hash(x * 17) > .45) continue;
     twinkle.push(`<rect x="${x}" y="${y}" width="2" height="2" fill="${color}" opacity=".35" class="tw" style="animation-delay:-${(hash(x * 7) * 2.4).toFixed(2)}s"/>`);
   }
-  const style = '<style>:root{color-scheme:light dark}@media (prefers-reduced-motion: no-preference) { .tw { animation: tw 2.4s ease-in-out infinite } .dot { animation: tw 1.6s ease-in-out infinite } } @keyframes tw { 50% { opacity: .9 } } .nm { fill: #E6E6E6 } .stat{fill:#D5DEEB} @media (prefers-color-scheme: light) { .nm,.stat { fill: #263444 } }</style>';
+  const style = moving ? '<style>@media (prefers-reduced-motion: no-preference) { .tw { animation: tw 2.4s ease-in-out infinite } .dot { animation: tw 1.6s ease-in-out infinite } } @keyframes tw { 50% { opacity: .9 } }</style>' : '';
   return { width: w, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${height}" viewBox="0 0 ${w} ${height}">${style}` +
-    `<rect y="${top}" width="${w}" height="${STRIP_HEIGHT}" rx="${r}" fill="${color}" fill-opacity=".15"/>${twinkle.join('')}` +
-    `<circle cx="${r + 2}" cy="${mid}" r="3" fill="${color}"${effects && state === 'running' ? ' class="dot"' : ''}/>` +
-    `<text x="${r + 10}" y="${mid + 4}" ${font} class="nm">${escapeText(shown)}</text>` +
-    (visibleFigure ? `<text x="${w - 8}" y="${mid + 4}" ${font} text-anchor="end" class="stat">${escapeText(visibleFigure)}</text>` : '') + '</svg>' };
+    `<rect y="${STRIP_PAD}" width="${w}" height="${STRIP_HEIGHT}" rx="${r}" fill="${color}" fill-opacity=".15"/>${twinkle.join('')}` +
+    `<circle cx="${r + 2}" cy="${mid}" r="3" fill="${color}"${moving ? ' class="dot"' : ''}/></svg>` };
+}
+
+// A time that counts by itself where the surface can run one, else null.
+export function runningTime(h, key, { startedAt, before = '', after = '', text = {} }) {
+  return h.Client && Number.isFinite(startedAt) ? h.Client({ key, module: './clock.js', props: { startedAt, before, after, text } }) : null;
+}
+
+// How many rows words take side by side in a number of cells, each kept whole
+// while it fits. drawn: proportional app text, whose letters are narrower than a cell.
+const CELL_PX = 8, BODY_SCALE = 13 / 11;
+export function wrappedRows(words, cells, drawn = false) {
+  let rows = 1, used = 0;
+  for (const word of words) {
+    const length = drawn ? textWidth(word) * BODY_SCALE / CELL_PX : [...word].length;
+    if (used && used + 1 + length > cells) { rows++; used = 0; }
+    rows += Math.max(0, Math.ceil(length / cells) - 1);
+    used = Math.min(cells, used + (used ? 1 : 0) + length);
+  }
+  return rows;
 }

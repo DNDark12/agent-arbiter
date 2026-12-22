@@ -1,7 +1,7 @@
 import { t } from './i18n.js';
 import { runState } from './history-view.js';
 import { RUN_COLORS } from './visuals.js';
-import { COLORS, svgOf, textWidth, timelineGutterSvg, timelineGutterText } from './visuals.js';
+import { COLORS, svgOf, timelineGutterSvg, timelineGutterText, wrappedRows } from './visuals.js';
 
 const DAY_MS = 86400000;
 const decisionColor = state => state === 'open' ? COLORS.review :
@@ -41,29 +41,23 @@ export function progressItems(snapshot, kind, now = Date.now()) {
 export function progressGraph(h, surface, kind, items, columns, more) {
   const Svg = svgOf(h, surface);
   const lanes = kind === 'reviews' ? 2 : 1;
-  const gutterWidth = Svg ? lanes + 1 : lanes * 2 + 1;
-  const statusCells = Math.max(1, ...items.map(({status = ''}) =>
-    Svg ? Math.ceil(textWidth(status) / 8) + 1 : [...status].length + 2));
-  const statusWidth = Math.min(statusCells, Math.max(1, Math.floor(columns / 3)));
+  const gutterWidth = Svg ? lanes + 1 : lanes * 2 + 1, cells = Math.max(12, columns - gutterWidth - (Svg ? 3 : 1));
   return h.Box({ key: 'progress-tree-' + kind, flexDirection: 'column', children: [
     ...items.map((item, index) => {
       const lane = item.branch ? 1 : 0, first = index === 0, last = index === items.length - 1;
+      // Nothing is cut in a narrow panel: the status, then the title, go on below.
+      const rows = wrappedRows([item.title, ...(item.status ? [item.status] : [])], cells, Boolean(Svg));
       const gutter = Svg ? (() => {
-        const drawn = timelineGutterSvg({ lane, lanes, color: item.color, first, last });
+        const drawn = timelineGutterSvg({ lane, lanes, color: item.color, first, last, rows });
         return Svg({ source: drawn.source, alt: item.branch ? '↳' : '●', width: drawn.width, height: drawn.height });
-      })() : h.Text({ color: item.color, children: timelineGutterText({ lane, lanes, last }) });
-      return h.Box({ key: 'progress:' + item.key, flexDirection: 'row', alignItems: 'center', gap: 1, children: [
+      })() : h.Text({ color: item.color, children: timelineGutterText({ lane, lanes, last, rows }) });
+      return h.Box({ key: 'progress:' + item.key, flexDirection: 'row', alignItems: rows > 1 ? 'flex-start' : 'center', gap: 1, children: [
         h.Box({ width: gutterWidth, flexShrink: 0, children: [gutter] }),
-        h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, flexGrow: 1, flexShrink: 1, minWidth: 0,
+        h.Box({ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', columnGap: 1, flexGrow: 1, flexShrink: 1, minWidth: 0,
           ...(Svg ? { paddingX: 1, ...(item.status ? { backgroundColor: item.color + '14' } : {}) } : {}),
           children: [
-            h.Box({ flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
-              h.Text({ bold: !item.branch, maxLines: 1, wrap: 'truncate', children: item.title }),
-            ] }),
-            ...(item.status ? [h.Box({ width: statusWidth, flexShrink: 0,
-              alignItems: statusCells <= statusWidth ? 'flex-end' : 'stretch', children: [
-                h.Text({ color: item.color, size: 'caption', maxLines: 1, wrap: 'truncate', children: item.status }),
-              ] })] : []),
+            h.Text({ bold: !item.branch, children: item.title }),
+            ...(item.status ? [h.Text({ color: item.color, size: 'caption', children: item.status })] : []),
           ],
         }),
       ] });

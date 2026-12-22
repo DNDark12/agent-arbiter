@@ -206,6 +206,31 @@ test('text nobody approved in a repo or memory ARBITER.md never reaches an agent
 test('hidden characters in a waiting line are shown to the person',()=>{
   assert.equal(visibleLine('- Safe\u202e text\u200b.'),'- Safe\\u{202e} text\\u{200b}.');
   assert.equal(visibleLine('- Kiểm tra kết quả.'),'- Kiểm tra kết quả.');
+  for(const code of [0xfe0f,0xe0100,0x3164,0x34f,0x2800,0xa0])assert.equal(visibleLine('a'+String.fromCodePoint(code)),`a\\u{${code.toString(16)}}`);
+});
+
+test('approving the first project rule finds the memory folder without asking',async t=>{
+  const approve=async(change=()=>{})=>{
+    const w=await fixture(t);
+    await fs.unlink(w.ctx.archiveRoot+'/rule-memory.json');
+    await change(w);
+    w.$.model={complete:async()=>result([draft])};
+    await classifyReview(w.$,w.ctx,await review(w,'first'));
+    const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+    await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+    assert.match((await rulesForPrompt(w.$,w.ctx,'verification','other')).text,/Confirm the tool result/);
+    const claims=JSON.parse(await fs.readFile(w.ctx.archiveRoot+'/rule-memory.json','utf8'));
+    return Object.keys(claims).find(path=>claims[path]===w.ctx.projectId).slice((w.ctx.configRoot+'/projects/').length);
+  };
+  const name=w=>w.ctx.projectRoot.replace(/[^A-Za-z0-9]/g,'-');
+  let own;
+  assert.equal(await approve(w=>{own=name(w);}),own+'/memory','no transcript yet: the name Claude gives the project');
+  assert.equal(await approve(w=>fs.writeFile(w.ctx.configRoot+'/projects/fixture/s.jsonl','')),'fixture/memory','the folder of this session');
+  assert.equal(await approve(w=>{own=name(w);w.$.settings.read=async()=>({autoMemoryDirectory:'/shared'});}),own+'/memory','a shared override is not adopted');
+  assert.equal(await approve(async w=>{
+    own=name(w)+'-'+w.ctx.projectId.slice(0,12);
+    await fs.writeFile(w.ctx.archiveRoot+'/rule-memory.json',JSON.stringify({[w.ctx.configRoot+'/projects/'+name(w)+'/memory']:'f'.repeat(64)}));
+  }),own+'/memory','another project with the same folder name keeps its own');
 });
 
 test('skipping the newest occurrence does not resurrect the same older proposal',async t=>{
