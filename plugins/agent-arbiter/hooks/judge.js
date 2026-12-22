@@ -11,11 +11,12 @@
 // brief, the full report and file contents are never stored.
 import { t } from './i18n.js';
 import { digest } from './ledger.js';
-import { emit, readProject } from './events.js';
+import { emit, withProjectEvents } from './events.js';
 import { redact, maskText, SECRET_FILE } from './privacy.js';
 import { loadProjectSettings } from './project-rules.js';
 import { citizenSummary, disciplineState, runRecord } from './discipline.js';
 import { roleOf, effectiveRole, briefProfile } from './roles.js';
+import { canClassifyReview, classifyReview } from './rule-batches.js';
 import { mainCitizen } from './citizens.js';
 
 // The default; a project may choose another in its settings (judgeModel).
@@ -55,7 +56,7 @@ const activity = new Map();
 const lastWrites = new Map();
 const MAX_WRITTEN_FILES = 2000;
 const judged = new Set();
-let inFlight = 0, inFlightMain = 0;
+const REVIEW_LEASE_MS = 90000;
 
 const runKey = (ctx, agentId) => agentId === null ? `${ctx.sessionId}:` : `${ctx.sessionId}:${agentId}`;
 const clip = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
@@ -64,7 +65,7 @@ export const CUT_MARK = ' [cut here by the court]';
 const cut = (value, limit) => typeof value === 'string' && value.length > limit ? value.slice(0, limit) + CUT_MARK : clip(value, limit);
 const mask = maskText;
 
-export function resetJudge() { briefs.clear(); activity.clear(); lastWrites.clear(); judged.clear(); inFlight = 0; tick = 0; }
+export function resetJudge() { briefs.clear(); activity.clear(); lastWrites.clear(); judged.clear(); tick = 0; }
 
 // The subagent in this session that last wrote file, other than the accuser.
 // None when a run whose record was cut may have written it: blaming an earlier
@@ -242,16 +243,22 @@ export function reduceReviews(events, projectId, now = Date.now()) {
   for (const event of list) {
     if (!HUMAN.has(event.data.source?.origin) || typeof event.data.reviewId !== 'string') continue;
     if (event.kind === 'judge.decision' && ['confirmed', 'dismissed'].includes(event.data.decision) && Number.isInteger(event.data.finding)) {
-      decisions.set(`${event.data.reviewId}:${event.data.finding}`, event.data.decision);
+      const key=`${event.data.reviewId}:${event.data.finding}`;
+      const prior=decisions.get(key);
+      if((event.data.sequence ?? 0)>=(prior?.sequence ?? 0))decisions.set(key,{ ...event.data, id:event.id });
     } else if (event.kind === 'judge.exemplar' && ['approved', 'rejected'].includes(event.data.decision)) {
       exemplars.set(event.data.reviewId, event.data.decision);
     }
   }
   return list.filter(event => event.kind === 'judge.review' && event.data.scores && Array.isArray(event.data.findings)).map(event => {
     const waiting = now - event.occurredAt < PENDING_DAYS * DAY_MS;
-    const findings = event.data.findings.map((finding, index) => ({ ...finding, index, ref: `${event.id.slice(0, 12)}-${index}`,
+    const findings = event.data.findings.map((finding, index) => {
+      const decision=decisions.get(`${event.id}:${index}`);
       // Only findings worth a decision wait for one; the rest are noted, with no effect.
-      state: decisions.get(`${event.id}:${index}`) ?? (!waiting ? 'expired' : needsDecision(finding, event.data.difficulty ?? 'medium') ? 'open' : 'noted') }));
+      return { ...finding, index, ref: `${event.id.slice(0,12)}-${index}`, decisionId:decision?.id ?? null,
+        decisionSequence:decision?.sequence ?? 0, automatic:decision?.source?.auto === true,
+        state:decision?.decision ?? (!waiting ? 'expired' : needsDecision(finding, event.data.difficulty ?? 'medium') ? 'open' : 'noted') };
+    });
     const disputed = findings.some(finding => finding.state === 'dismissed');
     const quality = qualityOf(event.data.scores);
     const worthy = event.data.exemplar?.worthy === true && !findings.some(finding => finding.state !== 'dismissed') &&
@@ -267,11 +274,30 @@ export function reduceReviews(events, projectId, now = Date.now()) {
 }
 
 export function judgeUsage(events, projectId, now = Date.now()) {
-  const reviews = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId && event.kind === 'judge.review');
+  const reviews = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId && event.kind === 'judge.review' && !event.data?.plaintiff);
   const sum = field => reviews.reduce((total, event) => total + (Number.isFinite(event.data?.usage?.[field]) ? event.data.usage[field] : 0), 0);
   const today = reviews.filter(event => now - event.occurredAt < DAY_MS);
   return { trials: reviews.length, today: today.length, mainToday: today.filter(event => event.agentId === null).length,
     inputTokens: sum('input_tokens'), outputTokens: sum('output_tokens') };
+}
+
+// Count the reviews and leases of every session under the project lock before
+// reserving a slot.
+function reserveReview($, ctx, agentId, trial) {
+  return withProjectEvents($, ctx, async events => {
+    const now = Date.now();
+    if (events.some(event => event.kind === 'judge.review' && event.data.trial === trial)) return null;
+    const usage = judgeUsage(events, ctx.projectId, now);
+    const closed = new Set(events.filter(event => event.kind === 'judge.review' || event.kind === 'judge.reservation.released')
+      .map(event => event.data.reservation));
+    const active = events.filter(event => event.kind === 'judge.reservation' &&
+      now - event.occurredAt < REVIEW_LEASE_MS && !closed.has(event.id));
+    if (usage.today + active.length >= DAILY_TRIALS ||
+        agentId === null && usage.mainToday + active.filter(event => event.agentId === null).length >= MAIN_DAILY_TRIALS ||
+        active.some(event => event.data.trial === trial)) return null;
+    const reservation = await emit($, ctx, agentId, 'judge.reservation', crypto.randomUUID(), { trial });
+    return { reservation, events };
+  });
 }
 
 async function evidenceFiles($, ctx, list) {
@@ -308,26 +334,24 @@ export async function judgeRun($, ctx, turn) {
     if (!list.some(entry => evidenceTools.has(entry.tool) && entry.status === 'completed')) return null;
     // A main turn's brief is removed above, so it is judged once without being remembered here.
     const trial = `${key}:${turn.turnId ?? ''}`;
-    if (!main) {
-      if (judged.has(trial)) return null;
-      judged.add(trial);
-    }
+    if (!main && judged.has(trial)) return null;
     const settings = await loadProjectSettings($, ctx);
     if (settings.mode === 'off' || !settings.judge) return null;
-    const usage = judgeUsage((await readProject($, ctx)).events, ctx.projectId);
-    if (usage.today + inFlight >= DAILY_TRIALS) return null;
-    // Main turns are many: they may take only part of the day's reviews, so
-    // subagent runs are still reviewed.
-    if (main && usage.mainToday + inFlightMain >= MAIN_DAILY_TRIALS) return null;
-    inFlight += 1;
-    if (main) inFlightMain += 1;
+    const reserved = await reserveReview($, ctx, agentId, trial);
+    if (!reserved) return null;
+    const { reservation, events } = reserved;
+    if (!main) judged.add(trial);
+    let published = false;
     try {
       const citizen = agentId === null ? mainCitizen(turn.usage?.model) : brief.citizen;
       const role = effectiveRole(citizen.name, brief.prompt, settings.roles), profile = briefProfile(brief.prompt);
       const files = await evidenceFiles($, ctx, list);
       let violations = [];
       if (agentId !== null) {
-        try { violations = runRecord(await disciplineState($, ctx), ctx.sessionId, agentId).violations.map(record => `${record.sanction}: ${record.ruleIds.join(', ')}`); }
+        try {
+          const discipline = await disciplineState($, ctx, true, false, events);
+          violations = runRecord(discipline, ctx.sessionId, agentId).violations.map(record => `${record.sanction}: ${record.ruleIds.join(', ')}`);
+        }
         catch { /* Keep the independently recorded evidence. */ }
       }
       const activityLines = [...(list.omitted ? [`(${list.omitted} earlier tool calls not shown)`] : []),
@@ -340,14 +364,17 @@ export async function judgeRun($, ctx, turn) {
       const verdict = reply?.isAnswered ? parseVerdict(reply.text) : null;
       if (!verdict) return null;
       const { accusations, ...review } = verdict;
-      const id = await emit($, ctx, agentId, 'judge.review', trial, { ...review, difficulty: profile.difficulty, judgeDifficulty: review.difficulty,
+      const id = await emit($, ctx, agentId, 'judge.review', trial, { ...review, trial, reservation, difficulty: profile.difficulty, judgeDifficulty: review.difficulty,
         citizen, turnId:turn.turnId ?? null, role, judgeModel: model,
         evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(turn.answer), files: files.map(file => file.path), toolCalls: list.length + (list.omitted ?? 0),
           ...(checks.length ? { checks } : {}) },
         usage: { input_tokens: reply.usage?.input_tokens ?? 0, output_tokens: reply.usage?.output_tokens ?? 0 } });
+      published = true;
       if (agentId !== null && PLAINTIFF_ROLES.has(role)) await fileComplaints($, ctx, agentId, citizen, accusations, id, settings.roles);
       return id;
-    } finally { inFlight -= 1; if (main) inFlightMain -= 1; }
+    } finally {
+      if (!published) await emit($, ctx, agentId, 'judge.reservation.released', reservation, { reservation }).catch(() => {});
+    }
   } catch { return null; }
 }
 
@@ -356,7 +383,20 @@ export async function judgeRun($, ctx, turn) {
 export async function decideFinding($, ctx, reviews, ref, decision, source) {
   const finding = reviews.flatMap(review => review.findings.map(item => ({ review, item }))).find(entry => entry.item.ref === ref && entry.item.state !== 'expired');
   if (!finding || !['confirmed', 'dismissed'].includes(decision)) return null;
-  return emit($, ctx, null, 'judge.decision', crypto.randomUUID(), { reviewId: finding.review.id, finding: finding.item.index, decision, source });
+  let needsClassification = false;
+  const id = await withProjectEvents($,ctx,async events=>{
+    const review = reduceReviews(events,ctx.projectId).find(review=>review.id===finding.review.id);
+    const latest = review?.findings[finding.item.index];
+    if(!latest || latest.state==='expired' || latest.state!==finding.item.state || latest.decisionId!==finding.item.decisionId)return null;
+    if (decision === 'confirmed') needsClassification = canClassifyReview(events, {
+      ...review, findings: review.findings.map(item => item.index === latest.index ? { ...item, state: 'confirmed' } : item),
+    });
+    return emit($,ctx,null,'judge.decision',crypto.randomUUID(),{
+      reviewId:finding.review.id,finding:finding.item.index,decision,source,sequence:latest.decisionSequence+1,
+    });
+  });
+  if (id && needsClassification) void classifyReview($,ctx,finding.review.id).catch(() => {});
+  return id;
 }
 
 export async function decideExemplar($, ctx, reviews, ref, decision, source) {

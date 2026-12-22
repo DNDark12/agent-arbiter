@@ -3,34 +3,56 @@ import { ACTIONS, EFFECTS, JUDGE_MODELS, loadProjectSettings, updateProjectSetti
 import { disciplineState, docket, releaseViolations } from './discipline.js';
 import { t, ruleLabel, actionLabel, currentLanguage } from './i18n.js';
 import { checkFinding, translateTexts, translated } from './review-assist.js';
-import { sessionTimeline, recentSessions, durationText } from './history.js';
-import { checklistView, sessionProgressDetails, timelineRow } from './history-view.js';
+import { sessionTimeline, recentSessions, readSessionTitles, durationText, agentTreeRows } from './history.js';
+import { checklistView, sessionProgressDetails, timelineRow, historyCheckRows } from './history-view.js';
 import { pendingWaits } from './notes.js';
 import { checklistOf, registerChecklistTool, saveChecklist } from './checklist.js';
 import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
 import { progressGraph, progressItems, progressTitle } from './progress-view.js';
-import { readProjectShared } from './events.js';
+import { readProjectShared, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
-import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults,promotionFile,promotionLine,promoteLesson,PROMOTED_HEADING} from './lessons.js';
+import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
+import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview} from './rule-batches.js';
+import {ruleCatalogs,ruleLocations,rememberRuleMemory,exportRulesPreview,exportProjectRules} from './rule-files.js';
 import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
 import {masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
-import {COLORS,levelRow,roleIcon} from './visuals.js';
+import {COLORS,levelRow,roleIcon,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
 import {pruneProject,RETENTION_DAYS} from './retention.js';
 
 const PANE='arbiter-rules', PAGE_SIZE=6;
-const MENU_ICONS={inbox:'◉',citizens:'◎',violations:'⚠︎',rules:'⚖︎',settings:'⚙︎'};
-const SECTION_ICONS={history:'◷',scores:'▥',lessons:'▤',reviews:'✓'};
+const TITLE_CACHE_MS=10000;
+const MAX_AUTO_TRANSLATION_ATTEMPTS=500;
+const SCALES='<path d="M7 2v10M4.5 12h5M2.5 4h9M3.5 4l-2 4h4l-2-4Zm7 0-2 4h4l-2-4Z"/>';
+const MENU_ICONS={
+  inbox:['◉','<circle cx="7" cy="7" r="5"/><circle cx="7" cy="7" r="2" fill="currentColor" stroke="none"/>'],
+  citizens:['◎','<circle cx="7" cy="4.5" r="2.2"/><path d="M2.5 12v-.5a4.5 3 0 0 1 9 0v.5"/>'],
+  violations:['⚠︎','<path d="M7 2 1.4 11.7h11.2L7 2Zm0 3.6v2.5m0 1.8h.01"/>'],
+  rules:['⚖︎',SCALES],
+  settings:['⚙︎','<circle cx="7" cy="7" r="3.7"/><circle cx="7" cy="7" r="1.2"/><path d="M7 1.5v1.8m0 7.4v1.8M1.5 7h1.8m7.4 0h1.8m-9.4-3.9 1.3 1.3m5.2 5.2 1.3 1.3m0-7.8-1.3 1.3m-5.2 5.2-1.3 1.3"/>'],
+};
+const SECTION_ICONS={
+  history:['◷','<circle cx="7" cy="7" r="5"/><path d="M7 4v3l2 1.4"/>'],
+  scores:['▥','<path d="M2 11.5h10M3 9V7m4 2V4m4 5V2.5"/>'],
+  lessons:['▤','<rect x="2.5" y="2" width="9" height="10" rx="1"/><path d="M5 5h4M5 7.5h4M5 10h2"/>'],
+  reviews:['✓','<path d="m2.5 7 3 3 6-6"/>'],
+  ruleBatches:['⚖︎',SCALES],
+};
+function navigationIcon(Svg,shape,selected=false){
+  const light=selected?'#f5f5f5':'#292929',dark=selected?'#292929':'#f5f5f5';
+  const source=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><style>:root{color:${light}}@media(prefers-color-scheme:dark){:root{color:${dark}}}</style><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">${shape}</g></svg>`;
+  return Svg({source,alt:'',width:14,height:14});
+}
 const states=new Map();
 function key(ctx){return `${ctx.archiveRoot}:${ctx.projectId}`;}
 function sessionKey(ctx){return `${key(ctx)}:${ctx.sessionId}`;}
 function stateFor(ctx){
   const id=sessionKey(ctx);
   if(!states.has(id))states.set(id,{tab:'inbox',scope:'project',search:'',group:'all',editor:null,confirm:null,message:'',
-    pending:false,maintenance:false,diagnostics:null,data:null,pages:{},violationFilter:'all',agentSection:'scores',scoreScope:'project',scoreKind:'all',agentSearch:'',lessonScope:'project',reviewFilter:'pending',detail:null,
+    pending:false,settingsSection:'project',maintenance:false,diagnostics:null,data:null,pages:{},violationFilter:'all',agentSection:'scores',scoreScope:'project',scoreKind:'all',agentSearch:'',lessonScope:'project',reviewFilter:'pending',detail:null,
     busy:new Set(),autoRun:null,autoResult:null,autoNotes:new Map(),translating:false,translationMessage:null,pinChecked:false,pinOpening:false,opened:false,dismissed:false});
   return states.get(id);
 }
@@ -38,7 +60,7 @@ const inScope=(ctx,state,item)=>state.scope==='project' || item.sessionId===ctx.
 // A time as the person reads it: their own clock, to the minute.
 function localTime(at){const date=new Date(at);return new Date(at-date.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');}
 function redraw($){$.ui.invalidate('ui.render');}
-function change($,state,values){Object.assign(state,values);redraw($);}
+function change($,state,values){Object.assign(state,values);state.viewRevision=(state.viewRevision ?? 0)+1;redraw($);}
 function iconButton(h,key,icon,onPress){
   return h.Button({key,label:icon,plain:true,onPress});
 }
@@ -49,7 +71,7 @@ async function runAction($,ctx,action){
   try{
     const current=await observationContext($,{recoverPreferences:true});
     if(key(current)!==key(ctx))throw new Error(t('settings.projectChanged'));
-    state.message=await action() || t('pane.saved');state.data=null;return true;
+    state.message=await action(current) || t('pane.saved');state.data=null;return true;
   }catch(error){state.message=errorText(error);return false;}
   finally{state.pending=false;redraw($);}
 }
@@ -68,7 +90,7 @@ async function confirmAction($,ctx){
     if(await mutate($,ctx,latest=>deleteUserRule(latest,confirmation.rule.id,confirmation.rule)))change($,state,{confirm:null,message:t('pane.deleted')});
     return;
   }
-  const success=await runAction($,ctx,async()=>{
+  const success=await runAction($,ctx,async current=>{
     if(confirmation.type==='reset'){await resetRules($,ctx);return t('pane.resetDone');}
     if(confirmation.type==='release' || confirmation.type==='release-all'){
       if(state.scope==='thread' && await $.session.id()!==ctx.sessionId)throw new Error(t('panel.threadChanged'));
@@ -85,11 +107,18 @@ async function confirmAction($,ctx){
       if(lesson.text!==confirmation.lesson.text || lesson.role!==confirmation.lesson.role)throw new Error(t('settings.changed'));
       const added=await shareLessons($,ctx,[lesson]);return t(added.length?'pane.shared':'pane.sharedAlready');
     }
-    if(confirmation.type==='promote'){
-      const lesson=(await projectLessons($,ctx,await loadProjectSettings($,ctx))).find(lesson=>lesson.id===confirmation.lesson.id);
-      if(!lesson)throw new Error(t('cmd.lessonNone'));
-      if(lesson.text!==confirmation.lesson.text || lesson.kind!==confirmation.lesson.kind)throw new Error(t('settings.changed'));
-      const result=await promoteLesson($,ctx,lesson,confirmation.target);return t(result.added?'pane.promoted':'pane.promotedAlready',{file:result.file});
+    if(confirmation.type==='rule-batch'){
+      const items=confirmation.batch.items.filter(item=>confirmation.scopes[item.id]!=='skip').map(item=>({...item,scope:confirmation.scopes[item.id]}));
+      return t('pane.ruleBatchSaved',{count:await decideRuleBatch($,current,confirmation.batch,items)});
+    }
+    if(confirmation.type==='export-arbiter'){
+      await exportProjectRules($,current,confirmation.preview);
+      return t('pane.ruleExported');
+    }
+    if(confirmation.type==='rule-memory'){
+      await rememberRuleMemory($,current,confirmation.directory);
+      state.ruleMemoryDraft='';
+      return t('pane.saved');
     }
     if(confirmation.type==='unshare'){const removed=await unshareLessons($,ctx,confirmation.lesson.id);return t('cmd.unshared',{count:removed.length});}
     if(confirmation.type==='quarantine'){
@@ -98,7 +127,11 @@ async function confirmAction($,ctx){
     if(confirmation.type==='cleanup'){
       const result=await pruneProject($,ctx);return result.skipped || t('cmd.cleanup',{parts:result.parts,days:RETENTION_DAYS,removed:result.removed});
     }
-    if(confirmation.type==='purge-project' || confirmation.type==='purge-all')return (await purgeData($,ctx,confirmation.type==='purge-all')).text;
+    if(confirmation.type==='purge-project' || confirmation.type==='purge-all'){
+      const result=await purgeData($,ctx,confirmation.type==='purge-all');
+      if(result.deleted)state.globalScores=null;
+      return result.text;
+    }
     throw new Error('Unknown pane action');
   });
   if(success){
@@ -113,9 +146,20 @@ function confirmationView($,h,ctx,state){
   const label=c.type==='reset'?'pane.confirm.reset':c.type==='delete'?'pane.confirm.delete':
     c.type==='release-all' && state.scope==='thread'?'settings.confirm.release-thread':'settings.confirm.'+c.type;
   return h.Box({flexDirection:'column',gap:1,children:[
-    h.Text({children:t(label,{rule:c.rule?ruleLabel(c.rule):'',count:c.count || 1,days:RETENTION_DAYS,name:ctx.projectRoot.split('/').at(-1),file:c.file || ''})}),
-    ...(c.lesson && c.type!=='promote'?[h.Text({children:c.lesson.text})]:[]),
-    ...(c.type==='promote'?[h.Box({mono:true,flexDirection:'column',children:[h.Text({children:PROMOTED_HEADING}),h.Text({children:promotionLine(c.lesson)})]})]:[]),
+    h.Text({children:t(label,{rule:c.rule?ruleLabel(c.rule):'',count:c.count || 1,days:RETENTION_DAYS,name:ctx.projectRoot.split('/').at(-1)})}),
+    ...(c.lesson?[h.Text({children:c.lesson.text})]:[]),
+    ...(c.type==='rule-memory'?[h.Text({children:c.directory})]:[]),
+    ...(c.type==='export-arbiter'?[h.Text({children:c.preview.repo.path}),h.Text({children:c.preview.entry})]:[]),
+    ...(c.type==='rule-batch'?c.batch.items.map(item=>h.Box({key:'rule-candidate:'+item.id,flexDirection:'column',children:[
+      h.Text({children:item.text}),
+      h.Text({dimColor:true,children:t('pane.ruleEvidenceCount',{count:item.count})}),
+      h.Text({dimColor:true,children:item.claim}),
+      h.Text({dimColor:true,children:item.evidence}),
+      c.batch.selected?h.Text({children:t('pane.ruleScope.'+c.scopes[item.id])}):h.Select({key:'rule-scope:'+item.id,label:t('settings.scope'),value:c.scopes[item.id],
+        options:['project','global','skip'].map(value=>({value,label:t('pane.ruleScope.'+value)})),onSelect:value=>{
+          if(!state.pending){c.scopes[item.id]=value;redraw($);}
+        }}),
+    ]})):[]),
     ...(['release','release-all'].includes(c.type)?[h.Input({key:'release-reason',label:t('settings.reason'),value:c.reason || '',onInput:value=>{c.reason=value;},onSubmit:value=>{c.reason=value;}})]:[]),
     h.Box({flexDirection:'row',gap:1,children:[
       h.Button({key:'confirm-'+c.type,label:t('pane.confirm.yes'),onPress:()=>confirmAction($,ctx)}),
@@ -186,18 +230,24 @@ function trustedView($,h,ctx,state,settings){
     ]})),
   ]})];
 }
-// The ledger-backed views refresh on entry, an explicit refresh or a successful
-// action. Search/filters and input redraws reuse the same snapshot.
-async function dataset($,ctx,state,settings){
-  const snapshot=bandSnapshot(ctx);
-  if(!state.data || state.data.snapshot!==snapshot){
-    const projectEvents=(await readProjectShared($,ctx)).events,projectDiscipline=await disciplineState($,ctx,true,true);
-    const events=projectEvents.filter(event=>inScope(ctx,state,event));
-    const discipline={...projectDiscipline,violations:projectDiscipline.violations.filter(record=>inScope(ctx,state,record))};
-    const reviews=reduceReviews(projectEvents,ctx.projectId).filter(review=>inScope(ctx,state,review));
-    state.data={snapshot,events,projectEvents,discipline,reviews,rows:reduceScores(events,ctx.projectId,discipline,settings.roles,reviews)};
-  }
-  return state.data;
+// Tab changes reuse the scoped view of the shared scan, regardless of band redraws.
+async function dataset($,ctx,state){
+  const scan=sharedProjectScan($,ctx),scope=state.scope;
+  if(state.data?.scan===scan && state.data.scope===scope)return state.data;
+  if(state.dataLoad?.scan===scan && state.dataLoad.scope===scope)return state.dataLoad.promise;
+  const scoped=item=>inScope(ctx,{scope},item);
+  const promise=(async()=>{
+    const {events:projectEvents}=await scan;
+    const projectDiscipline=await disciplineState($,ctx,true,false,projectEvents);
+    const projectReviews=reduceReviews(projectEvents,ctx.projectId);
+    const data={scan,scope,projectEvents,projectDiscipline,projectReviews,events:scope==='project'?projectEvents:projectEvents.filter(scoped),
+      discipline:{...projectDiscipline,violations:projectDiscipline.violations.filter(scoped)},
+      reviews:projectReviews.filter(scoped)};
+    if(state.dataLoad?.promise===promise)state.data=data;
+    return data;
+  })().finally(()=>{if(state.dataLoad?.promise===promise)state.dataLoad=null;});
+  state.dataLoad={scan,scope,promise};
+  return promise;
 }
 function paged($,h,state,id,rows,size=PAGE_SIZE){
   const last=Math.ceil(rows.length/size)-1;
@@ -233,8 +283,8 @@ function progressView($,h,ctx,state){
 const uiSource=()=>({kind:'ui',origin:'ui',id:crypto.randomUUID()});
 function askConfirmation($,state,type,extra={}){change($,state,{confirm:{type,...extra},message:''});}
 
-async function violationsView($,h,ctx,state,settings){
-  const data=await dataset($,ctx,state,settings),records=docket(data.discipline,Number.MAX_SAFE_INTEGER);
+async function violationsView($,h,ctx,state){
+  const data=await dataset($,ctx,state),records=docket(data.discipline,Number.MAX_SAFE_INTEGER);
   const active=records.filter(record=>record.status==='active');
   const filtered=records.filter(record=>state.violationFilter==='all' || record.status===state.violationFilter);
   const {visible,controls}=paged($,h,state,'violations',filtered);
@@ -275,18 +325,21 @@ async function violationsView($,h,ctx,state,settings){
 }
 // An answer is recorded without hiding the panel or reading everything again:
 // only its own buttons wait, and the list shown is patched in place.
-async function decide($,ctx,kind,ref,decision,extra={}){
+async function decide($,ctx,kind,ref,decision,{confirmed=false,...extra}={}){
   const state=stateFor(ctx);if(state.busy.has(ref))return false;
   state.busy.add(ref);redraw($);
   try{
-    if(await $.session.id()!==ctx.sessionId)throw new Error(t('panel.threadChanged'));
-    const reviews=reduceReviews((await readProjectShared($,ctx)).events,ctx.projectId).filter(review=>inScope(ctx,state,review));
-    // A noted finding can be decided too: the detail view offers it.
-    const pending=kind==='finding'?reviews.some(review=>review.findings.some(finding=>finding.ref===ref && ['open','noted'].includes(finding.state))):
+    const current=await observationContext($);
+    if(sessionKey(current)!==sessionKey(ctx))throw new Error(t('panel.threadChanged'));
+    const events=(await readProjectShared($,current)).events;
+    const reviews=reduceReviews(events,current.projectId).filter(review=>inScope(current,state,review));
+    // Optional findings can be answered from the list or the details.
+    const pending=kind==='finding'?reviews.some(review=>review.findings.some(finding=>finding.ref===ref &&
+      (confirmed?finding.state==='confirmed' && (decision==='dismissed' || finding.automatic):['open','noted'].includes(finding.state)))):
       reviews.some(review=>review.ref===ref && review.exemplar.state==='candidate');
     if(!pending)throw new Error(t('pane.decideGone'));
     const source={...uiSource(),...extra};
-    const done=kind==='finding'?await decideFinding($,ctx,reviews,ref,decision,source):await decideExemplar($,ctx,reviews,ref,decision,source);
+    const done=kind==='finding'?await decideFinding($,current,reviews,ref,decision,source):await decideExemplar($,current,reviews,ref,decision,source);
     if(!done)throw new Error(t('pane.decideGone'));
     for(const review of state.data?.reviews ?? []){
       if(kind==='finding'){
@@ -294,16 +347,16 @@ async function decide($,ctx,kind,ref,decision,extra={}){
         if(finding){finding.state=decision;review.disputed=review.findings.some(item=>item.state==='dismissed');}
       }else if(review.ref===ref)review.exemplar.state=decision;
     }
-    state.message=t('pane.decided');void refreshStatus($,ctx);return true;
+    state.message=t('pane.decided');if(!state.autoRun)void refreshStatus($,current);return true;
   }catch(error){state.message=errorText(error);return false;}
   finally{state.busy.delete(ref);redraw($);}
 }
 // The person's own button: the judge model checks each waiting finding in turn and
 // its answer is recorded as theirs, marked automatic. What it cannot tell stays.
-const canAutoReview=(state,finding)=>finding.state==='open' && state.autoNotes.get(finding.ref)?.decision!=='unsure';
-async function autoReview($,ctx,state,settings){
+const canAutoReview=(state,finding)=>finding.basis!=='absent' && state.autoNotes.get(finding.ref)?.decision!=='unsure';
+async function autoReview($,ctx,state,settings,reviewState){
   if(state.autoRun)return;
-  const items=(state.data?.reviews ?? []).flatMap(review=>review.findings.filter(finding=>canAutoReview(state,finding)).map(finding=>({review,finding})));
+  const items=(state.data?.reviews ?? []).flatMap(review=>review.findings.filter(finding=>finding.state===reviewState && canAutoReview(state,finding)).map(finding=>({review,finding})));
   if(!items.length)return;
   const model=settings.judgeModel ?? JUDGE_MODEL,run={done:0,total:items.length,confirmed:0,dismissed:0,unsure:0,failed:0};
   state.autoRun=run;state.autoResult=null;state.message='';redraw($);
@@ -320,16 +373,15 @@ async function autoReview($,ctx,state,settings){
     }
   }finally{
     state.autoRun=null;state.autoResult=run;state.message='';redraw($);
+    if(run.confirmed || run.dismissed)void refreshStatus($,ctx);
   }
 }
-async function translatePage($,state,reviews,view){
+async function translatePage($,state,texts,view,language,automatic=false){
   if(state.translating)return;
-  const language=currentLanguage();
-  state.translating=true;state.translationMessage=null;redraw($);
+  state.translating=true;state.translationMessage=null;
+  if(!automatic)redraw($);
   try{
-    const texts=reviews.flatMap(review=>[...review.findings.flatMap(finding=>[
-      finding.claim,finding.evidence,state.autoNotes.get(finding.ref)?.why,
-    ]),review.exemplar.why]);
+    if(automatic)await Promise.resolve();
     const {added,requested}=await translateTexts($,texts,language);
     const key=added?'pane.translated':requested?'pane.translationUnchanged':'pane.translateNone';
     state.translationMessage={view,key,count:added};
@@ -337,11 +389,30 @@ async function translatePage($,state,reviews,view){
   finally{state.translating=false;redraw($);}
 }
 const shown=text=>translated(text,currentLanguage()) ?? text;
-function translationControls($,h,state,reviews,view){
-  if(currentLanguage()==='en' || !reviews.length)return [];
+function translationControls($,h,ctx,state,settings,reviews,view,visibleTexts){
+  const language=currentLanguage();
+  if(language!=='vi' || !reviews.length)return [];
+  const automatic=settings.autoTranslate===true;
+  if(automatic && masterIsEnabled() && settings.mode!=='off' && !state.pending && !state.translating && !state.autoRun){
+    const attempted=state.autoTranslationAttempts ??= new Set();
+    const texts=[...new Set(visibleTexts.filter(text=>typeof text==='string' && text.trim() &&
+      !attempted.has(text) && translated(text,language)===null))];
+    if(texts.length){
+      for(const text of texts)attempted.add(text);
+      while(attempted.size>MAX_AUTO_TRANSLATION_ATTEMPTS)attempted.delete(attempted.values().next().value);
+      void translatePage($,state,texts,view,language,true);
+    }
+  }
   return [
     h.Button({key:'translate-reviews',label:t(state.translating?'pane.translating':'pane.translateAction'),
-      onPress:()=>{void translatePage($,state,reviews,view);}}),
+      onPress:()=>{
+        const texts=reviews.flatMap(review=>[...review.findings.flatMap(finding=>[
+          finding.claim,finding.evidence,state.autoNotes.get(finding.ref)?.why,
+        ]),review.exemplar.why]);
+        void translatePage($,state,texts,view,language);
+      }}),
+    h.Button({key:'toggle-auto-translate',label:t('pane.autoTranslate',{state:t(automatic?'pane.toggle.on':'pane.toggle.off')}),
+      onPress:()=>mutate($,ctx,latest=>({...latest,autoTranslate:!latest.autoTranslate}))}),
     ...(state.translationMessage?.view===view?[h.Text({key:'review-translation-message',
       children:t(state.translationMessage.key,state.translationMessage)})]:[]),
   ];
@@ -361,6 +432,8 @@ function scoreLevels(row){
   ]:[
     {key:'trust',label:t('score.trust'),figure:t('score.outOf100',{value:row.trust}),bar:{value:row.trust,max:100,color:COLORS.trust}},
   ];
+  if(row.kind==='main' && row.ruleRepeatPoints)levels.push({key:'trust',label:t('score.trust'),
+    figure:t('score.outOf100',{value:row.trust}),bar:{value:row.trust,max:100,color:COLORS.trust}});
   levels.push({key:'quality',label:t('score.quality'),figure:quality===null?t('score.notReviewed'):t('score.outOf100',{value:quality}),
     bar:quality===null?null:{value:quality,max:100,color:COLORS.quality}});
   if(row.kind!=='main')levels.push({key:'clean',label:t('score.clean'),figure:t('score.cleanFigure',{clean:row.cleanRuns,runs:row.runs}),
@@ -368,8 +441,16 @@ function scoreLevels(row){
   return levels;
 }
 async function scoresView($,h,ctx,state,settings,data){
-  if(state.scoreScope==='all' && !data.allScores)data.allScores=await allProjectScoreRows($,ctx);
-  const rows=(state.scoreScope==='all'?data.allScores.rows:data.rows).filter(row=>
+  if(state.scoreScope==='all' && !state.globalScores){
+    const request=allProjectScoreRows($,ctx).catch(error=>{if(state.globalScores===request)state.globalScores=null;throw error;});
+    state.globalScores=request;
+  }
+  const allScores=state.scoreScope==='all'?await state.globalScores:null;
+  const rolesKey=JSON.stringify(settings.roles);
+  if(!allScores && (data.rolesKey!==rolesKey || !data.rows)){
+    data.rows=reduceScores(data.events,ctx.projectId,data.discipline,settings.roles,data.reviews);data.rolesKey=rolesKey;
+  }
+  const rows=(allScores?.rows ?? data.rows).filter(row=>
     (state.scoreKind==='all' || row.kind===state.scoreKind) &&
     `${row.name} ${t('pane.agentKind.'+row.kind)} ${row.model || ''}`.toLowerCase().includes(state.agentSearch.toLowerCase()));
   const {visible,controls}=paged($,h,state,'scores',rows),seen=new Set();
@@ -377,7 +458,8 @@ async function scoresView($,h,ctx,state,settings,data){
     ...(state.scope==='project'?[h.Select({key:'score-scope',label:t('settings.scope'),value:state.scoreScope,options:['project','all'].map(value=>({value,label:t('settings.scope.'+value)})),onSelect:value=>{state.pages.scores=0;change($,state,{scoreScope:value});}})]:[]),
     h.Select({key:'score-kind',label:t('pane.agentKind'),value:state.scoreKind,options:['all','main','subagent'].map(value=>({value,label:t(value==='all'?'settings.all':'pane.agentKind.'+value)})),onSelect:value=>{state.pages.scores=0;change($,state,{scoreKind:value});}}),
     h.Input({key:'agent-search',label:t('settings.agentSearch'),value:state.agentSearch,onInput:value=>{state.pages.scores=0;change($,state,{agentSearch:value});},onSubmit:value=>{state.pages.scores=0;change($,state,{agentSearch:value});}}),
-    ...(state.scoreScope==='all'?[h.Text({dimColor:true,children:t('settings.allScores',{count:data.allScores.projects})})]:[]),
+    h.Text({dimColor:true,children:t('score.enforcementHint')}),
+    ...(state.scoreScope==='all'?[h.Text({dimColor:true,children:t('settings.allScores',{count:allScores.projects})})]:[]),
     ...(visible.length?visible.map(row=>{
       // Main and unidentified rows are not agent types: a role set for them would
       // override the role each turn's brief gives.
@@ -393,6 +475,7 @@ async function scoresView($,h,ctx,state,settings,data){
         ]}),
         ...scoreLevels(row).map(metric=>levelRow(h,state.surface,metric,state.columns)),
         h.Text({dimColor:true,children:scoreUsage(row)}),
+        ...(row.ruleRepeatPoints?[h.Text({dimColor:true,children:t('pane.ruleRepeatPoints',{points:row.ruleRepeatPoints})})]:[]),
         ...(role?[roleSelect($,h,ctx,row.name,settings)]:[]),
       ]});
     }):[h.Text({dimColor:true,children:t('pane.scoresNone')})]),...controls,
@@ -401,53 +484,92 @@ async function scoresView($,h,ctx,state,settings,data){
 }
 async function lessonsView($,h,ctx,state,settings,data){
   const library=state.lessonScope==='library';
-  const lessons=data.lessons ??= await projectLessons($,ctx,settings),sharedLessons=data.library ??= await loadLibrary($,ctx);
+  const [lessons,sharedLessons]=await Promise.all([
+    library?[]:(data.lessons ??= projectLessons($,ctx,settings,false,{
+      events:data.projectEvents,discipline:data.projectDiscipline,reviews:data.projectReviews,
+    })),
+    data.library ??= loadLibrary($,ctx),
+  ]);
   const rows=library?sharedLessons:lessons;
   const {visible,controls}=paged($,h,state,'lessons',rows);
-  const effects=lessonEffects(data.events,ctx.projectId,lessons,data.discipline);
-  const experiment=experimentResults(data.events,ctx.projectId,data.discipline);
+  const effects=library?null:(data.lessonEffects ??= lessonEffects(data.events,ctx.projectId,lessons,data.discipline));
+  const experiment=data.lessonExperiment ??= experimentResults(data.events,ctx.projectId,data.discipline);
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Select({key:'lesson-scope',label:t('settings.scope'),value:state.lessonScope,options:['project','library'].map(value=>({value,label:t('settings.scope.'+value)})),onSelect:value=>{state.pages.lessons=0;change($,state,{lessonScope:value});}}),
     h.Text({dimColor:true,children:t('settings.libraryHint')}),
     ...(settings.lessonExperiment || experiment.held?[h.Text({children:t('tbl.experiment',experiment)})]:[]),
     ...(visible.length?visible.map(lesson=>{
-      const effect=effects.get(lesson.id) || {taught:0,repeatsAfter:0},shared=sharedLessons.some(entry=>entry.id===lesson.id);
+      const effect=effects?.get(lesson.id) || {taught:0,repeatsAfter:0},shared=sharedLessons.some(entry=>entry.id===lesson.id);
       return h.Box({flexDirection:'column',gap:1,children:[
         h.Text({bold:true,children:`${lesson.agentName} · ${lesson.role}`}),h.Text({children:lesson.text}),
         ...(!library?[h.Text({dimColor:true,children:t('settings.lessonStats',{count:lesson.count,taught:effect.taught,repeats:effect.repeatsAfter})})]:[]),
         ...(library?[h.Button({key:'unshare:'+lesson.id,label:t('settings.unshare'),onPress:()=>askConfirmation($,state,'unshare',{lesson})})]:
           [h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
             ...(shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
-            h.Button({key:'promote:'+lesson.id,label:t('pane.promote'),onPress:async()=>{
-              try{
-                const target=await promotionFile($,ctx);
-                askConfirmation($,state,'promote',{lesson,target,file:target.slice(ctx.projectRoot.replace(/\/+$/,'').length+1)});
-              }catch(error){change($,state,{message:errorText(error)});}
-            }}),
           ]})]),
       ]});
     }):[h.Text({dimColor:true,children:t(library?'cmd.libraryNone':'pane.lessonsNone')})]),...controls,
   ]});
 }
+async function ruleBatchesView($,h,ctx,state,data){
+  const [batches,locations,catalogs]=await Promise.all([
+    pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),
+  ]);
+  const {visible,controls}=paged($,h,state,'rule-batches',batches.filter(batch=>inScope(ctx,state,batch)));
+  return h.Box({flexDirection:'column',gap:1,children:[
+    ...(visible.length?visible.map(batch=>h.Box({key:'rule-batch:'+batch.id,flexDirection:'column',children:[
+      h.Text({children:t('pane.ruleBatchRow',{count:batch.items.length,time:localTime(batch.at)})}),
+      h.Button({key:'review-rule-batch:'+batch.id,label:t('pane.ruleBatchReview'),onPress:()=>askConfirmation($,state,'rule-batch',{
+        batch,scopes:Object.fromEntries(batch.items.map(item=>[item.id,batch.selected?
+          batch.selected.find(rule=>rule.id===item.id)?.scope ?? 'skip':item.scope])),
+      })}),
+    ]})):[h.Text({dimColor:true,children:t('pane.ruleBatchesNone')})]),...controls,
+    h.Text({children:t('pane.ruleCatalogCounts',{project:catalogs.project.rules.length,global:catalogs.global.rules.length})}),
+    ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[
+      h.Input({key:'arbiter-memory-dir',label:t('pane.ruleMemory'),value:state.ruleMemoryDraft || '',onInput:value=>{state.ruleMemoryDraft=value;},
+        onSubmit:value=>{if(value.trim())askConfirmation($,state,'rule-memory',{directory:value});}}),
+      h.Button({key:'set-arbiter-memory',label:t('pane.ruleMemorySet'),onPress:()=>{
+        if(state.ruleMemoryDraft?.trim())askConfirmation($,state,'rule-memory',{directory:state.ruleMemoryDraft});
+      }}),
+    ]),
+    ...(locations.repo?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
+    ...(catalogs.project.rules.length?[h.Button({key:'export-arbiter',label:t('pane.ruleExport'),onPress:async()=>{
+      try{askConfirmation($,state,'export-arbiter',{preview:await exportRulesPreview($,ctx)});}
+      catch(error){change($,state,{message:errorText(error)});}
+    }})]:[]),
+  ]});
+}
 function reviewsView($,h,ctx,state,settings,data,inbox=false){
   const pending=review=>review.findings.some(finding=>finding.state==='open');
   const suggested=review=>!pending(review) && review.exemplar.state==='candidate';
-  const kindOf=review=>pending(review)?'pending':suggested(review)?'suggested':'completed';
-  const rows=[...data.reviews].reverse().filter(review=>inbox?kindOf(review)!=='completed':state.reviewFilter==='all' || kindOf(review)===state.reviewFilter);
+  const hasNotes=review=>review.findings.some(finding=>finding.state==='noted');
+  const filter=inbox?'pending':state.reviewFilter;
+  const match={pending:review=>pending(review) || inbox && suggested(review),noted:hasNotes,suggested,
+    completed:review=>!pending(review) && !suggested(review) && !hasNotes(review),all:()=>true};
+  const rows=[...data.reviews].reverse().filter(match[filter]);
   const noted=data.reviews.reduce((sum,review)=>sum+review.findings.filter(finding=>finding.state==='noted').length,0);
-  const waiting=data.reviews.flatMap(review=>review.findings.filter(finding=>finding.state==='open'));
+  const reviewState=filter==='noted'?'noted':'open';
+  const waiting=data.reviews.flatMap(review=>review.findings.filter(finding=>finding.state===reviewState));
   const eligible=waiting.filter(finding=>canAutoReview(state,finding));
-  const manualCount=waiting.length-eligible.length;
+  const manualCount=waiting.filter(finding=>state.autoNotes.get(finding.ref)?.decision==='unsure').length;
   const retry=eligible.length>0 && eligible.every(finding=>state.autoNotes.get(finding.ref)?.decision==='failed');
   const answer=(key,label,ref,run)=>h.Button({key,label:state.busy.has(ref)?t('settings.working'):label,onPress:()=>state.busy.has(ref) || state.autoRun?undefined:run()});
   const {visible,controls}=paged($,h,state,inbox?'inbox-reviews':'reviews',rows),usage=judgeUsage(data.projectEvents,ctx.projectId);
-  const translation=translationControls($,h,state,visible,(inbox?'inbox:':'list:')+visible.map(review=>review.id).join(':'));
+  const visibleFindings=review=>review.findings.filter(finding=>finding.state===reviewState || filter==='all' && finding.state==='noted');
   const detail=state.detail?.kind==='review'?data.reviews.find(review=>review.id===state.detail.id):null;
   if(detail)return h.Box({flexDirection:'column',gap:1,children:[
     iconButton(h,'back-reviews','←',()=>change($,state,{detail:null})),
     h.Text({bold:true,children:`${t('settings.details')} · ${detail.citizen?.kind==='main'?t('pane.agentKind.main'):detail.citizen?.name || 'agent'}`}),
     h.Text({dimColor:true,children:`${localTime(detail.at)} · ${detail.ref}`}),
-    ...translationControls($,h,state,[detail],'detail:'+detail.id),
+    ...translationControls($,h,ctx,state,settings,[detail],'detail:'+detail.id,[
+      ...detail.findings.flatMap(finding=>[finding.claim,finding.evidence]),
+      ...(detail.exemplar.state!=='none'?[detail.exemplar.why]:[]),
+    ]),
+    ...(settings.judge && canClassifyReview(data.projectEvents,detail)?[h.Button({key:'classify-rule-batch',label:t('pane.ruleClassify'),
+      onPress:()=>runAction($,ctx,async current=>{
+        await classifyReview($,current,detail.id);
+        return t('pane.ruleClassified');
+      })})]:[]),
     ...Object.entries(detail.scores).map(([dimension,score])=>h.Text({children:`${t('dimension.'+dimension)}: ${score===null?t('tbl.undetermined'):t('score.outOf5',{value:score})}`})),
     ...(detail.findings.some(finding=>['open','noted'].includes(finding.state))?[h.Text({dimColor:true,children:t('pane.findingHint')})]:[]),
     ...detail.findings.map(finding=>h.Box({flexDirection:'column',gap:1,children:[
@@ -456,7 +578,12 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       ...(['open','noted'].includes(finding.state)?[h.Box({flexDirection:'row',gap:1,children:[
         h.Button({key:'confirm:'+finding.ref,label:t('pane.confirmFinding'),onPress:()=>decide($,ctx,'finding',finding.ref,'confirmed')}),
         h.Button({key:'dismiss:'+finding.ref,label:t('pane.dismissFinding'),onPress:()=>decide($,ctx,'finding',finding.ref,'dismissed')}),
-      ]})]:[]),
+      ]})]:finding.state==='confirmed'?[
+        ...(finding.automatic?[h.Button({key:'confirm-manual:'+finding.ref,label:t('pane.ruleConfirmFinding'),
+          onPress:()=>decide($,ctx,'finding',finding.ref,'confirmed',{confirmed:true})})]:[]),
+        h.Button({key:'withdraw:'+finding.ref,label:t('pane.ruleWithdrawFinding'),
+          onPress:()=>decide($,ctx,'finding',finding.ref,'dismissed',{confirmed:true})}),
+      ]:[]),
     ]})),
     ...(detail.exemplar.state!=='none'?[h.Text({children:`${t('pane.exemplar')} · ${t('settings.decision.'+detail.exemplar.state)}: ${shown(detail.exemplar.why)}`})]:[]),
     ...(detail.exemplar.state==='candidate'?[h.Text({dimColor:true,children:t('pane.exemplarHint')}),h.Box({flexDirection:'row',gap:1,children:[
@@ -464,6 +591,10 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       h.Button({key:'reject:'+detail.ref,label:t('pane.reject'),onPress:()=>decide($,ctx,'exemplar',detail.ref,'rejected')}),
     ]})]:[]),
   ]});
+  const translation=translationControls($,h,ctx,state,settings,visible,(inbox?'inbox:':'list:')+visible.map(review=>review.id).join(':'),visible.flatMap(review=>[
+    ...visibleFindings(review).flatMap(finding=>[finding.claim,state.autoNotes.get(finding.ref)?.why]),
+    ...(suggested(review)?[review.exemplar.why]:[]),
+  ]));
   return h.Box({flexDirection:'column',gap:1,children:[
     ...(inbox?[]:[
       h.Text({children:t('tbl.judgeHead',{state:t(settings.judge?'cmd.on':'cmd.off'),model:settings.judgeModel ?? JUDGE_MODEL,today:usage.today,cap:DAILY_TRIALS,trials:usage.trials,input:usage.inputTokens,output:usage.outputTokens})}),
@@ -471,14 +602,14 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       ...(noted?[h.Text({dimColor:true,children:t('pane.autoNoted',{count:noted})})]:[]),
     ]),
     ...(state.autoRun?[h.Text({children:t('pane.autoRunning',state.autoRun)})]:eligible.length||translation.length?[h.Box({flexDirection:'row',gap:1,alignItems:'center',flexWrap:'wrap',children:[
-      ...(eligible.length?[h.Button({key:'auto-review',label:t(retry?'pane.autoRetry':'pane.auto',{count:eligible.length}),onPress:()=>{void autoReview($,ctx,state,settings);}})]:[]),
+      ...(eligible.length?[h.Button({key:'auto-review',label:t(retry?'pane.autoRetry':reviewState==='noted'?'pane.autoNotes':'pane.auto',{count:eligible.length}),onPress:()=>{void autoReview($,ctx,state,settings,reviewState);}})]:[]),
       ...translation,
     ]})]:[]),
     ...(state.autoResult?[h.Text({key:'review-auto-summary',
       children:t('pane.autoDone',state.autoResult)+(state.autoResult.failed?' '+t('pane.autoFailed',state.autoResult):'')})]:[]),
     ...(manualCount?[h.Text({key:'review-manual-count',children:t('pane.autoManual',{count:manualCount})})]:[]),
     ...(!inbox && eligible.length && !state.autoRun?[h.Text({dimColor:true,children:t('pane.autoHint',{model:settings.judgeModel ?? JUDGE_MODEL})})]:[]),
-    ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:state.reviewFilter,options:['pending','suggested','completed','all'].map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
+    ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:state.reviewFilter,options:['pending','noted','suggested','completed','all'].map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
     ...(visible.length?visible.map(review=>h.Box({key:'review-row:'+review.id,flexDirection:'column',gap:1,children:[
       h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
         roleIcon(h,state.surface,review.citizen?.kind==='main'?'main':review.role,24,{animate:true},t('role.'+review.role)),
@@ -491,7 +622,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       ...(inbox?[]:[levelRow(h,state.surface,{key:'quality',label:t('score.quality'),figure:review.quality===null?t('score.notReviewed'):t('score.outOf100',{value:review.quality}),
         bar:review.quality===null?null:{value:review.quality,max:100,color:COLORS.quality}},state.columns)]),
       // What waits is shown here with its two answers, so a decision needs no trip into the details.
-      ...review.findings.filter(finding=>finding.state==='open').map(finding=>h.Box({key:'open:'+finding.ref,flexDirection:'column',gap:1,children:[
+      ...visibleFindings(review).map(finding=>h.Box({key:'open:'+finding.ref,flexDirection:'column',gap:1,children:[
         h.Text({...(inbox?{maxLines:2,wrap:'truncate'}:{}),children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
         ...(state.autoNotes.has(finding.ref)?[h.Text({dimColor:true,children:t('pane.autoNote',{why:shown(state.autoNotes.get(finding.ref).why)
           || t(state.autoNotes.get(finding.ref).decision==='unsure'?'pane.autoUnsure':'pane.autoModelFailed')})})]:[]),
@@ -514,66 +645,114 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
 // The sessions of this project and, for the one chosen, the thread of its main
 // agent with a branch for every agent it sent; a run opens to what it did.
 async function historyView($,h,ctx,state,settings,data){
-  const events=(await readProjectShared($,ctx)).events.filter(event=>inScope(ctx,state,event));
-  const sessions=recentSessions(events,ctx.projectId,20);
+  const events=data.events;
+  const sessions=data.historySessions ??= recentSessions(events,ctx.projectId,20);
   const chosen=sessions.some(session=>session.sessionId===state.historySession)?state.historySession:
     sessions.some(session=>session.sessionId===ctx.sessionId)?ctx.sessionId:sessions[0]?.sessionId;
   if(!chosen)return h.Text({dimColor:true,children:t('history.empty')});
-  const timeline=sessionTimeline(events,ctx.projectId,chosen,{discipline:data.discipline,reviews:data.reviews});
-  const picker=state.scope==='project'?[h.Select({key:'history-session',label:t('history.session'),value:chosen,options:sessions.map(session=>({value:session.sessionId,
-    label:`${session.sessionId===ctx.sessionId?t('history.thisSession')+' · ':''}${localTime(session.endedAt)} · ${t('history.sessionFigure',{agents:session.agents,calls:session.calls})}`})),
-    onSelect:value=>{state.pages.history=0;change($,state,{historySession:value,detail:null});}})]:[];
+  if(data.historyTimeline?.sessionId!==chosen){
+    data.historyTimeline=sessionTimeline(events,ctx.projectId,chosen,{discipline:data.discipline,reviews:data.reviews});
+    data.historyTree=agentTreeRows(data.historyTimeline.agents);
+    data.historyChecklist=settings.checklist?checklistOf(events,chosen):null;
+  }else if(settings.checklist && !data.historyChecklist)data.historyChecklist=checklistOf(events,chosen);
+  const timeline=data.historyTimeline, tree=data.historyTree, checklist=settings.checklist?data.historyChecklist:null;
+  const session=sessions.find(item=>item.sessionId===chosen);
+  const ids=sessions.map(session=>session.sessionId).sort().join(',');
+  const cached=state.historyTitles;
+  if(cached?.ids!==ids || Date.now()-cached.at>=TITLE_CACHE_MS){
+    state.historyTitles={ids,at:Date.now(),titles:readSessionTitles($,ctx,sessions)};
+  }
+  const titles=await state.historyTitles.titles;
+  const title=item=>titles.get(item.sessionId) || t('history.sessionStart',{time:localTime(item.startedAt)});
+  const picker=[];
+  if(state.scope==='project'){
+    picker.push(h.Select({key:'history-session',label:t('history.session'),value:chosen,options:sessions.map(session=>({
+      value:session.sessionId,
+      label:[title(session),...(session.sessionId===ctx.sessionId?[t('history.thisSession')]:[])].join(' · '),
+    })),onSelect:value=>{
+      state.pages.history=0;state.pages['history-checks']=0;state.pages['history-checklist']=0;
+      change($,state,{historySession:value,detail:null});
+    }}));
+  }else picker.push(h.Text({bold:true,children:title(session)}));
+  picker.push(h.Text({dimColor:true,children:t('history.sessionFigure',{agents:session.agents,calls:session.calls})}));
   const agent=state.detail?.kind==='run'?timeline?.agents.find(run=>run.agentId===state.detail.id):null;
+  const parent=agent?timeline.agents.find(run=>run.agentId===agent.parentAgentId):null;
   if(agent)return h.Box({flexDirection:'column',gap:1,children:[
     iconButton(h,'back-history','←',()=>change($,state,{detail:null})),
-    timelineRow(h,state.surface,agent,{lanes:1,first:true,last:true,size:32}),
+    timelineRow(h,state.surface,agent,{size:32,effects:settings.effects!==false}),
     h.Text({dimColor:true,children:`${localTime(agent.startedAt)}${agent.endedAt?' → '+localTime(agent.endedAt).slice(11):''} · ${agent.agentId}`}),
+    h.Text({dimColor:true,children:parent?t('history.parent',{name:`${parent.name} · ${parent.agentId}`}):
+      agent.parentAgentId===null?t('history.parent',{name:t('pane.agentKind.main')}):t('history.parentUnavailable')}),
     h.Text({children:agent.tools.length?t('history.tools',{tools:agent.tools.map(item=>`${item.tool} ${item.count}`).join(' · ')}):t('history.noTools')}),
     ...(agent.files?[h.Text({dimColor:true,children:t('history.files',{count:agent.files})})]:[]),
     ...(agent.violations.length?agent.violations.map(record=>h.Text({key:'v:'+record.id,children:`${t('sanction.'+record.sanction)} · ${record.ruleIds.map(id=>id.startsWith('user:')?id:t('rule.'+id)).join(', ')} · ${t('status.'+record.status)}`})):[h.Text({dimColor:true,children:t('history.clean')})]),
     ...agent.findings.map(finding=>h.Text({key:'f:'+finding.ref,children:`${t('severity.'+finding.severity)} · ${t('settings.decision.'+finding.state)}: ${shown(finding.claim)}`})),
     ...(agent.reviewId?[h.Button({key:'run-review',label:t('history.openReview'),onPress:()=>change($,state,{agentSection:'reviews',reviewFilter:'all',detail:{kind:'review',id:agent.reviewId}})})]:[]),
   ]});
-  const runs=timeline?.agents ?? [];
   let contextPercent=null;
   if(chosen===ctx.sessionId){
-    try{contextPercent=(await $.session.usage()).context?.percent;}catch{ /* Usage may not be available yet. */ }
+    data.historyUsage ??= (async()=>{try{return (await $.session.usage()).context?.percent;}catch{return null;}})();
+    contextPercent=await data.historyUsage;
   }
-  const checklist=settings.checklist?checklistOf(events,chosen):null;
-  const expanded=state.checklistSession===chosen;
-  const {visible,controls}=paged($,h,state,'history',[...runs].reverse(),20);
-  return h.Box({flexDirection:'column',gap:1,children:[...picker,
-    ...sessionProgressDetails(h,timeline,contextPercent),
-    ...(checklist?checklistView(h,checklist,timeline.main.calls,{expanded,
-      toggle:()=>change($,state,{checklistSession:expanded?null:chosen}),
-      clear:chosen===ctx.sessionId?()=>runAction($,ctx,async()=>{
+  const checkView=state.historyView==='checks', checklistOpen=state.historyView==='checklist' && Boolean(checklist);
+  const section=h.Box({key:'history-sections',flexDirection:'row',gap:1,flexWrap:'wrap',children:[
+    h.Button({key:'history-agents',label:t('history.agentTree'),...(checkView || checklistOpen?{}:{variant:'primary'}),onPress:()=>change($,state,{historyView:'agents'})}),
+    h.Button({key:'history-checks',label:t('history.checkResults',{count:timeline.checks.length}),...(checkView?{variant:'primary'}:{}),onPress:()=>change($,state,{historyView:'checks'})}),
+    ...(checklist?[h.Button({key:'session-checklist-toggle',label:t('progress.checklist'),...(checklistOpen?{variant:'primary'}:{}),
+      onPress:()=>change($,state,{historyView:checklistOpen?'agents':'checklist'})})]:[]),
+  ]});
+  const header=[...picker,section];
+  if(checklistOpen){
+    const {visible,controls}=paged($,h,state,'history-checklist',checklist.tasks,8);
+    return h.Box({key:'history-checklist-panel',flexDirection:'column',gap:1,children:[...header,
+      checklistView(h,checklist,{tasks:visible,controls,clear:chosen===ctx.sessionId?()=>runAction($,ctx,async()=>{
         if(await $.session.id()!==ctx.sessionId)throw new Error(t('panel.threadChanged'));
         await saveChecklist($,ctx,crypto.randomUUID(),{type:'clear',source:'report'});
         await refreshStatus($,ctx);
         return t('progress.cleared');
-      }):null,
-    }):[]),
-    h.Box({flexDirection:'column',children:[
-      timelineRow(h,state.surface,{main:true,...timeline.main},{lanes:timeline.lanes,first:true,last:!runs.length}),
-      ...visible.map((run,index)=>timelineRow(h,state.surface,run,{lanes:timeline.lanes,last:index===visible.length-1,
-        onPress:()=>change($,state,{detail:{kind:'run',id:run.agentId}})})),
+      }):null}),
+    ]});
+  }
+  header.push(...sessionProgressDetails(h,timeline,contextPercent));
+  if(checkView){
+    const {visible,controls}=paged($,h,state,'history-checks',timeline.checks,5);
+    return h.Box({key:'session-check-results',flexDirection:'column',gap:1,children:[...header,...controls,
+      ...(visible.length?historyCheckRows(h,visible,timeline.agents):[h.Text({dimColor:true,children:t('history.noChecks')})]),
+    ]});
+  }
+  const {visible,controls}=paged($,h,state,'history',tree,8);
+  const rows=[...(visible[0]?.ancestors ?? []),...visible];
+  return h.Box({key:'session-agent-tree',flexDirection:'column',gap:1,children:[...header,...controls,
+    h.Box({key:'history-tree-rows',flexDirection:'column',children:[
+      timelineRow(h,state.surface,{main:true,...timeline.main},{hasChildren:rows[0]?.group==='main'}),
+      ...rows.flatMap((row,index)=>[
+        ...(row.group==='missing' && rows[index-1]?.group!=='missing'?[timelineRow(h,state.surface,{missingParent:true},{hasChildren:true})]:[]),
+        timelineRow(h,state.surface,row.agent,{tree:row,hasChildren:rows[index+1]?.ancestors.includes(row),effects:settings.effects!==false,
+          onPress:()=>change($,state,{detail:{kind:'run',id:row.agent.agentId}})}),
+      ]),
     ]}),
-    ...(runs.length?controls:[h.Text({dimColor:true,children:t('history.none')})]),
+    ...(!rows.length?[h.Text({dimColor:true,children:t('history.none')})]:[]),
   ]});
 }
 async function citizensView($,h,ctx,state,settings){
-  const data=await dataset($,ctx,state,settings);
-  const body=state.agentSection==='lessons'?await lessonsView($,h,ctx,state,settings,data):state.agentSection==='reviews'?reviewsView($,h,ctx,state,settings,data):
-    state.agentSection==='history'?await historyView($,h,ctx,state,settings,data):await scoresView($,h,ctx,state,settings,data);
-  return h.Box({flexDirection:'column',gap:1,children:[
-    h.Select({key:'agent-section',label:t('settings.agentSection'),value:state.agentSection,options:Object.entries(SECTION_ICONS).map(([value,icon])=>({value,label:icon+' '+t('settings.section.'+value)})),onSelect:value=>change($,state,{agentSection:value,detail:null,data:null})}),body,
-  ]});
+  const data=await dataset($,ctx,state);
+  const section=state.agentSection;
+  const body=section==='lessons'?await lessonsView($,h,ctx,state,settings,data):section==='reviews'?reviewsView($,h,ctx,state,settings,data):
+    section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data):await scoresView($,h,ctx,state,settings,data);
+  const Svg=state.surface==='desktop'?svgOf(h,state.surface):null;
+  const tabs=h.Box({key:'agent-sections',flexDirection:'row',gap:1,flexWrap:'wrap',children:
+    Object.entries(SECTION_ICONS).map(([value,[glyph,shape]])=>{
+      const label=t('settings.section.'+value),selected=section===value;
+      return h.Button({key:'agent-section-'+value,label:Svg?label:glyph+' '+label,...(selected?{variant:'primary'}:{}),
+        ...(Svg?{children:[h.Box({flexDirection:'row',alignItems:'center',gap:'xs',children:[
+          navigationIcon(Svg,shape,selected),h.Text({children:label}),
+        ]})]}:{}),
+        onPress:()=>{if(!selected)change($,state,{agentSection:value,detail:null,message:''});}});
+    })});
+  return h.Box({flexDirection:'column',gap:1,children:[tabs,h.Box({key:'agent-view-'+section,flexDirection:'column',children:[body]})]});
 }
 async function settingsView($,h,ctx,state,settings){
-  let configs=[];
-  try{configs=await globalConfig($);}catch{ /* Project preferences still work. */ }
-  const enabled=configs.find(row=>row.key==='agent-arbiter.enabled'),language=configs.find(row=>row.key==='agent-arbiter.language');
-  const sounds=configs.find(row=>row.key==='agent-arbiter.sounds'), version=await loadedVersion($);
+  const section=state.settingsSection;
   const group=(label,children)=>h.Box({flexDirection:'column',gap:1,children:[h.Text({bold:true,children:label}),...children]});
   const toggle=(key,label,value,onPress,locked=false)=>{
     const status=t(value?'pane.toggle.on':'pane.toggle.off');
@@ -590,25 +769,17 @@ async function settingsView($,h,ctx,state,settings){
       }
       await refreshStatus($,ctx);
     }));
-  return h.Box({flexDirection:'column',gap:2,children:[
-    group(t('settings.project'),[
+  let body;
+  if(section==='project')body=[
+    group(t('settings.behavior'),[
       h.Select({key:'court-mode',label:t('pane.mode'),value:settings.mode,options:['enforce','observe','off'].map(value=>({value,label:t('pane.modeLabel.'+value)})),onSelect:value=>runAction($,ctx,async()=>{await changeProjectMode($,ctx,value);})}),
       ...(settings.hardened?[h.Text({children:t('settings.hardened')})]:[]),
       toggle('toggle-judge',t('pane.judge'),settings.judge,()=>mutate($,ctx,latest=>({...latest,judge:!latest.judge}))),
       h.Select({key:'judge-model',label:t('settings.judgeModel'),value:settings.judgeModel ?? 'haiku',options:JUDGE_MODELS.map(value=>({value,label:t('settings.judgeModel.'+value)})),onSelect:value=>mutate($,ctx,latest=>({...latest,judgeModel:value}))}),
       toggle('toggle-lessons',t('pane.lessons'),settings.lessons,()=>mutate($,ctx,latest=>({...latest,lessons:!latest.lessons}))),
       toggle('toggle-experiment',t('settings.experiment'),settings.lessonExperiment,()=>mutate($,ctx,latest=>({...latest,lessonExperiment:!latest.lessonExperiment}))),
-    ]),
-    group(t('settings.global'),[
-      ...(enabled?[toggle('global-enabled',t('settings.enabled'),enabled.value,()=>runAction($,ctx,async()=>{
-        await changeGlobalConfig($,enabled.key,!enabled.value);await refreshStatus($,ctx);return t('settings.savedGlobal');
-      }),enabled.isLocked)]:[]),
-      ...(language?[h.Select({key:'global-language',label:t('pane.language')+(language.isLocked?' · '+t('settings.locked'):''),value:language.value,options:['auto','en','vi'].map(value=>({value,label:value==='auto'?t('settings.automatic'):value==='vi'?'Tiếng Việt':'English'})),onSelect:value=>runAction($,ctx,async()=>{
-        await changeGlobalConfig($,language.key,value);return t('settings.savedGlobal');
-      })})]:[]),
-      ...(sounds?[toggle('global-sounds',t('progress.setting.sounds'),sounds.value,
-        ()=>runAction($,ctx,async()=>{await changeGlobalConfig($,sounds.key,!sounds.value);return t('settings.savedGlobal');}),sounds.isLocked)]:[]),
-      ...(!enabled || !language?[h.Text({dimColor:true,children:t('settings.configUnavailable')})]:[]),
+      ...(currentLanguage()==='vi'?[toggle('settings-auto-translate',t('settings.autoTranslate'),settings.autoTranslate,
+        ()=>mutate($,ctx,latest=>({...latest,autoTranslate:!latest.autoTranslate})))]:[]),
     ]),
     group(t('progress.settings'),[
       display('effects','effects',settings.effects!==false),
@@ -618,31 +789,58 @@ async function settingsView($,h,ctx,state,settings){
       display('speed','outputSpeed'),
       display('chimes','progressSounds'),
     ]),
-    group(t('progress.updates'),[
-      ...(version?[h.Text({key:'progress-version',children:t('progress.version',{version})})]:[]),
-      display('update-check','checkUpdates'),
-      h.Box({flexDirection:'row',gap:1,flexWrap:'wrap',children:[
-        ...(settings.checkUpdates?[h.Button({key:'progress-check-now',label:t('progress.checkNow'),
-          onPress:()=>{void runAction($,ctx,async()=>{const result=await updateAvailability($);return t('progress.update.'+result.status,result);});}})]:[]),
-        h.Button({key:'progress-update',label:t('progress.updateAction'),onPress:()=>{void runAction($,ctx,()=>updatePlugin($));}}),
+  ];
+  else if(section==='global'){
+    const configs=await globalConfig($).catch(()=>[]);
+    const enabled=configs.find(row=>row.key==='agent-arbiter.enabled'),language=configs.find(row=>row.key==='agent-arbiter.language');
+    const sounds=configs.find(row=>row.key==='agent-arbiter.sounds');
+    body=[group(t('settings.globalOptions'),[
+      ...(enabled?[toggle('global-enabled',t('settings.enabled'),enabled.value,()=>runAction($,ctx,async()=>{
+        await changeGlobalConfig($,enabled.key,!enabled.value);await refreshStatus($,ctx);return t('settings.savedGlobal');
+      }),enabled.isLocked)]:[]),
+      ...(language?[h.Select({key:'global-language',label:t('pane.language')+(language.isLocked?' · '+t('settings.locked'):''),value:language.value,options:['auto','en','vi'].map(value=>({value,label:value==='auto'?t('settings.automatic'):value==='vi'?'Tiếng Việt':'English'})),onSelect:value=>runAction($,ctx,async()=>{
+        await changeGlobalConfig($,language.key,value);return t('settings.savedGlobal');
+      })})]:[]),
+      ...(sounds?[toggle('global-sounds',t('progress.setting.sounds'),sounds.value,
+        ()=>runAction($,ctx,async()=>{await changeGlobalConfig($,sounds.key,!sounds.value);return t('settings.savedGlobal');}),sounds.isLocked)]:[]),
+      ...(!enabled || !language?[h.Text({dimColor:true,children:t('settings.configUnavailable')})]:[]),
+    ])];
+  }else{
+    const version=await loadedVersion($);
+    body=[
+      group(t('progress.updates'),[
+        ...(version?[h.Text({key:'progress-version',children:t('progress.version',{version})})]:[]),
+        display('update-check','checkUpdates'),
+        h.Text({dimColor:true,children:t('settings.updateScope')}),
+        h.Box({flexDirection:'row',gap:1,flexWrap:'wrap',children:[
+          ...(settings.checkUpdates?[h.Button({key:'progress-check-now',label:t('progress.checkNow'),
+            onPress:()=>{void runAction($,ctx,async()=>{const result=await updateAvailability($);return t('progress.update.'+result.status,result);});}})]:[]),
+          h.Button({key:'progress-update',label:t('progress.updateAction'),onPress:()=>{void runAction($,ctx,()=>updatePlugin($));}}),
+        ]}),
+      ]),
+      h.Box({flexDirection:'column',gap:1,children:[
+        h.Button({key:'show-maintenance',label:(state.maintenance?'▾ ':'▸ ')+t('settings.data'),plain:true,
+          onPress:()=>{if(!state.pending)change($,state,{maintenance:!state.maintenance});}}),
+        ...(state.maintenance?[
+          h.Text({dimColor:true,children:t('settings.dataHint')}),
+          ...(state.diagnostics?[h.Text({dimColor:true,children:t('settings.ledgerHealth',state.diagnostics)})]:[]),
+          ...['quarantine','cleanup','reset','purge-project','purge-all'].map(type=>h.Button({key:type==='reset'?'reset-rules':type,label:t('settings.action.'+type)+'…',onPress:()=>{if(!state.pending)askConfirmation($,state,type);}})),
+        ]:[]),
       ]}),
-    ]),
-    h.Box({flexDirection:'column',gap:1,children:[
-      h.Button({key:'show-maintenance',label:(state.maintenance?'▾ ':'▸ ')+t('settings.data'),plain:true,
-        onPress:()=>{if(!state.pending)change($,state,{maintenance:!state.maintenance});}}),
-      ...(state.maintenance?[
-        h.Text({dimColor:true,children:t('settings.dataHint')}),
-        ...(state.diagnostics?[h.Text({dimColor:true,children:t('settings.ledgerHealth',state.diagnostics)})]:[]),
-        ...['quarantine','cleanup','reset','purge-project','purge-all'].map(type=>h.Button({key:type==='reset'?'reset-rules':type,label:t('settings.action.'+type)+'…',onPress:()=>{if(!state.pending)askConfirmation($,state,type);}})),
-      ]:[]),
-    ]}),
-  ]});
+    ];
+  }
+  const menu=h.Box({key:'settings-sections',flexDirection:'row',gap:1,flexWrap:'wrap',children:['project','global','system'].map(value=>
+    h.Button({key:'settings-'+value,label:t('settings.'+value),...(value===section?{variant:'primary'}:{}),
+      onPress:()=>{if(!state.pending)change($,state,{settingsSection:value,message:''});}}))});
+  return h.Box({flexDirection:'column',gap:2,children:[menu,...body]});
 }
 
 async function refreshPane($,ctx,state,failures){
   await runAction($,ctx,async()=>{
+    state.globalScores=null;state.historyTitles=null;
+    await sharedProjectScan($,ctx,true);
     await refreshStatus($,ctx);
-    if(state.tab==='settings' && state.maintenance)state.diagnostics=await diagnostics($,ctx,failures());
+    if(state.tab==='settings' && state.settingsSection==='system' && state.maintenance)state.diagnostics=await diagnostics($,ctx,failures());
     return t('settings.refreshed');
   });
 }
@@ -652,12 +850,15 @@ function focusOn(state,focus){
   if(focus?.kind==='progress')Object.assign(state,{tab:'progress',progressKind:focus.key,pages:{...state.pages,progress:0}});
   // A run pressed in the band: its session's timeline, at that run.
   if(focus?.kind==='run' || focus?.kind==='checklist')Object.assign(state,{tab:'citizens',agentSection:'history',historySession:focus.sessionId,
-    detail:focus.agentId?{kind:'run',id:focus.agentId}:null,...(focus.kind==='checklist'?{checklistSession:focus.sessionId}:{})});
+    detail:focus.agentId?{kind:'run',id:focus.agentId}:null,historyView:focus.kind==='checklist'?'checklist':'agents'});
 }
 async function inboxView($,h,ctx,state,settings){
-  const data=await dataset($,ctx,state,settings);
+  const data=await dataset($,ctx,state);
+  const ruleBatches=data.projectEvents.some(event=>event.kind==='rule.batch')?
+    (await pendingRuleBatches($,ctx,data.projectEvents).catch(()=>[])).filter(batch=>inScope(ctx,state,batch)).length:0;
   const detained=docket(data.discipline,Number.MAX_SAFE_INTEGER).filter(record=>record.sanction==='detain' && record.status==='active');
   const needsReview=data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
+  const noted=data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted').length,0);
   const waits=pendingWaits(ctx);
   const section=(role,label,options={})=>h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
     roleIcon(h,state.surface,role,18,options,label),h.Text({bold:true,children:label}),
@@ -678,7 +879,12 @@ async function inboxView($,h,ctx,state,settings){
       }}),
     ]:[]),
     ...(needsReview || state.autoRun || state.autoResult?[section('review',t('panel.reviews')),reviewsView($,h,ctx,state,settings,data,true)]:[]),
-    ...(!waits.length && !detained.length && !needsReview && !state.autoRun && !state.autoResult?[h.Text({dimColor:true,children:t('overview.calm')})]:[]),
+    ...(noted?[h.Button({key:'overview-noted',label:t('pane.openNotes',{count:noted}),onPress:()=>{
+      state.pages.reviews=0;change($,state,{tab:'citizens',agentSection:'reviews',reviewFilter:'noted',detail:null});
+    }})]:[]),
+    ...(ruleBatches?[h.Button({key:'overview-rule-batches',label:t('pane.ruleBatchesWaiting',{count:ruleBatches}),
+      onPress:()=>change($,state,{tab:'citizens',agentSection:'ruleBatches',detail:null})})]:[]),
+    ...(!waits.length && !detained.length && !needsReview && !ruleBatches && !state.autoRun && !state.autoResult?[h.Text({dimColor:true,children:t('overview.calm')})]:[]),
   ]});
 }
 
@@ -699,7 +905,7 @@ export async function maybeOpenPinnedPane($,ctx,recheck=false){
   finally{state.pinOpening=false;}
 }
 export async function openRulesPane($,ctx,tab='rules',focus=null){
-  const state=stateFor(ctx);state.tab=tab;state.data=null;state.diagnostics=null;state.confirm=null;state.detail=null;state.editor=null;
+  const state=stateFor(ctx);state.tab=tab;state.data=null;state.globalScores=null;state.diagnostics=null;state.confirm=null;state.detail=null;state.editor=null;
   focusOn(state,focus);
   state.opened=true;state.dismissed=false;
   void refreshStatus($,ctx);
@@ -723,15 +929,24 @@ export function registerRulesPane(on,failures=()=>0){
     const h=$.ui.resolve(e);let ctx;
     try{ctx=await observationContext($,{recoverPreferences:true});}
     catch(error){return h.Box({flexDirection:'column',children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(error.message)}),h.Button({key:'refresh-rules',label:t('pane.retry'),onPress:()=>redraw($)})]});}
-    const state=stateFor(ctx),showScope=!['rules','settings'].includes(state.tab) && !(state.tab==='citizens' && state.agentSection==='lessons');
-    let settings,body;
+    const state=stateFor(ctx);
+    const settings=ctx.preferencesError?null:ctx.preferences;
+    let body;
     state.surface=e.surface;state.columns=Number.isFinite(e.props?.bodyColumns)?e.props.bodyColumns:60;
-    try{settings=await loadProjectSettings($,ctx);}catch(error){body=h.Box({flexDirection:'column',gap:1,children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(error.message)}),h.Button({key:'reset-rules',label:t('pane.reset'),onPress:()=>askConfirmation($,state,'reset')})]});}
-    try{
-      if(state.confirm)body=confirmationView($,h,ctx,state);
-      else if(state.tab==='progress')body=progressView($,h,ctx,state);
-      else if(settings)body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings);
-    }catch(error){body=h.Text({children:errorText(error)});}
+    if(!settings)body=h.Box({flexDirection:'column',gap:1,children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(ctx.preferencesError.message)}),h.Button({key:'reset-rules',label:t('pane.reset'),onPress:()=>askConfirmation($,state,'reset')})]});
+    // Navigation can change while a ledger or metadata request is in flight.
+    // Return the controls and body for the latest view in the same tree.
+    let revision;
+    do{
+      revision=state.viewRevision;
+      try{
+        if(state.confirm)body=confirmationView($,h,ctx,state);
+        else if(state.tab==='progress')body=progressView($,h,ctx,state);
+        else if(settings)body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings);
+      }catch(error){body=h.Text({children:errorText(error)});}
+    }while(revision!==state.viewRevision);
+    const showScope=!['rules','settings'].includes(state.tab) && !(state.tab==='citizens' && state.agentSection==='lessons');
+    const Svg=e.surface==='desktop'?svgOf(h,e.surface):null;
     return h.Box({flexDirection:'column',gap:1,children:[
       h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,justifyContent:'space-between',children:[
         h.Text({bold:true,children:ctx.projectRoot.split('/').filter(Boolean).at(-1) || '/'}),
@@ -746,10 +961,13 @@ export function registerRulesPane(on,failures=()=>0){
         ...(e.surface==='desktop'?[h.Button({key:'pin-project',label:t(settings.panelPinned?'panel.unpin':'panel.pin'),plain:true,
           onPress:()=>mutate($,ctx,latest=>({...latest,panelPinned:!latest.panelPinned}))})]:[]),
       ]})]:[]),
-      h.Box({key:'pane-menu',flexDirection:'row',gap:1,flexWrap:'wrap',children:Object.entries(MENU_ICONS).map(([tab,icon])=>{
-        const label=t('pane.tab.'+tab);
-        return h.Button({key:'tab-'+tab,label:icon+' '+label,...(state.tab===tab?{variant:'primary'}:{}),
-          onPress:()=>{if(!state.pending)change($,state,{tab,editor:null,confirm:null,detail:null,data:null,message:''});}});
+      h.Box({key:'pane-menu',flexDirection:'row',alignItems:'center',gap:1,flexWrap:'wrap',children:Object.entries(MENU_ICONS).map(([tab,[glyph,shape]])=>{
+        const label=t('pane.tab.'+tab),selected=state.tab===tab;
+        return h.Button({key:'tab-'+tab,label:Svg?label:glyph+' '+label,...(selected?{variant:'primary'}:{}),
+          ...(Svg?{children:[h.Box({flexDirection:'row',alignItems:'center',gap:'xs',children:[
+            navigationIcon(Svg,shape,selected),h.Text({children:label}),
+          ]})]}:{}),
+          onPress:()=>{if(!state.pending)change($,state,{tab,editor:null,confirm:null,detail:null,message:''});}});
       })}),
       body,
       ...(state.pending || state.message?[h.Text({children:state.pending?t('settings.working'):state.message})]:[]),

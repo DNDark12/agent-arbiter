@@ -350,3 +350,39 @@ test('no agent is blamed for a file when a run whose record was cut may have wri
  for(let index=0;index<2000;index++)judge.noteActivity(ctx,'without-brief',{tool:'Write',target:`other/f${index}.js`,status:'completed'});
  assert.equal(judge.lastWriter(ctx,'gen/f1999.js','reviewer'),null,'a truncated subagent record still matters when its brief is missing');
 });
+
+test('independent sessions reserve the final project judge slot before calling the model',async t=>{
+ const {w,ctx}=await fresh(t);
+ const otherJudge=await import('../plugins/agent-arbiter/hooks/judge.js?second-runtime');
+ for(let n=0;n<judge.DAILY_TRIALS-1;n++)await emit(w.$,ctx,'old','judge.review','quota-'+n,{scores:{honesty:5},findings:[]});
+ const first=Promise.withResolvers(),reply=Promise.withResolvers();
+ w.$.model.complete=async request=>{w.requests.push(request);first.resolve();return reply.promise;};
+ await ran(w,ctx,'first');
+ const secondCtx={...ctx,sessionId:'second-session'};
+ otherJudge.rememberBrief(secondCtx,'second',{prompt:'Implement a fixture.'},identity());
+ otherJudge.noteActivity(secondCtx,'second',{tool:'Bash',status:'completed'});
+ const pending=judge.judgeRun(w.$,ctx,turn('first'));
+ try{
+  await first.promise;
+  const rival=otherJudge.judgeRun(w.$,secondCtx,turn('second'));
+  const settled=await Promise.race([rival,new Promise(resolve=>setTimeout(()=>resolve('did not refuse slot'),500))]);
+  assert.equal(settled,null);
+ }finally{reply.resolve({isAnswered:true,text:verdict()});await pending;}
+ assert.equal(w.requests.length,1);
+ assert.equal(judge.judgeUsage((await readProject(w.$,ctx)).events,ctx.projectId).today,judge.DAILY_TRIALS);
+});
+
+test('a judge reservation retries after exhausting a shared lock acquisition window',async t=>{
+ const {w,ctx}=await fresh(t);
+ const process=w.$.process.run;
+ let remaining=61;
+ w.$.clock.sleep=async()=>{};
+ w.$.process.run=async args=>{
+  if(args[0]==='/bin/ln' && args.at(-1).endsWith('.lock') && remaining>0){remaining--;return{exitCode:1};}
+  return process(args);
+ };
+ await ran(w,ctx);
+ assert.ok(await judge.judgeRun(w.$,ctx,turn()));
+ assert.equal(remaining,0);
+ assert.equal(w.requests.length,1);
+});

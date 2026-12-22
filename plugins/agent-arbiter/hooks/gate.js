@@ -154,7 +154,8 @@ function protectedKind(path,ctx,removal=false){
   const covers=root=>typeof root==='string' && root.length>0 && (within(path,root) || removal && within(root,path));
   if([ctx.archiveRoot,ctx.dataRoot,ctx.configRoot+'/plugins/data/agent-arbiter',ctx.pluginRoot].some(covers))return 'court';
   if([ctx.configRoot+'/agents',ctx.projectRoot+'/.claude/agents',ctx.root+'/.claude/agents'].some(covers))return 'claude';
-  const globalFiles=[ctx.home?ctx.home+'/.claude.json':null,ctx.configRoot+'/.claude.json'];
+  const globalFiles=[ctx.home?ctx.home+'/.claude.json':null,ctx.configRoot+'/.claude.json',
+    ctx.configRoot+'/arbiter.md',ctx.configRoot+'/claude.md'];
   if(globalFiles.some(file=>file && (path===file || removal && within(file,path))))return 'claude';
   return [ctx.configRoot,ctx.projectRoot+'/.claude',ctx.root+'/.claude'].some(root=>
     path===root+'/settings.json' || path===root+'/settings.local.json' || path===root+'/settings.local.json.bak' || removal && within(root+'/settings.json',path))?'claude':null;

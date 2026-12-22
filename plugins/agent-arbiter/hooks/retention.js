@@ -10,7 +10,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const BATCH = 100;
 // Only these kinds are ever removed; a kind not listed here is kept.
 const ROUTINE = new Set(['tool.request', 'tool.result', 'turn.complete', 'session.start', 'spawn.request',
-  'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
+  'judge.reservation', 'judge.reservation.released', 'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
 
 function citedIds(events) {
   const cited = new Set();
@@ -29,8 +29,17 @@ function citedIds(events) {
 // The routine events old enough to remove, given every event of the project.
 export function prunable(events, now = Date.now(), days = RETENTION_DAYS) {
   const cutoff = now - days * DAY_MS, cited = citedIds(events), turns = citedMainTurns(events, cited);
-  return events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) &&
+  const obsolete = events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) &&
     !(event.kind === 'turn.complete' && event.agentId === null && turns.has(`${event.sessionId}:${event.data?.turnId}`)));
+  const ids = new Set(obsolete.map(event => event.id)), retained = new Set(), starts = new Map();
+  for (const event of events) {
+    if (!ids.has(event.id)) retained.add(event.sessionId);
+    if (event.kind === 'session.start' && (!starts.has(event.sessionId) || event.occurredAt < starts.get(event.sessionId).occurredAt)) {
+      starts.set(event.sessionId, event);
+    }
+  }
+  const first = new Set([...retained].map(session => starts.get(session)?.id).filter(Boolean));
+  return obsolete.filter(event => !first.has(event.id));
 }
 
 // A main-agent turn is cited by its turn id: by a review of it, or by a kept

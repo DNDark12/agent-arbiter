@@ -1,4 +1,4 @@
-// Help with the judge's findings, only when the person asks from the panel:
+// Help with the judge's findings from the panel:
 // a model checks each waiting finding against the files its review names (auto
 // review), and the judge's sentences are translated for the display language.
 // The judge itself keeps writing in its own language; a translation is a view,

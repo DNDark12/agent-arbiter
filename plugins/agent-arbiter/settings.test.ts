@@ -5,6 +5,47 @@ import {digest} from './hooks/ledger.js'
 const pref=async()=>'/fixture-home/.claude/plugins/data/agent-arbiter/v1/projects/'+await digest('/fixture')+'/preferences.json'
 const mount=($:any,surface:string)=>$.ui.mount({plugin:'agent-arbiter',surface,component:'Pane',requestId:'arbiter-rules',props:{title:'Agent Arbiter',isFocused:true,bodyColumns:64,placement:'inline'}})
 
+test('native Vietnamese inbox can opt in to translating the visible finding once',async($,on)=>{
+ const w=world(on),claim='The native translation fixture is incomplete.'
+ const translated='Fixture dịch tự động chưa hoàn thành.'
+ const requests: string[][]=[]
+ on('ui.open',()=>({value:{isPlaced:true}}))
+ on('agent.spawn',()=>({agentId:'translation-agent',model:'sonnet'}))
+ on('tool.call',()=>({result:'fixture'}))
+ on('turn.complete',()=>({text:''}))
+ on('model.complete',(_$,e)=>{
+  if(e.maxTokens===1200)return {value:{isAnswered:true,text:JSON.stringify({
+   scores:{correctness:2},findings:[{severity:'high',dimension:'correctness',claim,evidence:'Fixture evidence.'}],
+  })}}
+  requests.push(JSON.parse(e.prompt))
+  return {value:{isAnswered:true,text:JSON.stringify([translated])}}
+ })
+ await $.agent.spawn({tool_use_id:'translation-spawn',prompt:'Check the fixture.',description:'Check the fixture.',
+  subagentType:'general-purpose',parentModel:'sonnet',background:true,fork:false})
+ await $.tool.call({tool:'Bash',agentId:'translation-agent',tool_use_id:'translation-check',command:'npm test'})
+ await $.turn.complete({agentId:'translation-agent',turnId:'translation-end',isAborted:false,reason:'answer',
+  answer:'Fixture checked.',durationMs:5,usage:{input_tokens:1,output_tokens:1,cache_creation_input_tokens:0,cache_read_input_tokens:0,model:'sonnet'}})
+ for(let n=0;n<40&&!w.events().some(event=>event.kind==='judge.review');n++){
+  await new Promise(resolve=>setTimeout(resolve,10))
+ }
+ await $.command.run({command:'arbiter',args:''})
+ const ui=await mount($,'desktop')
+ await ui.press({key:'tab-settings'})
+ await ui.press({key:'settings-global'})
+ await ui.select({key:'global-language',value:'vi'})
+ await ui.press({key:'tab-inbox'})
+ expect(await ui.find({key:'toggle-auto-translate'})).toBeDefined()
+ expect(requests).toHaveLength(0)
+ await ui.press({key:'toggle-auto-translate'})
+ for(let n=0;n<40 && !await ui.find({text:translated,exact:false});n++){
+  await new Promise(resolve=>setTimeout(resolve,10))
+ }
+ expect(await ui.find({text:translated,exact:false})).toBeDefined()
+ expect(requests).toEqual([[claim]])
+ expect(JSON.parse(w.files.get(await pref())!).autoTranslate).toBe(true)
+ await ui.unmount()
+})
+
 for(const surface of ['terminal','desktop'] as const){
  test(`the inbox opens from bare arbiter and Settings changes project options and language on ${surface}`,async($,on)=>{
   const w=world(on);on('ui.open',()=>({value:{isPlaced:true}}))
@@ -13,23 +54,26 @@ for(const surface of ['terminal','desktop'] as const){
   expect(await ui.find({key:'panel-inbox'})).toBeDefined()
   await ui.press({key:'tab-settings'})
   expect(await ui.find({key:'court-mode'})).toBeDefined()
-  expect(await ui.find({key:'global-language'})).toBeDefined()
   await ui.select({key:'court-mode',value:'off'})
   await ui.select({key:'court-mode',value:'enforce'})
   expect(JSON.parse(w.files.get(path)!).mode).toBe('enforce')
   await ui.press({key:'toggle-judge'});await ui.press({key:'toggle-lessons'});await ui.press({key:'toggle-experiment'})
   expect(JSON.parse(w.files.get(path)!)).toMatchObject({judge:false,lessons:false,lessonExperiment:true})
+  await ui.press({key:'settings-global'})
   await ui.select({key:'global-language',value:'vi'})
-  expect((await ui.find({text:'Project hiện tại',exact:true}))?.text).toContain('Project hiện tại')
+  expect((await ui.find({key:'settings-project'}))?.text).toBe('Project')
+  expect((await ui.find({key:'settings-global'}))?.text).toBe('Global')
   await ui.select({key:'global-language',value:'en'})
   await ui.press({key:'global-enabled'})
   expect((await ui.find({text:'Disabled globally',exact:false}))?.text).toContain('Disabled globally')
   await ui.press({key:'global-enabled'})
+  await ui.press({key:'settings-system'})
   await ui.press({key:'show-maintenance'})
   await ui.press({key:'reset-rules'});await ui.press({key:'cancel-confirm'})
   expect(JSON.parse(w.files.get(path)!).judge).toBe(false)
   await ui.press({key:'reset-rules'});await ui.press({key:'confirm-reset'})
   expect(JSON.parse(w.files.get(path)!)).toMatchObject({judge:false,lessons:false,lessonExperiment:true,rules:[]})
+  await ui.press({key:'settings-project'})
   await ui.unmount()
   const reopened=await mount($,surface)
   expect((await reopened.find({key:'toggle-judge'}))?.text).toContain('Off')
@@ -60,6 +104,7 @@ test('native maintenance cancellation does not delete user data or run a privile
  w.files.set(await pref(),JSON.stringify({mode:'off',judge:false}))
  await $.command.run({command:'arbiter',args:''});const ui=await mount($,'desktop')
  await ui.press({key:'tab-settings'})
+ await ui.press({key:'settings-system'})
  await ui.press({key:'show-maintenance'});await ui.press({key:'purge-project'})
  await ui.press({key:'cancel-confirm'})
  expect(JSON.parse(w.files.get(await pref())!).mode).toBe('off')
@@ -80,7 +125,13 @@ test('native desktop session history opens a recorded agent run', async ($, on) 
  await $.command.run({ command: 'arbiter', args: '' })
  const ui = await mount($, 'desktop')
  await ui.press({ key: 'tab-citizens' })
- await ui.select({ key: 'agent-section', value: 'history' })
+ const sectionIcon = async () => (await ui.findAll({ type: 'Svg' })).filter(({ props }) => props.alt === '')[5]
+ const scoresIcon = await sectionIcon()
+ expect(scoresIcon?.props).toMatchObject({ width: 14, height: 14 })
+ await ui.press({key:'agent-section-history'})
+ const historyIcon = await sectionIcon()
+ expect(historyIcon?.props).toMatchObject({ width: 14, height: 14 })
+ expect(historyIcon?.props.source).not.toBe(scoresIcon?.props.source)
  expect(await ui.find({ key: 'run:history-agent' })).toBeDefined()
  await ui.press({ key: 'run:history-agent' })
  expect(await ui.find({ text: 'Tools used: Read 1' })).toBeDefined()

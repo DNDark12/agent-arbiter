@@ -5,12 +5,13 @@ import { mainCitizen, unboundCitizen } from './citizens.js';
 import { roleOf } from './roles.js';
 import { readProject } from './events.js';
 import { reduceReviews } from './judge.js';
+import { repeatRulePenalties } from './rule-batches.js';
 
 const runKey = (sessionId, agentId) => `${sessionId}:${agentId}`;
 const BASE_TRUST = 100;
 const USAGE = { inputTokens: 'input_tokens', outputTokens: 'output_tokens',
   cacheReadTokens: 'cache_read_input_tokens', cacheWriteTokens: 'cache_creation_input_tokens' };
-const COUNTERS = ['runs', 'cleanRuns', 'interruptedRuns', 'warnings', 'fines', 'detentions', 'points',
+const COUNTERS = ['runs', 'cleanRuns', 'interruptedRuns', 'warnings', 'fines', 'detentions', 'points', 'ruleRepeatPoints',
   ...Object.keys(USAGE), 'usageTurns', 'durationMs', 'reviews', 'openFindings'];
 const emptyCounters = () => Object.fromEntries(COUNTERS.map(field => [field, 0]));
 const scoreAverage = (sum, count) => count ? Math.round(sum / count) : null;
@@ -114,6 +115,14 @@ export function reduceScores(events, projectId, discipline, overrides = {}, revi
     row.points += record.points;
     if (record.sanction === 'fine') row.fines += 1;
     if (record.sanction === 'detain') { row.detentions += 1; if (record.status === 'active') row.detained = true; }
+  }
+  for (const penalty of repeatRulePenalties(list, projectId)) {
+    const run = penalty.agentId && runs.get(runKey(penalty.sessionId, penalty.agentId));
+    const row = penalty.agentId ? run?.row : mainTurns.get(runKey(penalty.sessionId, penalty.turnId));
+    if (!row) continue;
+    row.points += penalty.points;
+    row.ruleRepeatPoints += penalty.points;
+    if (run) run.strikes += 1;
   }
   for (const run of runs.values()) if (!run.strikes && !run.incomplete) run.row.cleanRuns += 1;
   for (const review of reviews) {

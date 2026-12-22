@@ -18,16 +18,25 @@ import { chime, refreshStatus, setSounds, statusCounts } from './status.js';
 import { disciplineState } from './discipline.js';
 import { reduceReviews } from './judge.js';
 import { rememberBrief, rememberMainTurn, mainTurnId, noteActivity, judgeRun } from './judge.js';
-import { briefProfile } from './roles.js';
+import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
 import { beginActivity, beginWait, endActorActivity, recordOutputRate } from './notes.js';
-import { checkKind, verificationCheck, verificationOutcome } from './history.js';
+import { checkKind, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
+import { reportRuleWarnings, rulesForPrompt } from './rule-files.js';
+import { classifyReview } from './rule-batches.js';
 
 const offers = new Map();
 // Session id -> the main agent's lessons that session's conversation already holds ({ key, version }).
 const taughtMain = new Map();
+const mainRules = new Map(), turnRules = new Map(), agentRules = new Map();
+const deliveryKey = (ctx, key) => JSON.stringify([ctx.projectId, ctx.sessionId, key]);
+function keepDelivery(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > 256) map.delete(map.keys().next().value);
+}
 let failures = 0;
 let sequence = 0;
 const boot = crypto.randomUUID();
@@ -118,7 +127,7 @@ export const register = (on, options = {}) => {
 
   on('agent.spawn', async ($, e, next) => {
     if (!await collecting($)) return next(e);
-    let ctx, identity = null, spawnPolicy;
+    let ctx, identity = null, spawnPolicy, delivered = [];
     const originalInput=e;
     const actor = e.parentAgentId || null;
     const attempt = `${e.tool_use_id || 'unlinked'}:${boot}:${++sequence}`;
@@ -128,6 +137,16 @@ export const register = (on, options = {}) => {
       spawnPolicy=await enforceSpawn($,ctx,e,identity);
       if(spawnPolicy.deny)return spawnPolicy;
       e=spawnPolicy.input;
+      if (e.resume?.agentId) agentRules.delete(deliveryKey(ctx, e.resume.agentId));
+      if (!e.resume && typeof e.prompt === 'string') {
+        try {
+          const role = effectiveRole(e.subagentType, originalInput.prompt ?? '', ctx.preferences.roles);
+          const rules = await rulesForPrompt($, ctx, originalInput.prompt ?? '', role, ['Explore', 'Plan'].includes(e.subagentType));
+          reportRuleWarnings($, rules);
+          if (rules.text) e = { ...e, prompt: e.prompt + '\n\n' + rules.text };
+          delivered = rules.receipts;
+        } catch { /* Unavailable guidance does not block an ordinary spawn. */ }
+      }
       if(spawnPolicy.replacement?.blockedModels)beginReplacement(ctx,attempt);
       await emit($, ctx, actor, 'spawn.request', attempt, { spawnAttemptId: attempt, toolCallId: e.tool_use_id || null,
         agentType: redact(e.subagentType), resumeAgentId: e.resume?.agentId || null, citizen: identity,
@@ -156,9 +175,11 @@ export const register = (on, options = {}) => {
           modelVerified,probationFrom:spawnPolicy?.probationFrom || [],
           reservationIds:spawnPolicy?.reservationIds || [],reservationClaim:spawnPolicy?.reservationClaim || null,
           ...(spawnPolicy?.replacement?{replacement:spawnPolicy.replacement}:{}),
+          ...(spawnPolicy?.lessonExperiment?{lessonExperiment:true}:{}),
           ...(spawnPolicy?.lessons?.length?{lessons:spawnPolicy.lessons}:{}),...(spawnPolicy?.lessonsHeldOut?{lessonsHeldOut:true}:{}),
           ...(typeof originalInput.prompt==='string' && !originalInput.resume?{profile:briefProfile(originalInput.prompt)}:{}) });}catch{await warn($);}
         if(result.agentId && !result.deny){
+          if (delivered.length) keepDelivery(agentRules, deliveryKey(ctx, result.agentId), delivered);
           void refreshStatus($,ctx);
           rememberCitizen(ctx,result.agentId,identity);
           rememberBrief(ctx,result.agentId,originalInput,identity);
@@ -258,13 +279,15 @@ export const register = (on, options = {}) => {
     } finally {
       finish?.();
       if (settle) await settle();
-      if (check && result?.deny === undefined) {
-        outcome = verificationOutcome(check, result);
+      if (check && result && result.deny === undefined) {
+        const evidence = verificationResult(check, result);
+        outcome = evidence.outcome;
         try {
           const previous = outcome === 'failed' && ctx.preferences.progressSounds ?
             (await readProjectShared($, ctx)).events.findLast(event => event.kind === 'progress.check' &&
-              event.sessionId === ctx.sessionId && event.data.key === check.key && event.data.outcome !== 'unknown') : null;
-          await emit($, ctx, actor, 'progress.check', key, { ...check, outcome });
+              event.sessionId === ctx.sessionId && event.agentId === actor && event.data.key === check.key && event.data.outcome !== 'unknown') : null;
+          await emit($, ctx, actor, 'progress.check', key, { ...check, ...evidence });
+          try { $.ui.invalidate('ui.render'); } catch { /* The next pane render reads the new check. */ }
           if (outcome === 'failed' && ctx.preferences.progressSounds && previous?.data.outcome !== 'failed') chime($, 'check-failed');
         }
         catch { /* The original result is authoritative. */ }
@@ -297,6 +320,8 @@ export const register = (on, options = {}) => {
         try {
           const ctx = await context($);
           rememberMainTurn(ctx, e);
+          const supplied = mainRules.get(deliveryKey(ctx, null))?.receipts;
+          if (supplied?.length && e.turnId) keepDelivery(turnRules, deliveryKey(ctx, e.turnId), supplied);
           if (ctx.preferences.outputSpeed) stream = { ctx, id: e.turnId };
         } catch { await warn($); }
       }
@@ -308,19 +333,49 @@ export const register = (on, options = {}) => {
   // prompt of a session, and beside a later one only when they have changed.
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta || !await collecting($)) return next(e);
-    let ctx, lesson = null;
+    let ctx, lesson = null, rules = null;
     try {
       ctx = await context($);
-      lesson = await teachMain($, ctx, taughtMain.get(ctx.sessionId) ?? null);
+      try {
+        const prompt = e.text ?? '';
+        rules = await rulesForPrompt($, ctx, prompt, effectiveRole('main', prompt, ctx.preferences.roles));
+        reportRuleWarnings($, rules);
+      } catch { /* An unreadable rule file never changes the prompt. */ }
+      lesson = await teachMain($, ctx, taughtMain.get(ctx.sessionId) ?? null, rules?.signature);
     } catch { await warn($); }
-    if (!lesson?.text) {
-      if (lesson?.sent) taughtMain.set(ctx.sessionId, lesson.sent);
-      return next(e);
+    const key = ctx && deliveryKey(ctx, null), previous = key && mainRules.get(key);
+    let rulesText = '';
+    if (rules && (previous || rules.lines.length)) {
+      const supplied = previous?.supplied ?? new Set();
+      const available = new Set(rules.available);
+      const removed = rules.warnings.length ? [] : [...supplied].filter(line => !available.has(line));
+      if (removed.length) {
+        rulesText = 'Agent Arbiter project rules supplied earlier that are no longer active:\n' + removed.join('\n');
+      }
+      if (rules.lines.some(line => !supplied.has(line))) rulesText = [rulesText, rules.text].filter(Boolean).join('\n\n');
+      const nextSupplied = new Set([...supplied, ...rules.lines]);
+      for (const line of removed) nextSupplied.delete(line);
+      // A rule supplied earlier is still in this conversation, whatever this prompt is about.
+      keepDelivery(mainRules, key, { supplied: nextSupplied,
+        receipts: rules.managedRules.filter(rule => nextSupplied.has(rule.line)).map(rule => rule.receipt) });
+    } else if (previous) {
+      keepDelivery(mainRules, key, { ...previous, receipts: [] });
     }
-    const result = await next({ ...e, context: [...(e.context ?? []), lesson.text] });
-    if (!result.drop) {
+    const submitted=key && mainRules.get(key);
+    let result;
+    try {
+      result = await next(rulesText || lesson?.text
+        ? { ...e, context: [...(e.context ?? []), ...[rulesText, lesson?.text].filter(Boolean)] } : e);
+    }
+    finally {
+      if ((!result || result.drop) && key && mainRules.get(key)===submitted) {
+        if(previous)keepDelivery(mainRules,key,previous);
+        else mainRules.delete(key);
+      }
+    }
+    if (!result?.drop && lesson?.sent) {
       taughtMain.set(ctx.sessionId, lesson.sent);
-      try { await emit($, ctx, null, 'lessons.taught', `${boot}:${++sequence}`, { audience: 'main', lessons: lesson.lessons }); }
+      try { if (lesson.lessons?.length) await emit($, ctx, null, 'lessons.taught', `${boot}:${++sequence}`, { audience: 'main', lessons: lesson.lessons }); }
       catch { await warn($); }
     }
     return result;
@@ -329,8 +384,15 @@ export const register = (on, options = {}) => {
   // A compacted conversation may have lost the lessons: tell them again.
   on('session.compact', async ($, e, next) => {
     const result = await next(e);
-    if (!e.agentId && !result?.skip) {
-      try { taughtMain.delete(await $.session.id()); } catch { /* They are sent again at the next session. */ }
+    if (!result?.skip) {
+      try {
+        const ctx = await context($);
+        if (e.agentId) agentRules.delete(deliveryKey(ctx, e.agentId));
+        else {
+          taughtMain.delete(ctx.sessionId);
+          mainRules.delete(deliveryKey(ctx, null));
+        }
+      } catch { /* They are sent again at the next session. */ }
     }
     return result;
   });
@@ -384,14 +446,21 @@ export const register = (on, options = {}) => {
         const value = e.usage?.[key];
         if (Number.isFinite(value) && value >= 0) usage[key] = value;
       }
+      const ruleTurn = deliveryKey(ctx, e.turnId ?? ''), actor = deliveryKey(ctx, e.agentId);
+      const delivered = e.agentId ? agentRules.get(actor) : turnRules.get(ruleTurn);
+      turnRules.delete(ruleTurn);
       await emit($, ctx, e.agentId || null, 'turn.complete', e.turnId || `${boot}:${++sequence}`, {
         turnId: e.turnId || null, reason: redact(e.reason), isAborted: e.isAborted === true, durationMs: e.durationMs,
-        usage, model: e.usage?.model ? redact(e.usage.model) : null,
+        usage, model: e.usage?.model ? redact(e.usage.model) : null, ...(delivered?.length ? { rulesDelivered: delivered } : {}),
         transcript: await transcriptCoverage($, e.agentId), git: await gitSnapshot($, ctx.root) });
     } catch { await warn($); }
     // The judge reviews in the background: the turn is handed back without waiting.
     if (ctx) void refreshStatus($, ctx);
-    if (ctx) void judgeRun($, ctx, e).then(review => review ? refreshStatus($, ctx) : null);
+    if (ctx) void judgeRun($, ctx, e).then(async review => {
+      if (!review) return;
+      void refreshStatus($, ctx);
+      if (await classifyReview($, ctx, review)) await refreshStatus($, ctx);
+    }).catch(() => warn($));
     return next(e);
   });
 

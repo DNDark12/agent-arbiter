@@ -240,14 +240,31 @@ export function timelineGutterText({ lane = 0, lanes = 1, last = false }) {
   return (last && at === 0 ? '└' : '├') + '─'.repeat(1 + 2 * at) + ' ';
 }
 
+export function agentTreeGutterSvg({ parents = [], nextSibling = false, hasChildren = false, color, root = false }) {
+  const depth = root ? 0 : parents.length + 1;
+  const xAt = index => 6 + index * LANE;
+  const x = xAt(depth), mid = GUTTER_HEIGHT / 2, width = x + 8, fill = paint(color);
+  const segments = parents.flatMap((continues, index) => continues ? [`M${xAt(index)} 0V${GUTTER_HEIGHT}`] : []);
+  if (depth) {
+    const parent = xAt(depth - 1);
+    segments.push(`M${parent} 0V${nextSibling ? GUTTER_HEIGHT : mid}`, `M${parent} ${mid}H${x}`);
+  }
+  if (hasChildren) segments.push(`M${x} ${mid}V${GUTTER_HEIGHT}`);
+  const edge = `<path d="${segments.join(' ')}" stroke="#8F9BB1" stroke-width="1.5" opacity="0.75" fill="none"/>`;
+  const node = root ? `<rect x="${x - 4}" y="${mid - 4}" width="8" height="8" rx="2" fill="${fill}"/>`
+    : `<circle cx="${x}" cy="${mid}" r="3.5" fill="${fill}"/>`;
+  return { width, height: GUTTER_HEIGHT, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${GUTTER_HEIGHT}">${edge}${node}</svg>` };
+}
+
 // One subagent as a thin strip under the band's bar: tinted by how its run
 // stands, a twinkle while it works, its name at the left and a figure at the
 // right. Drawn as one picture so the strip and its words never drift apart.
 export const STRIP_HEIGHT = 16;
+export const MIN_STRIP_WIDTH = 80;
 // Room around a strip inside its picture, so strips stand apart from the bar and from each other.
 const STRIP_PAD = 4;
 export function agentStripSvg({ name, figure = '', state = 'running', width = 300, first = false, effects = true }) {
-  const color = paint(RUN_COLORS[state] ?? RUN_COLORS.done), w = Math.max(80, Math.round(width)), r = STRIP_HEIGHT / 2;
+  const color = paint(RUN_COLORS[state] ?? RUN_COLORS.done), w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
   const top = first ? STRIP_PAD * 2 : STRIP_PAD, height = top + STRIP_HEIGHT + STRIP_PAD, mid = top + r;
   const font = 'font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11"';
   const figureLimit = Math.max(4, Math.floor((w * 0.48 - 8) / 6.4));

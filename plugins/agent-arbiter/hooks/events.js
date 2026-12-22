@@ -1,7 +1,10 @@
 import { canonical, digest, publish, readLedger, cleanupParts, replay } from './ledger.js';
+import { PROJECT_LOCK_BUSY, withProjectLock } from './project-rules.js';
 const payloads = new Map();
 const inFlight = new Map();
 const projectCaches = new Map();
+// A project keeps thousands of records; a smaller cache would read the rest again on every scan.
+const PROJECT_CACHE_LIMIT = 12000;
 // Records this process wrote, by kind: lets a reader skip a full scan when no
 // record that could change its answer was written since it last read.
 const written = new Map();
@@ -92,7 +95,7 @@ async function emitOne($, ctx, actor, kind, id, data) {
   const month = new Date(event.occurredAt).toISOString().slice(0, 7);
   const result = await publish($, `${ctx.dataRoot}/events/${ctx.projectId}/${month}`, event, ctx.signer);
   invalidateFinal(ctx, id);
-  scans.clear();
+  invalidateProjectScan(ctx);
   written.set(kind, (written.get(kind) ?? 0) + 1);
   if (result === 'conflict') {
     // Another process may have published identical metadata with an earlier time.
@@ -159,14 +162,14 @@ async function isolateFinal($, ctx, month, issue) {
     result.quarantined = target;
     result.report = report;
     invalidateFinal(ctx, issue.name.slice(0, -5));
-    scans.clear();
+    invalidateProjectScan(ctx);
   } catch (error) {
     result.quarantineError = error.message;
   }
   return result;
 }
 
-async function scanProject($, ctx, cleanup, isolate) {
+async function scanProject($, ctx, cleanup, isolate, maxAge) {
   if (ctx.authError) return {events:[],invalid:[{reason:'Authentication unavailable'}],parts:[],removed:0};
   if (!/^[a-f0-9]{64}$/.test(ctx.projectId)) throw new Error('Invalid project identity');
   const directory = `${ctx.dataRoot}/events/${ctx.projectId}`;
@@ -180,7 +183,7 @@ async function scanProject($, ctx, cleanup, isolate) {
       const month = `${directory}/${entry.name}`;
       await checkedDirectory($, month);
       if (cleanup) removed += await cleanupParts($, month, 24 * 60 * 60 * 1000);
-      const read = await readLedger($, month, ctx.signer, cache);
+      const read = await readLedger($, month, ctx.signer, cache, { cacheLimit: PROJECT_CACHE_LIMIT, maxAge });
       // A valid envelope from another project is still misplaced evidence.
       for (const event of read.events) {
         if (event.projectId === ctx.projectId) events.push(event);
@@ -200,22 +203,53 @@ async function scanProject($, ctx, cleanup, isolate) {
 // enforces a rule reads through it.
 const scans = new Map();
 const SCAN_SHARE_MS = 5000;
-export function readProjectShared($, ctx) {
-  const key = canonical([ctx.dataRoot, ctx.projectId, ctx.anchor || null, ctx.signer ? ctx.signer.keyId || null : 'unsigned', ctx.epoch || null]);
+const sharedScanKey = ctx => canonical([ctx.dataRoot, ctx.projectId, ctx.anchor || null, ctx.signer ? ctx.signer.keyId || null : 'unsigned', ctx.epoch || null]);
+export const invalidateProjectScan = ctx => scans.delete(sharedScanKey(ctx));
+export function sharedProjectScan($, ctx, refresh = false) {
+  const key = sharedScanKey(ctx);
   const hit = scans.get(key);
-  const read = hit && Date.now() - hit.at < SCAN_SHARE_MS ? hit.promise : (() => {
+  return !refresh && hit && Date.now() - hit.at < SCAN_SHARE_MS ? hit.promise : (() => {
     const promise = readProject($, ctx).catch(error => { if (scans.get(key)?.promise === promise) scans.delete(key); throw error; });
     scans.set(key, { at: Date.now(), promise });
     if (scans.size > 16) scans.delete(scans.keys().next().value);
     return promise;
   })();
-  return read.then(result => ({ ...result, events: [...result.events] }));
+}
+export function readProjectShared($, ctx) {
+  return sharedProjectScan($, ctx).then(result => ({ ...result, events: [...result.events] }));
 }
 
-export async function readProject($, ctx, cleanup = false) {
+export async function readProject($, ctx, cleanup = false, maxAge) {
   // Authenticated authority cannot heal itself by removing failed authentication.
   // Only the explicit human recovery path may move those records out of the epoch.
-  return scanProject($, ctx, cleanup, !ctx.signer && !ctx.authConfigured);
+  return scanProject($, ctx, cleanup, !ctx.signer && !ctx.authConfigured, maxAge);
+}
+
+// Reviews, rule classification and decisions each read the ledger under the
+// project lock before they write. In this process they take turns, and the
+// records are verified before the lock is taken, so it is held only while the
+// ledger is listed again. A lock another session holds is tried once more.
+const VERIFY_AHEAD_MS = 15000;
+const ledgerTurns = new Map();
+export function withProjectEvents($, ctx, work) {
+  const key = sharedScanKey(ctx);
+  if (!ledgerTurns.has(key)) ledgerTurns.set(key, { tail: Promise.resolve(), verifiedAt: 0 });
+  const turn = ledgerTurns.get(key);
+  const run = async () => {
+    // What this read accepts stays reusable for at least VERIFY_AHEAD_MS more.
+    if (Date.now() - turn.verifiedAt >= VERIFY_AHEAD_MS - 5000) {
+      const at = Date.now();
+      await readProject($, ctx, false, VERIFY_AHEAD_MS);
+      turn.verifiedAt = at;
+    }
+    return withProjectLock($, ctx, async () => work((await readProject($, ctx)).events));
+  };
+  const pending = turn.tail.then(run).catch(error => {
+    if (error?.code !== PROJECT_LOCK_BUSY) throw error;
+    return run();
+  });
+  turn.tail = pending.catch(() => {});
+  return pending;
 }
 
 async function priorQuarantines($, ctx) {
@@ -264,4 +298,7 @@ export async function quarantineProject($, ctx) {
 }
 
 // After the person deletes Arbiter data, nothing cached may bring it back.
-export function forgetCaches() { payloads.clear(); inFlight.clear(); projectCaches.clear(); scans.clear(); }
+export function forgetCaches() {
+  payloads.clear(); inFlight.clear(); projectCaches.clear(); scans.clear();
+  for (const turn of ledgerTurns.values()) turn.verifiedAt = 0;
+}

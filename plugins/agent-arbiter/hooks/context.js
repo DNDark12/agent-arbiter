@@ -38,13 +38,13 @@ export async function observationContext($, options = {}) {
   let projectRoot = root;
   try { const repo = await $.session.repo(); if (repo?.root) projectRoot = await realPath($, repo.root); }
   catch { /* Repo unavailable: explicitly fall back to directory scope. */ }
-  const configuredRoot=await configRoot($);
+  const configuredRoot=await realPath($,await configRoot($));
   const ctx={root,sessionRoot,projectRoot,sessionId:await $.session.id(),configRoot:configuredRoot,home:await $.env.get('HOME') || null,pluginRoot:pluginDirectory($),
-    projectId:await digest(projectRoot),checkoutId:await digest(root),archiveRoot:await storageRoot($)};
-  let preferences;
+    projectId:await digest(projectRoot),checkoutId:await digest(root),archiveRoot:`${configuredRoot}/plugins/data/agent-arbiter/v1`};
+  let preferences, preferencesError;
   try{preferences=await loadProjectSettings($,ctx);}
-  catch(error){if(!options.recoverPreferences)throw error;preferences={hardened:false,mode:'observe'};}
+  catch(error){if(!options.recoverPreferences)throw error;preferencesError=error;preferences={hardened:false,mode:'observe'};}
   const auth=preferences.hardened && preferences.mode==='enforce' || options.authentication ? await loadAuthentication($,ctx) : {signer:null,anchor:null,configured:false,authError:false,authReason:null};
-  return {...ctx,preferences,signer:auth.signer,anchor:auth.anchor,authConfigured:auth.configured,authError:auth.authError,authReason:auth.authReason,
+  return {...ctx,preferences,...(preferencesError?{preferencesError}:{}),signer:auth.signer,anchor:auth.anchor,authConfigured:auth.configured,authError:auth.authError,authReason:auth.authReason,
     dataRoot:auth.anchor?`${configuredRoot}/plugins/data/agent-arbiter/v2/${auth.anchor}`:ctx.archiveRoot};
 }

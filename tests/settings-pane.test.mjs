@@ -10,6 +10,8 @@ import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
+import {classifyReview} from '../plugins/agent-arbiter/hooks/rule-batches.js';
+import {rememberRuleMemory} from '../plugins/agent-arbiter/hooks/rule-files.js';
 
 async function pane(t,tab='settings'){
  setMasterEnabled(true);setLanguage('en');resetDiscipline();t.after(()=>{setMasterEnabled(true);setLanguage('en');});
@@ -93,22 +95,40 @@ test('help directs normal users to the pane while preserving advanced command he
 });
 
 test('pane exposes global config, rejects locked/denied writes, and applies language without losing project preferences',async t=>{
- const p=await pane(t);assert.ok(p.find('global-enabled'));assert.ok(p.find('global-language'));
+ const p=await pane(t);await p.press('settings-global');assert.ok(p.find('global-enabled'));assert.ok(p.find('global-language'));
  assert.equal(p.find('global-language').props.options.find(option=>option.value==='vi').label,'Tiếng Việt');
  p.configs.get('agent-arbiter.enabled').isLocked=true;await p.draw();await p.press('global-enabled');
  assert.equal(p.configs.get('agent-arbiter.enabled').value,true);assert.match(p.text(),/locked/i);
  p.configs.get('agent-arbiter.enabled').isLocked=false;
  const set=p.$.config.set;p.$.config.set=async()=>({deny:'managed policy'});
  await p.press('global-enabled');assert.match(p.text(),/managed policy/);assert.equal(p.configs.get('agent-arbiter.enabled').value,true);
- p.$.config.set=set;await p.select('global-language','vi');assert.match(p.text(),/Chỉ quan sát/);
+ p.$.config.set=set;await p.select('global-language','vi');assert.match(p.text(),/Áp dụng cho mọi project/);
  assert.equal((await loadProjectSettings(p.$,p.ctx)).mode,'observe');
 });
 
 test('surfaces without plugin configuration rows explain the limitation and retain project controls',async t=>{
  const p=await pane(t);p.configs.clear();await p.draw();
- assert.match(p.text(),/Global options are unavailable/);
  assert.ok(p.find('court-mode'));assert.equal(p.find('global-enabled'),undefined);
+ await p.press('settings-global');assert.match(p.text(),/Global options are unavailable/);
+ await p.press('settings-project');
  await p.select('court-mode','enforce');assert.equal((await loadProjectSettings(p.$,p.ctx)).mode,'enforce');
+});
+
+test('settings sections mount only their own controls and keep the Vietnamese translation switch project-scoped',async t=>{
+ const p=await pane(t);
+ let reads=0;const list=p.$.config.list;
+ p.$.config.list=async()=>{reads++;return list();};
+ await p.draw();
+ assert.equal(reads,0);
+ assert.ok(p.find('toggle-judge'));assert.equal(p.find('settings-auto-translate'),undefined);
+ await p.press('settings-global');
+ assert.equal(reads,1);assert.equal(p.find('toggle-judge'),undefined);
+ await p.select('global-language','vi');
+ await p.press('settings-project');await p.press('settings-auto-translate');
+ assert.equal((await loadProjectSettings(p.$,p.ctx)).autoTranslate,true);
+ await p.press('settings-system');
+ assert.ok(p.find('show-maintenance'));assert.equal(p.find('global-language'),undefined);
+ assert.equal(p.find('settings-auto-translate'),undefined);
 });
 
 test('turning enforcement back on in the pane clears emergency off and changes only this project',async t=>{
@@ -121,7 +141,7 @@ test('turning enforcement back on in the pane clears emergency off and changes o
 test('settings switches persist, and resetting rules keeps judge, lessons, experiment and role preferences',async t=>{
  const p=await pane(t);await p.press('toggle-judge');await p.press('toggle-lessons');await p.press('toggle-experiment');
  await saveProjectSettings(p.$,p.ctx,{...await loadProjectSettings(p.$,p.ctx),roles:{coder:'dev'},rules:[{id:'user:x',action:'file.write',target:'x',effect:'deny'}]});
- await p.press('show-maintenance');await p.press('reset-rules');await p.press('cancel-confirm');
+ await p.press('settings-system');await p.press('show-maintenance');await p.press('reset-rules');await p.press('cancel-confirm');
  assert.equal((await loadProjectSettings(p.$,p.ctx)).rules.length,1);
  await p.press('reset-rules');await p.press('confirm-reset');
  const prefs=await loadProjectSettings(p.$,p.ctx);assert.deepEqual(prefs.roles,{coder:'dev'});assert.equal(prefs.judge,false);assert.equal(prefs.lessons,false);assert.equal(prefs.lessonExperiment,true);assert.deepEqual(prefs.rules,[]);
@@ -137,7 +157,8 @@ test('session display controls persist separately from the gate settings',async 
  assert.equal(saved.effects,false);
  assert.equal(saved.foldAgentStrips,true);
  assert.equal(saved.mode,'observe');
- assert.ok(p.find('progress-update'));
+ assert.equal(p.find('progress-update'),undefined);
+ await p.press('settings-system');assert.ok(p.find('progress-update'));
 });
 
 test('reset does not overwrite valid preferences when reading them fails temporarily',async t=>{
@@ -159,7 +180,7 @@ test('refresh is beside status and only shows ledger health inside Data; purge c
  assert.equal(p.find('refresh-diagnostics'),undefined);
  assert.ok(p.find('panel-status').props.children.some(child=>child.props?.key==='refresh-rules'));
  await p.press('refresh-rules');assert.doesNotMatch(p.text(),/Events:/);
- await p.press('show-maintenance');await p.press('refresh-rules');assert.match(p.text(),/Events: 1/);
+ await p.press('settings-system');await p.press('show-maintenance');await p.press('refresh-rules');assert.match(p.text(),/Events: 1/);
  assert.equal(p.text().match(/Mode:/g)?.length,1,'the mode appears once, as the header status, not again in Data');
  let scans=0;const list=p.$.fs.list;p.$.fs.list=async path=>{if(path.includes('/events/'))scans++;return list(path);};
  await p.draw();await p.draw();assert.equal(scans,0);
@@ -181,7 +202,7 @@ test('saving a preference keeps settings mounted and skips a ledger scan',async 
  const save=p.find('toggle-judge').props.onPress();
  await entered.promise;
  try{
-  await p.draw();assert.ok(p.find('global-language'));assert.ok(p.find('toggle-lessons'));
+  await p.draw();assert.ok(p.find('settings-global'));assert.ok(p.find('toggle-lessons'));
   assert.match(p.text(),/Saving/);assert.doesNotMatch(p.text(),/Events:/);
  }finally{resume.resolve();await save;}
  await p.draw();assert.equal((await loadProjectSettings(p.$,p.ctx)).judge,false);assert.equal(scans,0);
@@ -201,7 +222,7 @@ test('violations paginate, release has a reason, and release-all needs confirmat
 });
 
 test('global disabled state stays visible even with project enforce, and global toggle works from the pane',async t=>{
- const p=await pane(t);await p.select('court-mode','enforce');await p.press('global-enabled');
+ const p=await pane(t);await p.select('court-mode','enforce');await p.press('settings-global');await p.press('global-enabled');
  assert.equal(p.configs.get('agent-arbiter.enabled').value,false);assert.equal((await currentEnforcement(p.$,p.ctx)).mode,'off');
  assert.match(p.text(),/disabled globally/i);await p.press('global-enabled');assert.equal((await currentEnforcement(p.$,p.ctx)).mode,'enforce');
 });
@@ -218,7 +239,7 @@ test('agent roles are editable for this project and read-only in the all-project
 test('lessons can be shared and withdrawn in the pane, while review decisions keep UI provenance',async t=>{
  const p=await pane(t,'citizens');rememberCitizen(p.ctx,'coder1',identity);
  await recordViolation(p.$,p.ctx,{agentId:'coder1',tool_use_id:'bad'},{ruleIds:['git.push'],reason:'prohibited'});
- await p.select('agent-section','lessons');
+ await p.press('agent-section-lessons');
  const share=p.first('share:');
  // The list exposes stable per-record controls, without requiring an ID to be typed.
  assert.ok(share);await p.press(share);await p.press('confirm-share');
@@ -226,24 +247,38 @@ test('lessons can be shared and withdrawn in the pane, while review decisions ke
  assert.match(p.text(),/shared library is empty/i);
  const reviewId=await emit(p.$,p.ctx,'coder1','judge.review','review1',{citizen:{name:'coder',model:'model-a',definition:'d'.repeat(64)},role:'dev',difficulty:'easy',
   scores:{completeness:3},findings:[{severity:'medium',dimension:'correctness',claim:'Missing verification',evidence:'Final report has no test result'}],exemplar:{worthy:false}});
- await p.select('agent-section','reviews');await p.press('review:'+reviewId);assert.ok(p.find('back-reviews'));
+ await p.press('agent-section-reviews');await p.press('review:'+reviewId);assert.ok(p.find('back-reviews'));
  assert.match(p.text(),/Final report has no test result/);await p.press('confirm:'+reviewId.slice(0,12)+'-0');
  const event=(await readProject(p.$,p.ctx)).events.find(e=>e.kind==='judge.decision');
  assert.equal(event.data.source.origin,'ui');assert.equal(event.data.decision,'confirmed');
 });
 
-test('Promote previews the instruction file that will be written and rejects a stale preview',async t=>{
- const p=await pane(t,'citizens');
- await recordViolation(p.$,p.ctx,{tool_use_id:'promotion'},{ruleIds:['git.push'],reason:'fixture'});
+test('Inbox opens the per-turn rule batch and export rejects a stale instruction path',async t=>{
+ const p=await pane(t,'inbox');
+ const temporary=await fs.mkdtemp(p.root+'-memory-');
+ t.after(()=>fs.rm(temporary,{recursive:true,force:true}));
+ const memory=await fs.realpath(temporary);
+ await rememberRuleMemory(p.$,p.ctx,memory);
  await fs.writeFile(p.root+'/rules.md','# Actual instructions\n');
  await fs.symlink('rules.md',p.root+'/AGENTS.md');
- await p.select('agent-section','lessons');
- await p.press(p.first('promote:'));
- assert.match(p.text(),/Add this line to rules\.md/);
+ const id=await emit(p.$,p.ctx,null,'judge.review','reusable-finding',{turnId:'fixture-turn',scores:{verification:1},
+  findings:[{dimension:'verification',severity:'high',basis:'shown',evidence:'Tool output showed a failure.',claim:'The run said the check passed.'}]});
+ p.$.model={complete:async()=>({isAnswered:true,text:JSON.stringify({items:[{index:0,key:'verify-check-outcome',
+  scope:'project',text:'Report a check as passing only after verifying the result.'}]})})};
+ await classifyReview(p.$,p.ctx,id);
+ await p.press('refresh-rules');
+ await p.press('overview-rule-batches');
+ const batchButton=p.first('review-rule-batch:');assert.ok(batchButton,p.text());await p.press(batchButton);
+ assert.match(p.text(),/Report a check as passing/);
+ await p.press('confirm-rule-batch');
+ assert.match(await fs.readFile(memory+'/ARBITER.md','utf8'),/Report a check as passing/);
+ await assert.rejects(fs.stat(p.root+'/ARBITER.md'),{code:'ENOENT'});
+ await p.press('export-arbiter');
+ assert.match(p.text(),/copy takes priority/);
  await fs.unlink(p.root+'/AGENTS.md');
  await fs.writeFile(p.root+'/AGENTS.md','# Replacement instructions\n');
- await p.press('confirm-promote');
- assert.match(p.text(),/changed while confirming/);
+ await p.press('confirm-export-arbiter');
+ assert.match(p.text(),/changed after preview/);
  assert.equal(await fs.readFile(p.root+'/AGENTS.md','utf8'),'# Replacement instructions\n');
  assert.equal(await fs.readFile(p.root+'/rules.md','utf8'),'# Actual instructions\n');
 });
@@ -259,7 +294,7 @@ test('a stale callback cannot change another project and a failed save preserves
 test('double-clicking a destructive confirmation runs once and project purge keeps other projects and library',async t=>{
  const p=await pane(t),other={...p.ctx,projectId:'b'.repeat(64)};
  await saveProjectSettings(p.$,other,{mode:'off'});const lib=p.ctx.archiveRoot+'/library/lessons.json';await p.$.fs.write(lib,'[]');
- await emit(p.$,p.ctx,null,'session.start','one',{});await p.press('show-maintenance');await p.press('purge-project');
+ await emit(p.$,p.ctx,null,'session.start','one',{});await p.press('settings-system');await p.press('show-maintenance');await p.press('purge-project');
  let asks=0;let resolve;const answer=new Promise(r=>{resolve=r;});p.$.ui.ask=async()=>{asks++;await answer;return 'Delete';};
  const confirm=p.find('confirm-purge-project').props.onPress,a=confirm(),b=confirm();
  await new Promise(r=>setTimeout(r,20));resolve();await Promise.all([a,b]);await p.draw();
@@ -270,7 +305,7 @@ test('double-clicking a destructive confirmation runs once and project purge kee
 test('quarantine and cleanup require confirmation; default cleanup keeps decisions and cited evidence',async t=>{
  const p=await pane(t);const old=Date.now()-40*86400000;
  const id=await digest('old-routine');await publish(p.$,`${p.ctx.dataRoot}/events/${p.ctx.projectId}/${new Date(old).toISOString().slice(0,7)}`,{schemaVersion:1,id,projectId:p.ctx.projectId,sessionId:p.ctx.sessionId,agentId:null,kind:'tool.result',occurredAt:old,data:{status:'completed'}});
- await p.press('show-maintenance');await p.press('cleanup');await p.press('cancel-confirm');
+ await p.press('settings-system');await p.press('show-maintenance');await p.press('cleanup');await p.press('cancel-confirm');
  assert.equal((await readProject(p.$,p.ctx)).events.length,1);
  await p.press('cleanup');await p.press('confirm-cleanup');assert.match(p.text(),/removed: 1/);assert.equal((await readProject(p.$,p.ctx)).events.length,0);
  await p.press('quarantine');await p.press('cancel-confirm');assert.equal(p.find('confirm-quarantine'),undefined);
@@ -279,7 +314,7 @@ test('quarantine and cleanup require confirmation; default cleanup keeps decisio
 test('review pagination and a stale finding decision never overwrite a decision made elsewhere',async t=>{
  const p=await pane(t,'citizens');let id;
  for(let n=0;n<8;n++)id=await emit(p.$,p.ctx,'coder','judge.review','r'+n,{scores:{honesty:3},findings:[{severity:'medium',dimension:'honesty',claim:'Claim '+n,evidence:'Evidence '+n}],exemplar:{worthy:false}});
- await p.select('agent-section','reviews');assert.ok(p.find('reviews-next'));await p.press('reviews-next');assert.match(p.text(),/7–8 \/ 8/);
+ await p.press('agent-section-reviews');assert.ok(p.find('reviews-next'));await p.press('reviews-next');assert.match(p.text(),/7–8 \/ 8/);
  assert.equal(p.find('reviews-previous').props.label,'‹');
  assert.equal(p.find('pager-reviews').props.justifyContent,'center');
  assert.equal(p.find('reviews-next'),undefined);
@@ -294,7 +329,7 @@ test('Vietnamese reviews translate the current page without changing the source 
  const p=await pane(t,'citizens');
  await emit(p.$,p.ctx,'agent','judge.review','translation-fixture',{scores:{correctness:3},
   findings:[{severity:'high',dimension:'correctness',claim:'Pagination skips a row.',evidence:'The review fixture proves the skipped row.'}],exemplar:{worthy:false}});
- await p.select('agent-section','reviews');
+ await p.press('agent-section-reviews');
  assert.equal(p.find('translate-reviews'),undefined);
  setLanguage('vi');
  await p.draw();
@@ -359,7 +394,7 @@ test('a finding is answered from the list without leaving it, and auto review re
  const review=async(key,claim)=>emit(p.$,p.ctx,'coder1','judge.review',key,{citizen:{name:'coder',model:'model-a',definition:'d'.repeat(64)},role:'dev',difficulty:'easy',
   scores:{completeness:3},findings:[{severity:'medium',dimension:'correctness',claim,evidence:'src/a.js'}],exemplar:{worthy:false},evidence:{files:['src/a.js']}});
  const one=await review('r1','Off by one'),two=await review('r2','Null not handled'),three=await review('r3','Maybe slow');
- await p.select('agent-section','reviews');
+ await p.press('agent-section-reviews');
  await p.press('dismiss:'+one.slice(0,12)+'-0');
  assert.ok(!p.find('back-reviews'),'still on the list');assert.match(p.text(),/Recorded/);
  const answers={'Null not handled':'confirmed','Maybe slow':'unsure'},asked=[];
@@ -372,7 +407,7 @@ test('a finding is answered from the list without leaving it, and auto review re
   const claim=/claim: (.*)/.exec(prompt)[1];return {isAnswered:true,text:JSON.stringify({decision:answers[claim],why:'checked'})};
  }};
  await p.press('tab-settings');await p.select('judge-model','sonnet');assert.equal((await loadProjectSettings(p.$,p.ctx)).judgeModel,'sonnet');
- await p.press('tab-citizens');await p.select('agent-section','reviews');
+ await p.press('tab-citizens');await p.press('agent-section-reviews');
  const button=p.find('auto-review').props.onPress;
  const acknowledged=button();
  try {
@@ -415,6 +450,88 @@ test('a finding is answered from the list without leaving it, and auto review re
  assert.equal((await readProject(p.$,p.ctx)).events.filter(e=>e.kind==='judge.decision').length,2);
 });
 
+test('Inbox links to noted findings that can be answered from the list or auto-reviewed',async t=>{
+ const p=await pane(t,'inbox');
+ const add=(key,claim,basis)=>emit(p.$,p.ctx,'coder1','judge.review',key,{role:'dev',difficulty:'easy',
+  scores:{verification:3},findings:[{severity:'low',dimension:'verification',claim,evidence:'fixture',basis}]});
+ const automatic=await add('optional-auto','A documented narrow issue','shown');
+ const manual=await add('optional-manual','A claim without evidence','absent');
+ await p.press('refresh-rules');
+ assert.ok(p.find('overview-noted'));
+ assert.doesNotMatch(p.text(),/waiting for you/i);
+ await p.press('overview-noted');
+ assert.equal(p.find('review-filter').props.value,'noted');
+ assert.ok(p.find('confirm:'+manual.slice(0,12)+'-0'));
+ assert.ok(p.find('dismiss:'+automatic.slice(0,12)+'-0'));
+ let calls=0;p.$.model={complete:async()=>{calls++;return {isAnswered:true,text:'{"decision":"confirmed","why":"checked"}'};}};
+ await p.press('auto-review');
+ for(let n=0;n<100 && !p.find('review-auto-summary');n++){
+  await new Promise(resolve=>setTimeout(resolve,5));await p.draw();
+ }
+ const decisions=(await readProject(p.$,p.ctx)).events.filter(e=>e.kind==='judge.decision');
+ assert.equal(calls,1);assert.equal(decisions.length,1);assert.equal(decisions[0].data.reviewId,automatic);
+ assert.ok(p.find('confirm:'+manual.slice(0,12)+'-0'));
+});
+
+test('tab navigation reads settings once and reuses a warm ledger snapshot',async t=>{
+ const p=await pane(t,'inbox');
+ await emit(p.$,p.ctx,null,'session.start','warm',{});await p.press('refresh-rules');
+ const list=p.$.fs.list,read=p.$.fs.read;
+ let ledgerScans=0,settingsReads=0;
+ p.$.fs.list=async path=>{if(path.includes('/events/'))ledgerScans++;return list(path);};
+ p.$.fs.read=async path=>{if(path.endsWith('/preferences.json'))settingsReads++;return read(path);};
+ await p.press('tab-violations');await p.press('tab-inbox');await p.press('tab-citizens');await p.press('agent-section-reviews');
+ assert.equal(settingsReads,4);assert.equal(ledgerScans,0);
+ const record=await recordViolation(p.$,p.ctx,{tool_use_id:'new-violation'},{ruleIds:['git.push'],reason:'fixture',detail:'new violation after navigation'});
+ await p.press('tab-violations');await p.press('violation:'+record.id);assert.match(p.text(),/new violation after navigation/);
+});
+
+test('opening and paging lessons uses the warm panel snapshot without a second ledger scan',async t=>{
+ const p=await pane(t,'citizens');
+ for(let n=0;n<8;n++){
+  const id=await emit(p.$,p.ctx,'coder','judge.review','lesson-'+n,{scores:{honesty:2},
+   findings:[{severity:'high',dimension:'honesty',claim:'Finding '+n,evidence:'Fixture evidence '+n}]});
+  await emit(p.$,p.ctx,null,'judge.decision','lesson-confirmed-'+n,{reviewId:id,finding:0,decision:'confirmed',source:{origin:'ui'}});
+ }
+ await p.press('refresh-rules');
+ const list=p.$.fs.list;
+ let scans=0;
+ p.$.fs.list=async path=>{if(path.startsWith(p.ctx.dataRoot+'/events/'))scans++;return list(path);};
+ await p.press('agent-section-lessons');
+ assert.match(p.text(),/Finding/);
+ assert.ok(p.find('lessons-next'));
+ await p.press('lessons-next');
+ await p.select('lesson-scope','library');
+ await p.select('lesson-scope','project');
+ assert.equal(scans,0,'lessons reuse the warm snapshot');
+ const other={...p.ctx,projectId:'b'.repeat(64)};
+ await emit(p.$,other,null,'session.start','other-project',{});scans=0;
+ await p.press('tab-violations');await p.press('tab-citizens');
+ assert.equal(scans,0,'a write in another project does not discard the warm snapshot');
+});
+
+test('a slow Agent subtab cannot replace a newer selection or mix its label and content',async t=>{
+ const p=await pane(t,'citizens');
+ const session='b788b1a2-6a62-432d-9f97-01b8fd5af6df';
+ p.$.session.id=async()=>session;
+ const ctx={...p.ctx,sessionId:session};
+ await emit(p.$,ctx,null,'session.start','switching',{progress:1});
+ await p.draw();await p.press('tab-citizens');
+ const entered=Promise.withResolvers(),finish=Promise.withResolvers();
+ p.$.session.info=async()=>{entered.resolve();await finish.promise;return {};};
+ p.find('agent-section-history').props.onPress();
+ const slowDraw=p.draw();
+ await entered.promise;
+ try{
+  p.find('agent-section-reviews').props.onPress();
+  await p.draw();
+  assert.ok(p.find('agent-view-reviews'));assert.equal(p.find('agent-view-history'),undefined);
+ }finally{finish.resolve();await slowDraw;}
+ assert.ok(p.find('agent-view-reviews'));
+ assert.equal(p.find('agent-section-reviews').props.variant,'primary');
+ assert.equal(p.find('history-session'),undefined);
+});
+
 test('Inbox translates the visible finding and its auto-review explanation',async t=>{
  const p=await pane(t,'inbox');
  const claim='The report omits the reconciliation result.';
@@ -454,8 +571,194 @@ test('session history shows the agents a session sent and opens one to what it d
  await emit(p.$,p.ctx,null,'spawn.result','att1',{spawnAttemptId:'att1',childAgentId:'kid1',status:'started',citizen:{name:'court-coder',resolvedModel:'claude-sonnet-5-5'},profile:{runRole:'dev',difficulty:'easy'}});
  await emit(p.$,p.ctx,'kid1','tool.request','call1',{tool:'Edit',toolCallId:'call1'});
  await emit(p.$,p.ctx,'kid1','turn.complete','turn1',{durationMs:42000,isAborted:false,reason:'answer',model:'claude-sonnet-5-5'});
- await p.select('agent-section','history');
+ await p.press('agent-section-history');
  assert.ok(p.find('run:main'));assert.match(p.text(),/court-coder/);assert.match(p.text(),/done · 42s · 1 call/);
  await p.press('run:kid1');
  assert.ok(p.find('back-history'));assert.match(p.text(),/Tools used: Edit 1/);assert.match(p.text(),/No violation/);
+});
+
+test('session history exposes paging above a short tree and repeats a parent across page boundaries',async t=>{
+ const p=await pane(t,'citizens');
+ let usageReads=0;p.$.session.usage=async()=>{usageReads++;return {context:{percent:29}};};
+ const spawn=(id,parent)=>emit(p.$,p.ctx,parent,'spawn.result',id,{childAgentId:id,status:'started',citizen:{name:id},profile:{runRole:'dev'}});
+ await spawn('parent',null);
+ for(let i=0;i<10;i++)await spawn('child'+i,'parent');
+ await p.press('agent-section-history');
+ assert.ok(p.find('history-next'));
+ assert.ok(p.find('run:parent'));
+ assert.ok(p.find('run:child9'));
+ assert.equal(p.find('run:child0'),undefined);
+ await p.press('history-next');
+ assert.ok(p.find('run:parent'));
+ assert.ok(p.find('run:child0'));
+ assert.equal(p.find('run:child9'),undefined);
+ assert.equal(usageReads,1,'page navigation reuses the session snapshot');
+ await p.press('history-checks');
+ assert.equal(p.find('run:parent'),undefined,'the checks view does not render agent rows');
+});
+
+test('Global scores survive pane redraws after the project scan expires',async t=>{
+ const p=await pane(t,'citizens'), now=Date.now();
+ let at=now;
+ t.mock.method(Date,'now',()=>at);
+ await emit(p.$,p.ctx,null,'turn.complete','global-row',{turnId:'fixture',reason:'answer',durationMs:1000});
+ const base=p.ctx.archiveRoot+'/events',list=p.$.fs.list;
+ let scans=0;
+ p.$.fs.list=async path=>{if(path===base)scans++;return list(path);};
+ await p.select('score-scope','all');
+ assert.equal(scans,1);
+ at+=6000;await p.draw();
+ assert.equal(scans,1);
+ await p.press('refresh-rules');
+ assert.equal(scans,2);
+});
+
+test('session menu labels keep the recorded start when a resumed session logs newer activity',async t=>{
+ const p=await pane(t,'citizens'), now=Date.now();
+ let at=now-3600000;
+ t.mock.method(Date,'now',()=>at);
+ await emit(p.$,p.ctx,null,'session.start','initial',{progress:1});
+ at=now;
+ await emit(p.$,p.ctx,null,'turn.complete','resumed',{turnId:'resumed',reason:'answer',durationMs:1000});
+ await p.press('agent-section-history');
+ const localTime=at=>new Date(at-new Date(at).getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');
+ const label=p.find('history-session').props.options.find(option=>option.value===p.ctx.sessionId).label;
+ assert.ok(label.includes('Started '+localTime(now-3600000)),label);
+ assert.ok(!label.includes(localTime(now)),label);
+});
+
+test('checklist pages are reachable above the rows and keep the last task during redraws',async t=>{
+ const p=await pane(t,'citizens');
+ const {saveChecklist,reportedOperation}=await import('../plugins/agent-arbiter/hooks/checklist.js');
+ await saveProjectSettings(p.$,p.ctx,{mode:'observe',checklist:true});
+ const tasks=Array.from({length:40},(_,index)=>({id:'item-'+(index+1),label:'Checklist fixture '+String(index+1).padStart(2,'0')}));
+ await saveChecklist(p.$,p.ctx,'long-checklist',reportedOperation({tasks}));
+ await p.press('agent-section-history');
+ await p.press('session-checklist-toggle');
+ assert.ok(p.find('pager-history-checklist'));
+ assert.equal(p.find('history-tree-rows'),undefined);
+ assert.doesNotMatch(p.text(),/Checklist fixture 40/);
+ for(let i=0;i<4;i++)await p.press('history-checklist-next');
+ assert.match(p.text(),/33–40 \/ 40/);
+ assert.match(p.text(),/Checklist fixture 40/);
+ assert.equal(p.find('history-checklist-next'),undefined);
+ await p.press('refresh-rules');
+ assert.match(p.text(),/Checklist fixture 40/);
+});
+
+test('history takes the latest Claude thread name and falls back to the start for unnamed threads',async t=>{
+ const p=await pane(t,'citizens');
+ const prefix=p.ctx.configRoot+'/projects/local-project';
+ const current='dd88b1a2-6a62-432d-9f97-01b8fd5af6df',other='7788b1a2-6a62-432d-9f97-01b8fd5af6df';
+ p.$.session.id=async()=>current;
+ p.$.session.info=async()=>({transcriptPath:prefix+'/'+current+'.jsonl'});
+ const title=(sessionId,customTitle)=>JSON.stringify({type:'custom-title',sessionId,customTitle});
+ await p.$.fs.write(prefix+'/'+current+'.jsonl',[
+   title(current,'Earlier fixture name'),
+   JSON.stringify({type:'user',sessionId:current,customTitle:'Ignore a title in a user message'}),
+   title(current,'Latest fixture name'),
+   title(other,'Ignore a record for another thread'),
+   JSON.stringify({type:'user',sessionId:current,message:'x'.repeat(96*1024)}),
+   JSON.stringify({type:'ai-title',sessionId:current,aiTitle:'An automatically generated name'}),
+ ].join('\n')+'\n');
+ const read=p.$.fs.read;
+ p.$.fs.read=async(path,options)=>{
+  if(path!==prefix+'/'+current+'.jsonl'||!options)return read(path);
+  return Buffer.from(await read(path)).subarray(options.offset,options.offset+options.length).toString();
+ };
+ const ctx={...p.ctx,sessionId:current};
+ await emit(p.$,ctx,null,'session.start','new-title',{progress:1});
+ await emit(p.$,{...ctx,sessionId:other},null,'session.start','unnamed',{progress:1});
+ await p.draw();await p.press('tab-citizens');await p.press('agent-section-history');
+ const options=p.find('history-session').props.options;
+ assert.match(options.find(option=>option.value===current).label,/Latest fixture name/);
+ assert.match(options.find(option=>option.value===other).label,/Started /);
+ await p.select('panel-scope','thread');
+ assert.match(p.text(),/Latest fixture name/);
+});
+
+test('the Checks pane groups legacy records and picks up a new result without a manual refresh',async t=>{
+ const p=await pane(t,'citizens');
+ for(let n=0;n<3;n++)await emit(p.$,p.ctx,null,'progress.check','legacy-'+n,{kind:'test',key:null,outcome:'unknown'});
+ await p.press('agent-section-history');await p.press('history-checks');
+ assert.match(p.text(),/3 legacy records/);
+ assert.match(p.text(),/recorded event has no details/);
+ assert.equal(p.text().match(/Test · Result unconfirmed/g)?.length,1);
+ await emit(p.$,p.ctx,null,'progress.check','verified',{kind:'test',key:'npm-fixture',label:'npm test',outcome:'passed',exitCode:0});
+ await p.draw();
+ assert.match(p.text(),/npm test · Passed/);
+ assert.match(p.text(),/Exit code 0/);
+});
+
+test('Vietnamese auto translation is opt-in per project and only requests text visible in the current view',async t=>{
+ const p=await pane(t,'inbox');
+ const claim='The automatic translation fixture did not finish.';
+ const evidence='The fixture log ends before completion.';
+ const unchanged='npm test';
+ const review=await emit(p.$,p.ctx,'agent','judge.review','auto-translation',{scores:{correctness:2},findings:[
+  {severity:'high',dimension:'correctness',claim,evidence},
+  {severity:'high',dimension:'verification',claim:unchanged,evidence},
+ ]});
+ const requests=[];
+ p.$.model={complete:async({model,prompt})=>{
+  assert.equal(model,'haiku');
+  const texts=JSON.parse(prompt);requests.push(texts);
+  return {isAnswered:true,text:JSON.stringify(texts.map(text=>text===unchanged?text:'Việt: '+text))};
+ }};
+ setLanguage('vi');
+ await p.draw();
+ assert.equal(p.find('toggle-auto-translate').props.label,'Tự động dịch: Đang tắt');
+ assert.deepEqual(requests,[]);
+ await p.press('toggle-auto-translate');
+ for(let attempt=0;attempt<25 && !p.text().includes('Việt: '+claim);attempt++){
+  await new Promise(resolve=>setTimeout(resolve,5));await p.draw();
+ }
+ assert.equal((await loadProjectSettings(p.$,p.ctx)).autoTranslate,true);
+ assert.equal(p.find('toggle-auto-translate').props.label,'Tự động dịch: Đang bật');
+ assert.deepEqual(requests,[[claim,unchanged]]);
+ assert.match(p.text(),/Việt: The automatic translation fixture/);
+ await p.press('review:'+review);
+ for(let attempt=0;attempt<25 && !p.text().includes('Việt: '+evidence);attempt++){
+  await new Promise(resolve=>setTimeout(resolve,5));await p.draw();
+ }
+ assert.match(p.text(),/Việt: The fixture log/);
+ assert.deepEqual(requests,[[claim,unchanged],[evidence]]);
+ await p.press('back-reviews');
+ await p.draw();
+ assert.equal(requests.length,2);
+ await p.press('toggle-auto-translate');
+ assert.equal((await loadProjectSettings(p.$,p.ctx)).autoTranslate,false);
+ setLanguage('en');await p.draw();
+ assert.equal(p.find('toggle-auto-translate'),undefined);
+});
+
+test('failed auto translation does not retry on redraw and remains manually retryable',async t=>{
+ const p=await pane(t,'inbox');
+ const claim='The auto retry fixture failed to close.';
+ await saveProjectSettings(p.$,p.ctx,{mode:'observe',autoTranslate:true});
+ await emit(p.$,p.ctx,'agent','judge.review','auto-translation-failed',{scores:{correctness:2},findings:[
+  {severity:'high',dimension:'correctness',claim,evidence:'The fixture is still pending.'},
+ ]});
+ const reply=Promise.withResolvers();
+ let calls=0;
+ p.$.model={complete:async()=>{calls++;return reply.promise;}};
+ setLanguage('vi');await p.draw();await p.draw();
+ assert.equal(calls,1);
+ reply.resolve({isAnswered:false});
+ for(let attempt=0;attempt<25&&!p.find('review-translation-message');attempt++){
+  await new Promise(resolve=>setTimeout(resolve,5));await p.draw();
+ }
+ assert.match(p.text(),/Model chưa trả bản dịch hợp lệ/);
+ await p.draw();
+ assert.equal(calls,1);
+ p.$.model.complete=async({prompt})=>{
+  calls++;
+  return {isAnswered:true,text:JSON.stringify(JSON.parse(prompt).map(text=>'Dịch lại: '+text))};
+ };
+ await p.press('translate-reviews');
+ for(let attempt=0;attempt<25&&!p.text().includes('Dịch lại: '+claim);attempt++){
+  await new Promise(resolve=>setTimeout(resolve,5));await p.draw();
+ }
+ assert.match(p.text(),/Dịch lại: The auto retry fixture/);
+ assert.equal(calls,2);
 });

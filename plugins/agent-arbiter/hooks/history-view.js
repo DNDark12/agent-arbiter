@@ -1,9 +1,9 @@
 // How a session's timeline is drawn, shared by the band and the panel: one row
-// per run, a gutter for the thread and its lanes, the role's icon, the agent's
+// per run, a gutter for the parent branch, the role's icon, the agent's
 // name, and how the run went.
-import { t } from './i18n.js';
+import { t, currentLanguage } from './i18n.js';
 import { durationText } from './history.js';
-import { RUN_COLORS, roleIcon, svgOf, timelineGutterSvg, timelineGutterText } from './visuals.js';
+import { RUN_COLORS, roleIcon, svgOf, agentTreeGutterSvg } from './visuals.js';
 import { checklistSummary } from './checklist.js';
 
 export const runState = agent => agent.detained ? 'detained' : agent.status;
@@ -17,21 +17,25 @@ export function runFacts(agent) {
 }
 
 // agent: a run from sessionTimeline, or the main thread ({ main: true, model, turns, calls }).
-export function timelineRow(h, surface, agent, { lanes = 1, first = false, last = false, onPress = null, size = 18, key } = {}) {
+export function timelineRow(h, surface, agent, { tree = null, hasChildren = false, onPress = null, size = 18, key, effects = true } = {}) {
   const Svg = svgOf(h, surface), main = agent.main === true;
-  const color = main ? '#E9A23B' : RUN_COLORS[runState(agent)] ?? RUN_COLORS.done;
+  const root = main || agent.missingParent === true, parents = tree?.ancestors.map(row => row.nextSibling) ?? [];
+  const color = main ? '#E9A23B' : agent.missingParent ? RUN_COLORS.unfinished : RUN_COLORS[runState(agent)] ?? RUN_COLORS.done;
   let gutter;
-  if (Svg) {
-    const drawn = timelineGutterSvg({ lane: main ? 0 : agent.lane, lanes, color, first, last, main });
+  if (Svg && (root || tree)) {
+    const drawn = agentTreeGutterSvg({ parents, nextSibling: tree?.nextSibling, hasChildren, color, root });
     gutter = Svg({ source: drawn.source, alt: '', width: drawn.width, height: drawn.height });
-  } else gutter = h.Text({ dimColor: true, children: main ? '◆ ' : timelineGutterText({ lane: agent.lane, lanes, last }) });
-  const icon = roleIcon(h, surface, main ? 'main' : agent.role, size, agent.detained ? { detained: true } : { animate: agent.status === 'running' }, main ? t('pane.agentKind.main') : t('role.' + agent.role));
-  const name = main ? t('pane.agentKind.main') : agent.name;
+  } else if (root || tree) gutter = h.Text({ dimColor: true, children: root ? '◆ ' :
+    parents.map(continues => continues ? '│  ' : '   ').join('') + (tree.nextSibling ? '├─ ' : '└─ ') });
+  if (agent.missingParent) return h.Box({ key: 'history-missing-root', flexDirection: 'row', alignItems: 'center', gap: 1,
+    children: [gutter, h.Text({ dimColor: true, children: t('history.parentUnavailable') })] });
+  const icon = roleIcon(h, surface, main ? 'main' : agent.role, size, agent.detained ? { detained: true } : { animate: effects && agent.status === 'running' }, main ? t('pane.agentKind.main') : t('role.' + agent.role));
+  const name = main ? t('pane.agentKind.main') : tree ? `${agent.name} · ${agent.agentId.slice(0, 8)}` : agent.name;
   const facts = main ? [shortModel(agent.model), t('history.turns', { count: agent.turns }), t('history.calls', { count: agent.calls })].filter(Boolean).join(' · ')
     : [shortModel(agent.model), runFacts(agent)].filter(Boolean).join(' · ');
   const runKey = key ?? 'run:' + (agent.agentId ?? 'main');
   const title = h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: name });
-  return h.Box({ key: onPress ? 'row:' + runKey : runKey, flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, children: [gutter, icon,
+  return h.Box({ key: onPress ? 'row:' + runKey : runKey, flexDirection: 'row', alignItems: 'center', gap: 1, children: [...(gutter ? [gutter] : []), icon,
     onPress ? h.Button({ key: runKey, plain: true, onPress, children: [title] }) : title,
     ...(main ? [] : [h.Text({ color, maxLines: 1, children: t('role.' + agent.role) })]),
     h.Text({ dimColor: true, maxLines: 1, wrap: 'truncate', children: facts })] });
@@ -52,14 +56,32 @@ export function sessionProgressDetails(h, timeline, contextPercent) {
       key: 'session-context', bold: contextPercent >= 80,
       children: t(contextPercent >= 80 ? 'progress.contextWarning' : 'progress.context', { percent: contextPercent }),
     })] : []),
-    ...(timeline.checks.length ? [h.Text({ bold: true, children: t('progress.checks') }),
-      ...timeline.checks.map(check => h.Text({ key: 'check:' + check.id, children: [
-        t('progress.check.' + check.kind), t('progress.check.' + (check.resolvedAt !== null ? 'resolved' : check.outcome)),
-        new Date(check.at).toLocaleString(),
-        ...(check.resolvedAt !== null ? [new Date(check.resolvedAt).toLocaleString()] : []),
-      ].join(' · ') })),
-    ] : []),
   ];
+}
+
+const timeOfCheck = at => new Date(at).toLocaleString(currentLanguage() === 'vi' ? 'vi-VN' : undefined, { hour12: false });
+export function historyCheckRows(h, checks, agents) {
+  const names = new Map(agents.map(agent => [agent.agentId, agent.name]));
+  return checks.map(check => {
+    const agent = check.agentId ? [names.get(check.agentId), check.agentId.slice(0, 8)].filter(Boolean).join(' · ') : t('pane.agentKind.main');
+    const status = check.resolvedAt !== null ? 'resolved' : check.outcome;
+    const reason = check.outcome === 'unknown' ? t('progress.checkReason.' + (check.reason ?? 'legacy')) : '';
+    const prior = check.outcome === 'unknown' ? check.lastKnownOutcome : check.resolvedAt !== null ? check.previousOutcome : null;
+    const priorAt = check.outcome === 'unknown' ? check.lastKnownAt : check.previousAt;
+    return h.Box({ key: 'check:' + check.id, flexDirection: 'column', children: [
+      h.Text({ bold: true, children: [check.label || t('progress.check.' + check.kind), t('progress.check.' + status)].join(' · ') }),
+      h.Text({ dimColor: true, children: [agent, timeOfCheck(check.at),
+        Number.isInteger(check.exitCode) ? t('progress.checkExit', { code: check.exitCode }) : '',
+        check.attempts > 1 ? t(check.legacy?'progress.checkRecords':'progress.checkAttempts', { count: check.attempts }) : '',
+      ].filter(Boolean).join(' · ') }),
+      ...(reason ? [h.Text({ dimColor: true, children: reason })] : []),
+      ...(prior ? [
+        h.Text({ dimColor: true, children: t(check.outcome==='unknown'?'progress.checkLastKnown':'progress.checkPrevious', {
+          status: t('progress.check.' + prior), at: timeOfCheck(priorAt),
+        }) }),
+      ] : []),
+    ] });
+  });
 }
 
 export function checklistTaskRows(h, tasks, compact = false) {
@@ -71,14 +93,17 @@ export function checklistTaskRows(h, tasks, compact = false) {
   });
 }
 
-export function checklistView(h, checklist, calls, { expanded, toggle, clear }) {
+export function checklistView(h, checklist, { tasks, controls, clear }) {
   const summary = checklistSummary(checklist);
-  if (!summary.total && !calls) return [];
-  const description = summary.total ? t('progress.tasksCount', { ...summary, percent: Math.floor(summary.completed / summary.total * 100) }) :
-    t('history.calls', { count: calls });
-  return [h.Box({ key: 'session-checklist', flexDirection: 'column', gap: 1, children: [
-    h.Button({ key: 'session-checklist-toggle', plain: true, label: `${expanded ? '▾' : '▸'} ${t('progress.checklist')} · ${description}`, onPress: toggle }),
-    ...(expanded ? checklistTaskRows(h, checklist.tasks) : []),
-    ...(expanded && summary.total && clear ? [h.Button({ key: 'session-checklist-clear', plain: true, label: t('progress.clear'), onPress: clear })] : []),
-  ] })];
+  const description = summary.truncated ? t('progress.tasksPartial', summary) : summary.total
+    ? t('progress.tasksCount', { ...summary, percent: Math.floor(summary.completed / summary.total * 100) })
+    : t('progress.checklistEmpty');
+  return h.Box({ key: 'session-checklist', flexDirection: 'column', gap: 1, children: [
+    h.Box({ key: 'session-checklist-summary', flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 1, children: [
+      h.Text({ dimColor: true, children: description }),
+      ...(summary.total && clear ? [h.Button({ key: 'session-checklist-clear', plain: true, label: t('progress.clear'), onPress: clear })] : []),
+    ] }),
+    ...controls,
+    ...checklistTaskRows(h, tasks, true),
+  ] });
 }

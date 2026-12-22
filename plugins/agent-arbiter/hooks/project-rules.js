@@ -32,7 +32,7 @@ export const ACTIONS = Object.freeze([...BUILTINS.map(rule => rule.action), 'fil
 export const EFFECTS = Object.freeze(['ask', 'deny', 'jail']);
 const MAX_RULES = 100;
 const MAX_BYTES = 128 * 1024;
-const DISPLAY_SWITCHES = ['effects', 'foldAgentStrips', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'checkUpdates'];
+const DISPLAY_SWITCHES = ['effects', 'foldAgentStrips', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'checkUpdates', 'autoTranslate'];
 
 function settingsPath(ctx) {
   if (!ctx || typeof ctx.archiveRoot !== 'string' || !ctx.archiveRoot.startsWith('/') || ctx.archiveRoot.includes('\0') ||
@@ -157,6 +157,7 @@ export async function saveProjectSettings($, ctx, settings) {
 
 const LOCK_STALE_MS = 10000;
 const LOCK_TRIES = 60;
+export const PROJECT_LOCK_BUSY = 'ARBITER_PROJECT_LOCK_BUSY';
 async function pause($, ms) {
   try { await $.clock.sleep(ms); } catch { /* Without a clock the next try follows at once. */ }
 }
@@ -181,15 +182,33 @@ export async function withProjectLock($, ctx, work) {
   try {
     for (let attempt = 0; ; attempt += 1) {
       if ((await $.process.run(['/bin/ln', mine, lock])).exitCode === 0) break;
+      if (attempt >= LOCK_TRIES) {
+        const error = new Error('Rules are being changed in another session; try again.');
+        error.code = PROJECT_LOCK_BUSY;
+        throw error;
+      }
       let stale = false;
-      try { stale = Date.now() - (await $.fs.stat(lock)).mtimeMs > LOCK_STALE_MS; } catch { continue; }
+      try { stale = Date.now() - (await $.fs.stat(lock)).mtimeMs > LOCK_STALE_MS; } catch { /* The owner may be releasing it. */ }
       if (stale) { await $.process.run(['/bin/rm', '-f', lock]); continue; }
-      if (attempt >= LOCK_TRIES) throw new Error('Rules are being changed in another session; try again.');
       await pause($, 50);
     }
     try { return await work(); }
     finally { await $.process.run(['/bin/rm', '-f', lock]); }
   } finally { await $.process.run(['/bin/rm', '-f', mine]); }
+}
+
+// AGENTS.md takes precedence. Only follow an instruction link inside the repo.
+export async function projectInstructionFile($, ctx) {
+  const root = ctx.projectRoot.replace(/\/+$/, '');
+  const agents = `${root}/AGENTS.md`;
+  const hasAgents = await $.fs.exists(agents);
+  const path = hasAgents ? agents : `${root}/CLAUDE.md`;
+  if (!hasAgents && !await $.fs.exists(path)) return { root, target: path, exists: false };
+  const info = await $.fs.stat(path, { resolve: true });
+  const target = info.realPath || path;
+  if (!target.startsWith(root + '/')) throw new Error('The instruction file links outside the project');
+  if (info.kind !== 'file') throw new Error('The instruction file is not a file');
+  return { root, target, exists: true };
 }
 
 export async function updateProjectSettings($,ctx,edit){return editProjectSettings($,ctx,edit);}

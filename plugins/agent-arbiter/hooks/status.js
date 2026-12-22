@@ -51,15 +51,18 @@ export function bandAgents(timeline, now = Date.now()) {
 }
 
 const snapshots = new Map();
+const refreshes = new Map();
 const keyOf = ctx => JSON.stringify([ctx.archiveRoot, ctx.projectId, ctx.sessionId]);
 
 // The band's numbers for this project; null until first counted.
 export function bandSnapshot(ctx) { return snapshots.get(keyOf(ctx)) ?? null; }
-export function forgetSnapshots() { snapshots.clear(); }
+export function forgetSnapshots() { snapshots.clear(); refreshes.clear(); }
 
 // Counts again, redraws the band, and says so once when something new waits.
 // Returns the one-line summary, or null when nothing waits. Never throws.
 export async function refreshStatus($, ctx) {
+  const key = keyOf(ctx), refresh = Symbol();
+  refreshes.set(key, refresh);
   try {
     const settings = await loadProjectSettings($, ctx);
     const active = settings.mode !== 'off' && !courtDisabled();
@@ -75,9 +78,11 @@ export async function refreshStatus($, ctx) {
       counts = { ...statusCounts(discipline, reviews, now), judgedToday: judgeUsage(events, ctx.projectId, now).today,
         violations: discipline.violations.filter(record => record.status === 'active').length };
     }
-    const previous = snapshots.get(keyOf(ctx)), now = Date.now();
+    // A scan started before a spawn can finish after the scan that saw it.
+    if (refreshes.get(key) !== refresh) return null;
+    const previous = snapshots.get(key), now = Date.now();
     const detainedAt = previous && counts.detained > previous.detained ? now : previous?.detainedAt ?? 0;
-    snapshots.set(keyOf(ctx), { ...counts, recentReviews, detainedRecords, agents, checklist, active, detainedAt,
+    snapshots.set(key, { ...counts, recentReviews, detainedRecords, agents, checklist, active, detainedAt,
       expanded: previous?.expanded ?? false, selected: previous?.selected ?? null,
       hidden: previous?.hidden && counts.detained <= previous.detained && counts.pending <= previous.pending });
     if (snapshots.size > 40) snapshots.delete(snapshots.keys().next().value);
@@ -91,6 +96,7 @@ export async function refreshStatus($, ctx) {
     try { $.ui.invalidate('ui.render'); } catch { /* Redrawn at the next frame anyway. */ }
     return counts.detained || counts.pending ? t('statusline', counts) : null;
   } catch { return null; }
+  finally { if (refreshes.get(key) === refresh) refreshes.delete(key); }
 }
 
 // The band's list of every bar, or only the one that matters most.

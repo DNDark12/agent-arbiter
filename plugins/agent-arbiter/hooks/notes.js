@@ -6,7 +6,6 @@ import { redact } from './privacy.js';
 // earlier session draws without one.
 const MAX_NOTES = 500;
 const notes = new Map();
-const ASK_OUTCOMES = new Set(['approved', 'session-allow', 'refused', 'unanswered']);
 
 export function noteDecision(toolUseId, ruleIds, outcome) {
   if (typeof toolUseId !== 'string' || !toolUseId || !Array.isArray(ruleIds) || !ruleIds.length) return;
@@ -18,23 +17,15 @@ export function noteDecision(toolUseId, ruleIds, outcome) {
 export function decisionNote(toolUseId) { return notes.get(toolUseId) ?? null; }
 export function forgetNotes() { notes.clear(); }
 
-export function approvalNotes() {
-  return [...notes.entries()].filter(([, note]) => ASK_OUTCOMES.has(note.outcome));
-}
-
-// This session's approval asks so far: how many, and how many were allowed.
-export function sessionAsks() {
-  let asked = 0, allowed = 0;
-  for (const [, note] of approvalNotes()) {
-    asked += 1;
-    if (note.outcome === 'approved' || note.outcome === 'session-allow') allowed += 1;
-  }
-  return { asked, allowed };
-}
-
 const active = new Map();
 const speeds = new Map();
 const waitTicks = new Map();
+const speedTicks = new Map();
+const SPEED_WINDOW = 60000;
+function clearSpeedTick(scope) {
+  try { speedTicks.get(scope)?.cancel(); } catch { /* Best effort. */ }
+  speedTicks.delete(scope);
+}
 const activityScope = ctx => JSON.stringify([ctx.archiveRoot, ctx.projectId, ctx.sessionId]);
 
 export function redrawActivity($) {
@@ -67,13 +58,29 @@ export function pendingWaits(ctx) {
 
 export function outputRate(ctx, now = Date.now()) {
   const sample = speeds.get(activityScope(ctx));
-  return sample && now - sample.at < 60000 ? sample.rate : null;
+  return sample && now - sample.at < SPEED_WINDOW ? sample.rate : null;
 }
 
 export function recordOutputRate($, ctx, tokens, ms) {
   if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(ms) || ms < 100) return;
-  speeds.set(activityScope(ctx), { rate: tokens * 1000 / ms, at: Date.now() });
-  if (speeds.size > 40) speeds.delete(speeds.keys().next().value);
+  const scope = activityScope(ctx);
+  clearSpeedTick(scope);
+  speeds.delete(scope);
+  const sample = { rate: tokens * 1000 / ms, at: Date.now() };
+  speeds.set(scope, sample);
+  if (speeds.size > 40) {
+    const oldest = speeds.keys().next().value;
+    speeds.delete(oldest);
+    clearSpeedTick(oldest);
+  }
+  try {
+    speedTicks.set(scope, $.clock.every(SPEED_WINDOW, () => {
+      if (speeds.get(scope) !== sample) return;
+      speeds.delete(scope);
+      clearSpeedTick(scope);
+      redrawActivity($);
+    }));
+  } catch { /* The next render still checks expiry. */ }
   redrawActivity($);
 }
 
@@ -140,7 +147,10 @@ export function forgetActivity(ctx, all = false) {
   for (const [key, item] of active) {
     if (matches(item.scope)) active.delete(key);
   }
-  for (const scope of speeds.keys()) if (matches(scope)) speeds.delete(scope);
+  for (const scope of speeds.keys()) if (matches(scope)) {
+    speeds.delete(scope);
+    clearSpeedTick(scope);
+  }
   for (const [scope, ticker] of waitTicks) {
     if (!matches(scope)) continue;
     try { ticker.cancel(); } catch { /* Best effort. */ }

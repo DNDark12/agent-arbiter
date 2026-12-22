@@ -6,7 +6,8 @@
 import { t } from './i18n.js';
 import { digest } from './ledger.js';
 import { disciplineState, citizenSummary } from './discipline.js';
-import { loadProjectSettings, listRules, withProjectLock } from './project-rules.js';
+import { loadProjectSettings, listRules, withProjectLock, projectInstructionFile } from './project-rules.js';
+import { activeRuleCatalogs } from './rule-files.js';
 import { roleOf, effectiveRole, ROLES } from './roles.js';
 import { readProject, writtenCount } from './events.js';
 import { reduceReviews } from './judge.js';
@@ -149,13 +150,26 @@ export function lessonTable(lessons, effects, enabled, experiment = null) {
   }), ...tail, t('tbl.lessonsShare')].join('\n');
 }
 
-export async function projectLessons($, ctx, settings) {
+export async function projectLessons($, ctx, settings, adviceOnly = false, snapshot) {
   const preferences = settings ?? await loadProjectSettings($, ctx);
   const labels = new Map(listRules(preferences).map(rule => [rule.id, rule.source === 'builtin' ? rule.label : `${rule.action} ${rule.target}`]));
-  const lessons = reduceLessons(await disciplineState($, ctx), labels, preferences.roles);
+  const lessons = reduceLessons(snapshot?.discipline ?? await disciplineState($, ctx), labels, preferences.roles);
   for (const lesson of lessons) lesson.id = (await digest(`${ctx.projectId}\u0000${groupKey(lesson.agentName, lesson.ruleIds)}`)).slice(0, 12);
   let reviewed = [];
-  try { reviewed = reviewLessons(reduceReviews((await readProject($, ctx)).events, ctx.projectId), preferences.roles); }
+  try {
+    const events = snapshot?.events ?? (await readProject($, ctx)).events;
+    let reviews = snapshot?.reviews ?? reduceReviews(events, ctx.projectId);
+    if (adviceOnly && events.some(event => event.kind === 'rule.batch')) {
+      const catalogs = await activeRuleCatalogs($, ctx).catch(() => null);
+      if (catalogs) {
+        const active = new Set([...catalogs.global.rules, ...catalogs.project.rules].map(rule => rule.id));
+        const alreadyCovered = new Set(events.filter(event => event.kind === 'rule.batch').flatMap(event =>
+          (event.data.items ?? []).filter(item => active.has(item.id)).map(item => `${event.data.reviewId}:${item.index}`)));
+        reviews = reviews.map(review => ({ ...review, findings: review.findings.filter(finding => !alreadyCovered.has(`${review.id}:${finding.index}`)) }));
+      }
+    }
+    reviewed = reviewLessons(reviews, preferences.roles);
+  }
   catch { /* Rule lessons still apply when reviews cannot be read. */ }
   for (const lesson of reviewed) lesson.id = (await digest(`${ctx.projectId}\u0000${lesson.agentName}\u0000${lesson.kind}\u0000${lesson.text}`)).slice(0, 12);
   return [...lessons, ...reviewed];
@@ -221,13 +235,13 @@ export async function teachSpawn($, ctx, policy, identity) {
   const settings = await loadProjectSettings($, ctx);
   const summary = citizenSummary(identity);
   if (!settings.lessons || !summary) return policy;
-  const picked = lessonsFor(await projectLessons($, ctx, settings), await loadLibrary($, ctx), summary.name, effectiveRole(summary.name, input.prompt, settings.roles));
+  const picked = lessonsFor(await projectLessons($, ctx, settings, true), await loadLibrary($, ctx), summary.name, effectiveRole(summary.name, input.prompt, settings.roles));
   if (!picked.length) return policy;
   // The control group: with the experiment on, one run in five gets no lessons.
   if (settings.lessonExperiment && parseInt((await digest(`${input.tool_use_id ?? crypto.randomUUID()}`)).slice(0, 8), 16) % 5 === 0) {
-    return { ...policy, lessonsHeldOut: true };
+    return { ...policy, lessonsHeldOut: true, lessonExperiment: true };
   }
-  return { ...policy, input: { ...input, prompt: input.prompt + lessonBlock(picked) }, lessons: picked.map(lesson => lesson.id) };
+  return { ...policy, input: { ...input, prompt: input.prompt + lessonBlock(picked) }, lessons: picked.map(lesson => lesson.id), ...(settings.lessonExperiment ? { lessonExperiment: true } : {}) };
 }
 
 // Records whose writing can change a lesson; shares and unshares are counted here.
@@ -241,13 +255,13 @@ const lessonVersion = () => writtenCount(LESSON_KINDS) + libraryWrites;
 // process wrote nothing that changes a lesson, the ledger is not read again: a
 // change made in another session reaches this one at its next session. The
 // lesson experiment holds out subagent runs only.
-export async function teachMain($, ctx, sent = null) {
+export async function teachMain($, ctx, sent = null, ruleSignature) {
   const settings = await loadProjectSettings($, ctx);
   if (!settings.lessons) return { sent };
   const version = lessonVersion();
-  if (sent && sent.version === version) return { sent };
-  const picked = mainLessons(await projectLessons($, ctx, settings), await loadLibrary($, ctx));
-  const lessons = picked.map(lesson => lesson.id), memo = { key: lessons.join(','), version };
+  if (sent && sent.version === version && sent.ruleSignature === ruleSignature) return { sent };
+  const picked = mainLessons(await projectLessons($, ctx, settings, true), await loadLibrary($, ctx));
+  const lessons = picked.map(lesson => lesson.id), memo = { key: lessons.join(','), version, ruleSignature };
   return !picked.length || memo.key === (sent?.key ?? '') ? { sent: memo } : { sent: memo, text: lessonBlock(picked, 'main'), lessons };
 }
 
@@ -296,20 +310,7 @@ export function withPromotion(current, line) {
 }
 
 export async function promotionFile($, ctx) {
-  return (await promotionTarget($, ctx)).target;
-}
-
-async function promotionTarget($, ctx) {
-  const root = ctx.projectRoot.replace(/\/+$/, '');
-  const agents = `${root}/AGENTS.md`;
-  const hasAgents = await $.fs.exists(agents);
-  const path = hasAgents ? agents : `${root}/CLAUDE.md`;
-  if (!hasAgents && !await $.fs.exists(path)) return { root, target: path, exists: false };
-  const info = await $.fs.stat(path, { resolve: true });
-  const target = info.realPath || path;
-  if (!target.startsWith(root + '/')) throw new Error('The instruction file links outside the project');
-  if (info.kind !== 'file') throw new Error('The instruction file is not a file');
-  return { root, target, exists: true };
+  return (await projectInstructionFile($, ctx)).target;
 }
 
 // Returns { file, added }: the file written, relative to the project. The caller
@@ -319,7 +320,7 @@ export function promoteLesson($, ctx, lesson, expectedTarget) {
   return withProjectLock($, ctx, () => promoteLocked($, ctx, lesson, expectedTarget));
 }
 async function promoteLocked($, ctx, lesson, expectedTarget) {
-  const { root, target, exists } = await promotionTarget($, ctx);
+  const { root, target, exists } = await projectInstructionFile($, ctx);
   if (expectedTarget && target !== expectedTarget) throw new Error(t('settings.changed'));
   let current = '', version = 0;
   if (exists) {
@@ -357,7 +358,7 @@ async function promoteLocked($, ctx, lesson, expectedTarget) {
 export function experimentResults(events, projectId, discipline) {
   const groups = { taught: new Set(), held: new Set() };
   for (const event of Array.isArray(events) ? events : []) {
-    if (event?.projectId !== projectId || event.kind !== 'spawn.result' || event.data?.status !== 'started' || typeof event.data.childAgentId !== 'string') continue;
+    if (event?.projectId !== projectId || event.kind !== 'spawn.result' || event.data?.status !== 'started' || event.data.lessonExperiment !== true || typeof event.data.childAgentId !== 'string') continue;
     const key = `${event.sessionId}:${event.data.childAgentId}`;
     if (event.data.lessonsHeldOut) groups.held.add(key);
     else if (Array.isArray(event.data.lessons) && event.data.lessons.length) groups.taught.add(key);

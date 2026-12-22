@@ -32,11 +32,11 @@ function taskOf(value, source, required = false) {
   return task;
 }
 
-function replaceTasks(input, source) {
+function replaceTasks(input, source, truncated = false) {
   if (!Array.isArray(input) || input.length > LIMIT) throw new Error('Use at most 40 tasks.');
   const tasks = input.map(value => taskOf(value, source, true));
   if (new Set(tasks.map(task => task.id)).size !== tasks.length) throw new Error('Duplicate task ID.');
-  return { type: 'replace', source, tasks };
+  return { type: 'replace', source, tasks, ...(truncated ? { truncated: true } : {}) };
 }
 
 export function reportedOperation(input) {
@@ -61,7 +61,7 @@ export async function nativeOperation(input, reply) {
     return { type: 'patch', source: 'native', task: taskOf({ id: result.taskId, label: subject, status }, 'native') };
   }
   if (input.tool === 'TaskList' && Array.isArray(result.tasks)) {
-    return replaceTasks(result.tasks.slice(0, LIMIT).map(task => ({ id: task.id, label: task.subject, status: task.status })), 'native');
+    return replaceTasks(result.tasks.slice(0, LIMIT).map(task => ({ id: task.id, label: task.subject, status: task.status })), 'native', result.tasks.length > LIMIT);
   }
   if (input.tool === 'TodoWrite' && Array.isArray(result.newTodos)) {
     const ids = new Map(), todos = [];
@@ -71,7 +71,7 @@ export async function nativeOperation(input, reply) {
       ids.set(key, position);
       todos.push({ id: key + '-' + position, label: subject, status: todo.status });
     }
-    return replaceTasks(todos, 'native');
+    return replaceTasks(todos, 'native', result.newTodos.length > LIMIT);
   }
   return null;
 }
@@ -87,18 +87,19 @@ function withTask(previous, patch, at) {
 }
 
 function apply(state, operation, at) {
-  if (operation.type === 'clear') return { ...state, tasks: [], source: null };
+  if (operation.type === 'clear') return { ...state, tasks: [], source: null, truncated: false };
   const tasks = state.source === operation.source ? state.tasks : [];
   if (operation.type === 'replace') {
     const previous = new Map(tasks.map(task => [task.id, task]));
-    return { ...state, source: operation.source, tasks: operation.tasks.map(task => withTask(previous.get(task.id), task, at)) };
+    return { ...state, source: operation.source, truncated: operation.truncated === true, tasks: operation.tasks.map(task => withTask(previous.get(task.id), task, at)) };
   }
   if (operation.type !== 'patch' || !operation.task) return state;
   const patch = operation.task, existing = tasks.find(task => task.id === patch.id);
   if (patch.status === 'deleted') return { ...state, tasks: tasks.filter(task => task.id !== patch.id) };
-  if (!existing && (!patch.label || tasks.length >= LIMIT)) return state;
+  if (!existing && !patch.label) return state;
+  if (!existing && tasks.length >= LIMIT) return operation.source === 'native' ? { ...state, truncated: true } : state;
   const task = withTask(existing, patch, at);
-  return { ...state, source: operation.source, tasks: existing ? tasks.map(row => row.id === task.id ? task : row) : [...tasks, task] };
+  return { ...state, source: operation.source, truncated: state.source === operation.source && state.truncated === true, tasks: existing ? tasks.map(row => row.id === task.id ? task : row) : [...tasks, task] };
 }
 
 function validStoredOperation(operation) {
@@ -110,7 +111,7 @@ function validStoredOperation(operation) {
     (task.stage === undefined || typeof task.stage === 'string' && task.stage.length <= 240) &&
     (task.status === undefined || STATES.includes(task.status) || operation.source === 'native' && task.status === 'deleted');
   if (operation.type === 'patch') return Boolean(taskIsValid(operation.task, false));
-  return operation.type === 'replace' && Array.isArray(operation.tasks) &&
+  return operation.type === 'replace' && (operation.truncated === undefined || operation.source === 'native' && operation.truncated === true) && Array.isArray(operation.tasks) &&
     operation.tasks.length <= LIMIT && operation.tasks.every(task => taskIsValid(task, true)) &&
     new Set(operation.tasks.map(task => task.id)).size === operation.tasks.length;
 }
@@ -129,7 +130,8 @@ export function checklistSummary(state) {
   const tasks = state?.tasks ?? [], completed = tasks.filter(task => done(task.status)).length;
   return { total: tasks.length, completed, current: tasks.find(task => task.status === 'in_progress') ?? null,
     failed: tasks.find(task => task.status === 'failed') ?? null,
-    endedAt: completed && completed === tasks.length ? Math.max(...tasks.map(task => task.endedAt ?? 0)) : null };
+    truncated: state?.truncated === true,
+    endedAt: !state?.truncated && completed && completed === tasks.length ? Math.max(...tasks.map(task => task.endedAt ?? 0)) : null };
 }
 
 export function saveChecklist($, ctx, id, operation) {

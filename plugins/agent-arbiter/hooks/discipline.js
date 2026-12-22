@@ -12,7 +12,7 @@
 import {resolvedModelId} from './citizens.js';
 import { t } from './i18n.js';
 import { canonical, digest } from './ledger.js';
-import { emit, readProject, readProjectShared } from './events.js';
+import { emit, readProject, readProjectShared, invalidateProjectScan } from './events.js';
 
 export const FINE_POINTS = 10;
 export const DETAIN_POINTS = 30;
@@ -125,14 +125,16 @@ export async function actionKeys(actions) {
   return Promise.all(actions.map(action => digest(`${action.action}\u0000${action.target}`)));
 }
 
-export async function disciplineState($, ctx, fresh = false, shared = false) {
+export async function disciplineState($, ctx, fresh = false, shared = false, projectEvents) {
   const cached = snapshots.get(ctx.projectId), now = Date.now();
   if (cached && !fresh && now - cached.at < SNAPSHOT_TTL_MS) return cached.state;
-  let events = [];
-  try {
-    const result = shared ? await readProjectShared($, ctx) : await readProject($, ctx);
-    events = result.events;
-  } catch { /* Process memory still applies. */ }
+  let events = projectEvents ?? [];
+  if (!projectEvents) {
+    try {
+      const result = shared ? await readProjectShared($, ctx) : await readProject($, ctx);
+      events = result.events;
+    } catch { /* Process memory still applies. */ }
+  }
   const state = reduceDiscipline(events, ctx.projectId, now);
   for (const record of localViolations.get(ctx.projectId) ?? []) {
     if (!state.violations.some(known => known.id === record.id)) state.violations.push({ ...record });
@@ -140,7 +142,7 @@ export async function disciplineState($, ctx, fresh = false, shared = false) {
   for (const record of state.violations) if (localReleases.has(record.id)) { record.status = 'released'; record.releaseReason = localReleases.get(record.id) ?? record.releaseReason; }
   state.refused.push(...(localRefusals.get(ctx.projectId) ?? []));
   for (const [key, summary] of citizens) if (!state.bindings.has(key)) state.bindings.set(key, summary);
-  snapshots.set(ctx.projectId, { at: now, state });
+  if (!projectEvents) snapshots.set(ctx.projectId, { at: now, state });
   return state;
 }
 
@@ -180,7 +182,7 @@ export async function recordViolation($, ctx, event, input) {
     citizen: actor ? citizenOf(state, ctx, actor) : null };
   let id;
   try { id = await emit($, ctx, actor, 'discipline.violation', toolCallId || crypto.randomUUID(), data); }
-  catch { id = `local:${crypto.randomUUID()}`; }
+  catch { id = `local:${crypto.randomUUID()}`; invalidateProjectScan(ctx); }
   const record = violationRecord(id, Date.now(), ctx.sessionId, actor, data, new Map(), Date.now());
   if (!localViolations.has(ctx.projectId)) localViolations.set(ctx.projectId, []);
   localViolations.get(ctx.projectId).push(record);
@@ -197,6 +199,7 @@ export async function releaseViolations($, ctx, violationIds, source, reason = n
   const why = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : null;
   if (persisted.length) evidenceId = await emit($, ctx, null, 'discipline.released', crypto.randomUUID(), { violationIds: persisted, source, ...(why ? { reason: why } : {}) });
   for (const id of ids) localReleases.set(id,why);
+  if(!evidenceId)invalidateProjectScan(ctx);
   snapshots.delete(ctx.projectId);
   return evidenceId;
 }

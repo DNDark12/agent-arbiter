@@ -1,5 +1,4 @@
 import { t } from './i18n.js';
-import { approvalNotes } from './notes.js';
 import { runState } from './history-view.js';
 import { RUN_COLORS } from './visuals.js';
 import { COLORS, svgOf, textWidth, timelineGutterSvg, timelineGutterText } from './visuals.js';
@@ -35,10 +34,6 @@ export function progressItems(snapshot, kind, now = Date.now()) {
   if (kind === 'jail') return [...(snapshot?.detainedRecords ?? [])].reverse().map(record => ({
     key: record.id, title: record.citizen?.name ?? t('pane.agentKind.subagent'), color: COLORS.jail,
     status: record.ruleIds.map(ruleName).join(' · '),
-  }));
-  if (kind === 'asks') return [...(snapshot?.approvalNotes ?? approvalNotes())].reverse().map(([id, note]) => ({
-    key: id, title: note.ruleIds.map(ruleName).join(' · '), status: t('note.' + note.outcome),
-    color: note.outcome === 'approved' || note.outcome === 'session-allow' ? COLORS.trust : COLORS.review,
   }));
   return [];
 }
@@ -121,12 +116,6 @@ export function bandDetailModel(snapshot, kind, now = Date.now()) {
   if (kind === 'jail') return { waiting: [...(snapshot?.detainedRecords ?? [])].reverse().map(record => ({
     ref: record.id, title: record.citizen?.name ?? t('pane.agentKind.subagent'), detail: record.ruleIds.map(ruleName).join(' · '), color: COLORS.jail,
   })), settled: [], figure: '' };
-  if (kind === 'asks') {
-    const notes = (snapshot?.approvalNotes ?? approvalNotes()).map(([, note]) => note.outcome);
-    const allowed = notes.filter(outcome => outcome === 'approved' || outcome === 'session-allow').length;
-    return { waiting: [], settled: notes.map(outcome => outcome === 'approved' || outcome === 'session-allow' ? COLORS.trust : COLORS.jail),
-      figure: notes.length ? t('band.asksSplit', { allowed, refused: notes.length - allowed }) : '' };
-  }
   if (kind === 'judge') {
     const scored = reviews.slice().reverse().filter(review => now - review.at < DAY_MS && review.quality !== null);
     const average = scored.length ? Math.round(scored.reduce((sum, review) => sum + review.quality, 0) / scored.length) : null;

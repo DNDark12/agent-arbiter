@@ -121,4 +121,13 @@ test('a ledger larger than the bounded cache retains its verified working set',a
   const cache=new Map();await readLedger(f.$,f.directory,null,cache);assert.equal(cache.size,4096);
   const before=f.reads();await readLedger(f.$,f.directory,null,cache);
   assert.equal(f.reads()-before,1,'overflow must not evict the whole cached working set');
+  assert.equal((await events.readProject(f.$,f.ctx)).events.length,4097);
+  const project=f.reads();await events.readProject(f.$,f.ctx);
+  assert.equal(f.reads()-project,0,'a project scan reuses every verified record');
+});
+
+test('a read can ask for records verified more recently than the usual lease',async t=>{
+  const f=await fixture(t);await f.append(1);await events.readProject(f.$,f.ctx);
+  const before=f.reads();await events.readProject(f.$,f.ctx,false,60000);assert.equal(f.reads(),before);
+  await events.readProject(f.$,f.ctx,false,0);assert.equal(f.reads()-before,1);
 });

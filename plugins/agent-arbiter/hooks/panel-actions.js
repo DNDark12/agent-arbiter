@@ -6,6 +6,7 @@ import {resetDiscipline} from './discipline.js';
 import {resetEnforcement,setMasterEnabled} from './control-state.js';
 import {refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
+import {purgeManagedRuleFiles} from './rule-files.js';
 import {forgetActivity} from './notes.js';
 
 export async function changeProjectMode($,ctx,mode) {
@@ -44,11 +45,14 @@ export async function purgeData($,ctx,all=false) {
   const targets=all?[root]:[`${ctx.archiveRoot}/events/${ctx.projectId}`,`${ctx.archiveRoot}/projects/${ctx.projectId}`,
     ...(ctx.dataRoot!==ctx.archiveRoot?[`${ctx.dataRoot}/events/${ctx.projectId}`]:[])];
   if (!/^[a-f0-9]{64}$/.test(ctx.projectId) || targets.some(path=>!(path===root || path.startsWith(root+'/')) || path.includes('/../'))) throw new Error('Unexpected Arbiter data path');
+  const skipped=await purgeManagedRuleFiles($,ctx,all);
   const result=await $.process.run(['/bin/rm','-rf','--',...targets]);
   forgetCaches();resetDiscipline();
   if (result.exitCode!==0) throw new Error(t('cmd.purgeFailed',{error:`exit ${result.exitCode}`}));
   forgetActivity(ctx,all);
   resetEnforcement(all?null:ctx);
   try { $.ui.status(undefined); } catch { /* Best effort. */ }
-  return {deleted:true,text:t('cmd.purged',{scope})};
+  const summary=t('cmd.purged',{scope});
+  return {deleted:true,text:skipped.length
+    ? summary+'\n'+t('cmd.purgeRulesSkipped',{files:skipped.join(', ')}) : summary};
 }

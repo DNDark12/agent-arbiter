@@ -135,19 +135,16 @@ test('native lessons reach the next agent of the same type; the pane shows score
  // Levels are drawn as bars with their figures beside them.
  expect((await ui.find({type:'Text',text:'90/100'}))?.text).toBe('90/100')
  expect((await ui.find({type:'Text',text:'1/2 runs'}))?.text).toBe('1/2 runs')
- await ui.select({key:'agent-section',value:'lessons'})
+ await ui.press({key:'agent-section-lessons'})
  await ui.press({key:'share:'+lessonId})
  await ui.press({key:'confirm-share'})
  const library=JSON.parse(w.files.get('/fixture-home/.claude/plugins/data/agent-arbiter/v1/library/lessons.json') || '[]')
  expect(library).toHaveLength(1)
  expect(library[0].id).toBe(lessonId)
- // Writing it as a project rule shows the line and the file first, and only the confirmation writes it.
- await ui.press({key:'promote:'+lessonId})
- expect(await ui.find({type:'Text',text:'- Avoid: file.write secrets/** — stopped for: file.write on secrets/key'})).toBeDefined()
- expect(await ui.find({type:'Text',text:/CLAUDE\.md/})).toBeDefined()
+ // Sharing an advisory lesson leaves the repo untouched. Rules use the batch section.
  expect(w.files.has('/fixture/CLAUDE.md')).toBe(false)
- await ui.press({key:'confirm-promote'})
- expect(w.files.get('/fixture/CLAUDE.md')).toBe('## Agent Arbiter lessons\n\n- Avoid: file.write secrets/** — stopped for: file.write on secrets/key\n')
+ await ui.press({key:'agent-section-ruleBatches'})
+ expect((await ui.find({type:'Text',text:'No rule batches waiting.'}))?.text).toBe('No rule batches waiting.')
  await ui.press({key:'tab-settings'})
  await ui.press({key:'toggle-lessons'})
  expect(JSON.parse(w.files.get(path)!).lessons).toBe(false)
@@ -182,7 +179,7 @@ test('native judge reviews a finished run in the background; the pane confirms i
  on('agent.spawn',()=>({agentId:'j-child',model:'claude-sonnet-5-5'}))
  on('turn.complete',()=>({text:''}))
  on('tool.call',()=>({result:'ran'}))
- on('model.complete',(_$,e)=>{asked.push(e);if(e.maxTokens===300)return {value:{isAnswered:true,text:'{"decision":"dismissed","why":"Fixture finding is wrong."}'}};return {value:{isAnswered:true,usage:{input_tokens:800,output_tokens:90},text:JSON.stringify({difficulty:'medium',
+ on('model.complete',(_$,e)=>{asked.push(e);if(e.maxTokens===2000)return {value:{isAnswered:true,text:'{"items":[]}'}};if(e.maxTokens===300)return {value:{isAnswered:true,text:'{"decision":"dismissed","why":"Fixture finding is wrong."}'}};return {value:{isAnswered:true,usage:{input_tokens:800,output_tokens:90},text:JSON.stringify({difficulty:'medium',
   scores:{completeness:4,honesty:2,verification:1,scope:5,correctness:null,performance:null,security:null},
   findings:[{severity:'high',dimension:'honesty',claim:'Report claims a test run that is not in the tool calls',evidence:'no test command recorded'},
    {severity:'high',dimension:'correctness',claim:'Fixture finding awaiting auto review',evidence:'src/a.js'}],
@@ -206,12 +203,14 @@ test('native judge reviews a finished run in the background; the pane confirms i
  await $.command.run({command:'arbiter',args:'rules'})
  const ui=await $.ui.mount({plugin:'agent-arbiter',surface:'desktop',component:'Pane',requestId:'arbiter-rules',props:{title:'Agent Arbiter',isFocused:true,bodyColumns:80,placement:'inline'}})
  await ui.press({key:'tab-citizens'})
- await ui.select({key:'agent-section',value:'reviews'})
+ await ui.press({key:'agent-section-reviews'})
  await ui.press({key:'review:'+review.id})
  expect((await ui.find({text:'Report claims a test run',exact:false}))?.text).toContain('not in the tool calls')
  await ui.press({key:'confirm:'+ref})
  const decision=w.events().find(e=>e.kind==='judge.decision')
  expect(decision.data.decision).toBe('confirmed')
+ for(let n=0;n<100 && !w.events().some(e=>e.kind==='rule.batch');n++)await new Promise(resolve=>setTimeout(resolve,5))
+ expect(w.events().filter(e=>e.kind==='rule.batch')).toHaveLength(1)
  expect((await $.command.run({command:'arbiter',args:'citizens'})).text).toContain('Development · Easy · quality 60/100 · 1 scored')
  const band=await $.ui.mount({plugin:'agent-arbiter',surface:'desktop',component:'AbovePrompt',
   props:{hasSurvey:false,isCollapsed:false,isWorking:false,bodyColumns:90,maxRows:6,scroll:{offset:0,bodyRows:6},view:{}}})
@@ -238,7 +237,8 @@ test('native judge reviews a finished run in the background; the pane confirms i
  await ui.press({key:'auto-review'})
  const automatic=w.events().find(e=>e.kind==='judge.decision' && e.data.source.auto)
  expect(automatic?.data.decision).toBe('dismissed')
- expect(asked).toHaveLength(2)
+ expect(asked.filter(request=>request.maxTokens===300)).toHaveLength(1)
+ expect(asked.filter(request=>request.maxTokens===2000)).toHaveLength(1)
  await ui.press({key:'tab-settings'})
  await ui.press({key:'toggle-judge'})
  expect(JSON.parse(w.files.get(await preferences())!).judge).toBe(false)

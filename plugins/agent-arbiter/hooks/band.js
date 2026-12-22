@@ -6,9 +6,9 @@ import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, PULSE_MS } from './status.js';
-import { currentActivity, decisionNote, outputRate, pendingWaits, sessionAsks } from './notes.js';
+import { currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
-import { COLORS, FOOTER_ICON_PX, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, svgOf } from './visuals.js';
+import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, svgOf } from './visuals.js';
 import { durationText } from './history.js';
 import { checklistTaskRows, runState } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
@@ -68,7 +68,7 @@ async function openAtWaiting($) {
 // The band's bars, in expanded-list order. The collapsed band chooses from
 // waiting and live rows below. The name stays left of the track and the
 // count is in the pill. A detention shows a count without a total.
-export function bandRows(snapshot, now = Date.now(), asks = { asked: 0, allowed: 0 }) {
+export function bandRows(snapshot, now = Date.now()) {
   const rows = [];
   if (snapshot.detained) rows.push({
     key: 'jail', waiting: true, color: COLORS.jail, pill: t('band.chipJail', { count: snapshot.detained }),
@@ -91,11 +91,6 @@ export function bandRows(snapshot, now = Date.now(), asks = { asked: 0, allowed:
     rows.push({ key: 'agents', waiting: false, live: true, running: done < agents.length, color: COLORS.clean, pill: t('band.chipAgents', { done, total: agents.length }),
       alt: t('band.agentsFigure', { done, total: agents.length }), stat: '', value: done, max: agents.length, role: 'main' });
   }
-  if (asks.asked) rows.push({
-    key: 'asks', waiting: false, color: COLORS.quality, pill: t('band.chipAsks', { count: asks.asked }),
-    alt: t('band.asksFigure', { asked: asks.asked, allowed: asks.allowed }), stat: t('band.asksStat', { allowed: asks.allowed }),
-    value: asks.allowed, max: asks.asked, role: 'security',
-  });
   if (snapshot.judgedToday) rows.push({
     key: 'judge', waiting: false, color: COLORS.judge, pill: t('band.chipJudge', { count: snapshot.judgedToday, cap: DAILY_TRIALS }),
     alt: t('band.judgeFigure', { count: snapshot.judgedToday, cap: DAILY_TRIALS }), stat: '', value: snapshot.judgedToday, max: DAILY_TRIALS, role: 'research',
@@ -119,7 +114,7 @@ function bandLabel(row, free, small) {
 // One bar as drawn. columns is the row's width in cells and the track fills
 // what the pill leaves; the figure goes first when room runs short, then the
 // track, never the pill. small: the one-bar band, with no figure.
-export function drawRow(h, surface, row, columns, tail, small = false, onPress = null, layout = null, effects = true) {
+export function drawRow(h, surface, row, columns, tail, small = false, onPress = null, layout = null, effects = true, strips = []) {
   const Svg = svgOf(h, surface), free = columns - 4 - (tail || layout ? BUTTON_COLUMNS : 0);
   const labelColumns = layout?.labelColumns;
   const spaceForTrack = label => row.max ? layout?.trackColumns ?? Math.min(MAX_TRACK_COLUMNS, free - columnsOf(label) - 1) : 0;
@@ -164,8 +159,10 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     else content.push(h.Box({ flexDirection: 'row', flexShrink: 0, children: meter }));
   }
   const bar = h.Box({ position: 'relative', flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, children: content });
-  return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
-    bar,
+  // The SVG strips have the track's width. Share its right edge before the action buttons.
+  const main = strips.length ? h.Box({ key: 'band-agent-column', flexDirection: 'column', alignItems: 'flex-end', children: [bar, ...strips] }) : bar;
+  return h.Box({ key: row.key, flexDirection: 'row', alignItems: strips.length ? 'flex-start' : 'center', justifyContent: 'space-between', gap: 1, children: [
+    main,
     ...(tail ? [tail] : []),
   ] });
 }
@@ -179,8 +176,8 @@ function tick($, on) {
   } catch { ticker = null; }
 }
 
-// The session's subagents, one thin strip each under the bars: the newest few,
-// and how many more. Pressing one opens its run in the panel.
+// Running subagents lead the strips, newest first within each group.
+// Pressing a strip opens its run in the panel.
 const MAX_STRIPS = 6;
 const shortModel = model => typeof model === 'string' ? model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '';
 function stripFigure(agent, now) {
@@ -195,10 +192,15 @@ function stripFigure(agent, now) {
     agent.quality !== null && agent.quality !== undefined ? t('score.outOf100', { value: agent.quality }) : agent.status === 'running' ? '' : null,
     agent.violations?.length ? t('history.violations', { count: agent.violations.length }) : ''].filter(Boolean).join(' · ');
 }
-export function agentStrips(h, surface, agents, columns, room, onOpen, now = Date.now(), effects = true) {
+export function agentStrips(h, surface, agents, trackWidth, room, onOpen, now = Date.now(), effects = true) {
   if (!agents?.length || room < 1) return [];
-  const Svg = svgOf(h, surface), fit = Math.min(MAX_STRIPS, agents.length > room ? room - 1 : room);
-  const shown = fit > 0 ? agents.slice(-fit) : [], hidden = agents.length - shown.length;
+  const reserveMore = agents.length > room && (room > 1 || !agents.some(agent => agent.status === 'running'));
+  const Svg = trackWidth >= MIN_STRIP_WIDTH ? svgOf(h, surface) : null;
+  const fit = Math.min(MAX_STRIPS, room - Number(reserveMore));
+  const shown = fit > 0 ? [...agents].sort((left, right) =>
+    Number(right.status === 'running') - Number(left.status === 'running') ||
+    (right.endedAt ?? right.startedAt) - (left.endedAt ?? left.startedAt)).slice(0, fit) : [];
+  const hidden = agents.length - shown.length;
   const rows = shown.map((agent, index) => {
     const state = runState(agent), name = [agent.name, shortModel(agent.model)].filter(Boolean).join(' · ');
     const figure = stripFigure(agent, now);
@@ -206,22 +208,22 @@ export function agentStrips(h, surface, agents, columns, room, onOpen, now = Dat
     if (!Svg) return h.Button({ key, plain: true, label, onPress, children: [
       h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: state === 'running' ? '◉ ' : '● ' }),
       h.Text({ children: name + ' ' }), h.Text({ dimColor: true, children: figure })] });
-    const drawn = agentStripSvg({ name, figure, state, width: Math.min(900, (columns - 4) * 7.5), first: index === 0, effects });
+    const drawn = agentStripSvg({ name, figure, state, width: trackWidth, first: index === 0, effects });
     // The picture is the strip; a clear button over it takes the press.
     return h.Box({ key: 'strip-row:' + agent.agentId, position: 'relative', children: [
       Svg({ source: drawn.source, alt: label, width: drawn.width, height: drawn.height }),
       h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, children: [h.Button({ key, plain: true, label: '⠀', onPress })] }),
     ] });
   });
-  if (hidden > 0) rows.push(h.Button({ key: 'strip-more', plain: true, dimColor: true, label: t('band.moreAgents', { count: hidden }), onPress: () => onOpen(null) }));
-  return [h.Box({ key: 'agent-strips', flexDirection: 'column', paddingLeft: 3, children: rows })];
+  if (hidden > 0 && shown.length < room) rows.push(h.Button({ key: 'strip-more', plain: true, dimColor: true, label: t('band.moreAgents', { count: hidden }), onPress: () => onOpen(null) }));
+  return [h.Box({ key: 'agent-strips', flexDirection: 'column', ...(Svg ? {} : { paddingLeft: 3 }), children: rows })];
 }
 
 const outcomeText = outcome => t('note.' + (['approved', 'session-allow', 'refused', 'unanswered', 'denied-by-rule', 'retry-after-refusal'].includes(outcome) ? outcome : 'other'));
 const ruleName = id => id.startsWith('user:') ? t('note.custom') : t('rule.' + id);
 
 function sessionRows(snapshot, ctx, now) {
-  const rows = bandRows(snapshot, now, sessionAsks());
+  const rows = bandRows(snapshot, now);
   if (snapshot.active === false) return rows;
   const waits = pendingWaits(ctx);
   const afterDecisions = rows.findIndex(row => !row.waiting);
@@ -233,9 +235,10 @@ function sessionRows(snapshot, ctx, now) {
     const tasks = checklistSummary(snapshot.checklist);
     const closed = ctx.preferences.autoCloseChecklist && tasks.endedAt !== null && now - tasks.endedAt >= 30000;
     if (tasks.total && !closed) {
-      const label = t('progress.tasksCount', { ...tasks, percent: Math.floor(tasks.completed / tasks.total * 100) });
+      const label = tasks.truncated ? t('progress.tasksPartial', tasks) :
+        t('progress.tasksCount', { ...tasks, percent: Math.floor(tasks.completed / tasks.total * 100) });
       rows.push({ key: 'checklist', waiting: false, live: true, running: tasks.endedAt === null, role: 'main', color: tasks.failed ? COLORS.jail : COLORS.clean,
-        pill: label, alt: t('progress.checklist') + ' · ' + label, value: tasks.completed, max: tasks.total, endedAt: tasks.endedAt });
+        pill: label, alt: t('progress.checklist') + ' · ' + label, value: tasks.completed, max: tasks.truncated ? null : tasks.total, endedAt: tasks.endedAt });
     }
   }
   return rows;
@@ -274,11 +277,12 @@ export function registerBand(on) {
     const showDetails = () => {
       if (selected.key === 'waits') return void openAtWaiting($);
       if (selected.key === 'checklist') return openChecklist();
+      if (selected.key === 'agents') return openRun(null);
       void openRulesPane($, ctx, 'progress', { kind: 'progress', key: selected.key });
     };
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: 1, flexShrink: 0, children: [
       ...(rows.length > 1 ? [icon('band-list', '≡', () => setBandExpanded($, ctx, Boolean(selected) || !expanded))] : []),
-      icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : () => void openAtWaiting($)),
+      icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
     const gap = svgOf(h, e.surface) ? 1 : 0, fit = gap ? Math.floor((maxRows + 1) / 2) : maxRows;
@@ -291,12 +295,15 @@ export function registerBand(on) {
     const trackColumns = Math.min(MAX_TRACK_COLUMNS, free - widestLabel - 1);
     const layout = gap ? (trackColumns >= 4 && trackPixels(e.surface, trackColumns) >= widestBadge + 24
       ? { labelColumns: widestLabel, trackColumns } : { trackColumns: 0 }) : null;
+    const room = maxRows - 1, effects = ctx.preferences.effects !== false;
+    const trackWidth = trackPixels(e.surface, layout?.trackColumns ?? 0);
+    const strips = selected?.key === 'agents' && !ctx.preferences.foldAgentStrips
+      ? agentStrips(h, e.surface, agents, trackWidth, room, openRun, now, effects) : [];
+    const alignStrips = trackWidth >= MIN_STRIP_WIDTH;
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
-      () => selectBandProgress($, ctx, row.key), layout, ctx.preferences.effects !== false));
-    const room = maxRows - 1;
+      () => selectBandProgress($, ctx, row.key), layout, effects, alignStrips ? strips : []));
     if (!selected || room < 1) return h.Box({ flexDirection: 'column', gap, children: bars });
-    if (selected.key === 'agents') return h.Box({ flexDirection: 'column', children: [...bars,
-      ...(ctx.preferences.foldAgentStrips ? [] : agentStrips(h, e.surface, agents, columns, room, openRun, now, ctx.preferences.effects !== false))] });
+    if (selected.key === 'agents') return h.Box({ flexDirection: 'column', children: [...bars, ...(alignStrips ? [] : strips)] });
     if (selected.key === 'checklist') {
       const tasks = snapshot.checklist.tasks, more = tasks.length > room;
       const taskRows = checklistTaskRows(h, tasks.slice(0, room - Number(more)), true);

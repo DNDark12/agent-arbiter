@@ -1,9 +1,10 @@
-// What happened in a session, as a timeline: the main agent's thread and a
-// branch for every subagent it sent, read from evidence the ledger already
+// What happened in a session: the main agent and its descendants, read from evidence the ledger already
 // holds (spawn requests and results, tool calls, turn ends, violations and
 // judge reviews). Nothing here is written; it is a view.
 import { roleOf } from './roles.js';
 import { digest } from './ledger.js';
+import { redact } from './privacy.js';
+import { literalCommandWords } from './bash-risk.js';
 
 // A run with no recorded end this long after its last sign of life is not
 // shown as running: its session most likely ended without saying so.
@@ -18,9 +19,15 @@ const CHECKS = [
   ['build', /^(?:go|cargo|make|dotnet) build\b/],
 ];
 
-function kindOf(text) {
-  const task = PACKAGE_TASK.exec(text)?.[1];
-  return task ? (task.includes('type') ? 'typecheck' : task) : CHECKS.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
+function describeCheck(text) {
+  const task = PACKAGE_TASK.exec(text);
+  if (/^npm (?:test:|(?:typecheck|type-check|check-types|build|lint)(?:[:\s]|$))/.test(text)) return null;
+  if (task) return { kind: task[1].includes('type') ? 'typecheck' : task[1], label: task[0] };
+  for (const [kind, pattern] of CHECKS) {
+    const match = pattern.exec(text);
+    if (match) return { kind, label: match[0].split(' ').map(word => word.split('/').at(-1)).join(' ') };
+  }
+  return null;
 }
 
 // Runners that start a check inside a container: the check is what follows them.
@@ -36,62 +43,87 @@ const ENV = /^(?:[A-Za-z_]\w*=\S* )+/;
 // The kind of check anywhere in a command, wrappers and chains included, for the
 // judge's evidence only: which part's exit code the command returned is unknown.
 export function checkKind(command) {
+  return findCheck(command)?.kind ?? null;
+}
+
+function checkPart(part) {
+  let text = part.trim().replace(/\s+/g, ' ').replace(ENV, '');
+  const sail = SAIL.test(text);
+  if (sail) {
+    text = text.replace(SAIL, '');
+    if (/^(?:php )?(?:artisan )?test\b/.test(text)) return { kind: 'test', label: 'sail test' };
+  }
+  const container = CONTAINER.test(text);
+  if (container) text = text.replace(CONTAINER, '').replace(ENV, '');
+  const check = describeCheck(text);
+  return check && { ...check, label: (sail ? 'sail ' : container ? 'Docker · ' : '') + check.label };
+}
+
+function findCheck(command) {
   if (typeof command !== 'string') return null;
   for (const part of command.split(/&&|\|\||[;|\n]/)) {
     if (part.length > MAX_PART) continue;
-    let text = part.trim().replace(/\s+/g, ' ').replace(ENV, '');
-    if (SAIL.test(text)) {
-      text = text.replace(SAIL, '');
-      if (/^(?:php )?(?:artisan )?test\b/.test(text)) return 'test';
-    } else text = text.replace(CONTAINER, '').replace(ENV, '');
-    const kind = kindOf(text);
-    if (kind) return kind;
+    const check = checkPart(part);
+    if (check) return check;
   }
   return null;
 }
 
 export async function verificationCheck(command, scope) {
   const text = typeof command === 'string' ? command.trim() : '';
-  const kind = kindOf(text);
-  if (!kind) return null;
-  // Quoting, interpolation and compound shell commands cannot prove which check returned.
-  const simple = text.length <= 4096 && /^[\w ./=:@,%+\t-]+$/.test(text);
-  return { kind, key: simple ? await digest(JSON.stringify([scope, text.replace(/[ \t]+/g, ' ')])) : null };
+  const words = text.length <= 4096 ? literalCommandWords(text) : null;
+  if (words && (/\s/.test(words[0]) || words.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word)))) return null;
+  const check = words ? checkPart(words.join(' ')) : findCheck(text);
+  if (!check) return null;
+  // Keep the existing fingerprints for plain commands. For quoted arguments,
+  // hash the decoded words so whitespace within an argument remains significant.
+  const plain = words?.every(word => /^[\w./=:@,%+-]+$/.test(word));
+  const identity = plain ? words.join(' ') : words;
+  return { ...check, key: words ? await digest(JSON.stringify([scope, identity])) : null };
 }
 
-export function verificationOutcome(check, reply) {
+export function verificationResult(check, reply) {
   const result = reply?.result;
-  if (!check.key || !result || result.interrupted || result.backgroundTaskId || result.timedOutAfterMs) return 'unknown';
+  if (!check.key) return { outcome: 'unknown', reason: 'compound' };
+  if (result?.interrupted) return { outcome: 'unknown', reason: 'interrupted' };
+  if (result?.timedOutAfterMs) return { outcome: 'unknown', reason: 'timedOut' };
+  if (result?.backgroundTaskId) return { outcome: 'unknown', reason: 'background' };
+  if (!result) return { outcome: 'unknown', reason: 'unreported' };
   if (Number.isInteger(result.exitCode)) {
-    if (result.exitCode !== 0) return 'failed';
-    return reply.isError ? 'unknown' : 'passed';
+    if (result.exitCode !== 0) return { outcome: 'failed', exitCode: result.exitCode };
+    return reply.isError ? { outcome: 'unknown', reason: 'toolError' } : { outcome: 'passed', exitCode: 0 };
   }
   if (reply.isError) {
     const message = typeof result === 'string' ? result : reply.text;
-    return typeof message === 'string' && /^Exit code [1-9]\d*\b/.test(message.trimStart().slice(0, 80)) ? 'failed' : 'unknown';
+    const code = typeof message === 'string' ? /^(?:Error: )?Exit code ([1-9]\d{0,2})\b/i.exec(message.trimStart().slice(0, 80)) : null;
+    return code ? { outcome: 'failed', exitCode: Number(code[1]) } : { outcome: 'unknown', reason: 'toolError' };
   }
-  return result.interrupted === false && typeof result.stdout === 'string' && typeof result.stderr === 'string' ? 'passed' : 'unknown';
+  return result.interrupted === false && typeof result.stdout === 'string' && typeof result.stderr === 'string'
+    ? { outcome: 'passed' } : { outcome: 'unknown', reason: 'unreported' };
 }
 
+export const verificationOutcome = (check, reply) => verificationResult(check, reply).outcome;
+
 export function verificationHistory(events) {
-  const attention = [], pending = new Map();
+  const checks = new Map();
   for (const event of events) {
     if (event.kind !== 'progress.check' || !event.data) continue;
-    const { kind, key, outcome } = event.data;
-    if (!CHECKS.some(([label]) => label === kind)) continue;
-    if (outcome === 'passed' && key) {
-      for (const row of pending.get(key) ?? []) row.resolvedAt = event.occurredAt;
-      pending.delete(key);
-    } else if (outcome === 'failed' || outcome === 'unknown') {
-      const row = { id: event.id, kind, outcome, at: event.occurredAt, resolvedAt: null };
-      attention.push(row);
-      if (key && outcome === 'failed') {
-        if (!pending.has(key)) pending.set(key, []);
-        pending.get(key).push(row);
-      }
-    }
+    const { kind, key, outcome, label, reason, exitCode } = event.data;
+    if (!CHECKS.some(([name]) => name === kind) || !['passed', 'failed', 'unknown'].includes(outcome)) continue;
+    // Old events recorded only the check kind. Summarize those observations
+    // without implying they were retries of the same command.
+    const legacy = !key && !label && !reason && outcome === 'unknown';
+    const id = key ? JSON.stringify([event.agentId ?? null, key]) :
+      legacy ? JSON.stringify(['legacy', event.agentId ?? null, kind]) : event.id;
+    const earlier = checks.get(id), at = event.occurredAt;
+    checks.set(id, { id: earlier?.id ?? event.id, kind, key, outcome, label: label ?? earlier?.label,
+      reason, exitCode, at, agentId: event.agentId ?? null, legacy, attempts: (earlier?.attempts ?? 0) + 1,
+      previousOutcome: earlier?.outcome ?? null, previousAt: earlier?.at ?? null,
+      lastKnownOutcome: earlier?.outcome !== 'unknown' ? earlier?.outcome : earlier.lastKnownOutcome,
+      lastKnownAt: earlier?.outcome !== 'unknown' ? earlier?.at : earlier.lastKnownAt,
+      resolvedAt: outcome === 'passed' && earlier && earlier.outcome !== 'passed' ? at : null });
   }
-  return attention.slice(-20).reverse();
+  return [...checks.values()].sort((left, right) => right.at - left.at);
 }
 
 function mergedIntervals(intervals) {
@@ -142,48 +174,83 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
   const list = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId && event.sessionId === sessionId && event.data).sort(byTime);
   if (!list.length) return null;
   const requests = new Map(list.filter(event => event.kind === 'spawn.request').map(event => [event.data.spawnAttemptId, event]));
-  const spawns = list.filter(event => event.kind === 'spawn.result' && event.data.status === 'started' && typeof event.data.childAgentId === 'string');
-  const agents = spawns.map(spawn => {
-    const agentId = spawn.data.childAgentId, own = list.filter(event => event.agentId === agentId);
-    const request = requests.get(spawn.data.spawnAttemptId), end = own.find(event => event.kind === 'turn.complete');
+  const spawns = new Map(), byAgent = new Map();
+  for (const event of list) {
+    if (!byAgent.has(event.agentId)) byAgent.set(event.agentId, []);
+    byAgent.get(event.agentId).push(event);
+    const child = event.data.childAgentId;
+    if (event.kind === 'spawn.result' && event.data.status === 'started' && typeof child === 'string') {
+      spawns.set(child, { first: spawns.get(child)?.first ?? event, latest: event });
+    }
+  }
+  const agents = [...spawns].map(([agentId, { first, latest }]) => {
+    const own = byAgent.get(agentId) ?? [], request = requests.get(first.data.spawnAttemptId);
+    const lastStart = requests.get(latest.data.spawnAttemptId)?.occurredAt ?? latest.occurredAt;
+    const end = own.findLast(event => event.kind === 'turn.complete' && event.occurredAt >= lastStart);
     const calls = own.filter(event => event.kind === 'tool.request');
-    const name = spawn.data.citizen?.name ?? request?.data.agentType ?? 'agent';
+    const name = first.data.citizen?.name ?? request?.data.agentType ?? 'agent';
     const violations = (discipline?.violations ?? []).filter(record => record.sessionId === sessionId && record.agentId === agentId);
-    const review = reviews.find(item => item.sessionId === sessionId && item.agentId === agentId) ?? null;
-    const startedAt = request?.occurredAt ?? spawn.occurredAt, lastSeen = own.at(-1)?.occurredAt ?? spawn.occurredAt;
+    const agentReviews = reviews.filter(item => item.sessionId === sessionId && item.agentId === agentId);
+    const review = agentReviews.findLast(item => !item.plaintiff && (!end?.data.turnId || item.turnId === end.data.turnId))
+      ?? agentReviews.findLast(item => !item.plaintiff && (!end?.data.turnId || !item.turnId)) ?? null;
+    const startedAt = request?.occurredAt ?? first.occurredAt, lastSeen = Math.max(own.at(-1)?.occurredAt ?? 0, latest.occurredAt);
     const status = end ? (end.data.isAborted || (end.data.reason && end.data.reason !== 'answer') ? 'stopped' : 'done')
       : now - lastSeen < STALE_MS ? 'running' : 'unfinished';
     return {
-      agentId, name, startedAt, endedAt: end?.occurredAt ?? null, status,
-      model: end?.data.model ?? spawn.data.citizen?.resolvedModel ?? null,
-      role: spawn.data.profile?.runRole ?? roleOf(name), difficulty: spawn.data.profile?.difficulty ?? null,
+      agentId, parentAgentId: request && request.agentId !== first.agentId ? undefined : first.agentId,
+      name, startedAt, endedAt: end?.occurredAt ?? null, status,
+      model: end?.data.model ?? latest.data.citizen?.resolvedModel ?? first.data.citizen?.resolvedModel ?? null,
+      role: first.data.profile?.runRole ?? roleOf(name), difficulty: first.data.profile?.difficulty ?? null,
       durationMs: Number.isFinite(end?.data.durationMs) ? end.data.durationMs : end ? end.occurredAt - startedAt : null,
       calls: calls.length, tools: topTools(calls),
       files: [...new Set(calls.map(event => event.data.file?.path).filter(path => typeof path === 'string'))].length,
       violations: violations.map(record => ({ id: record.id, sanction: record.sanction, status: record.status, ruleIds: record.ruleIds ?? [] })),
       detained: violations.some(record => record.sanction === 'detain' && record.status === 'active'),
-      quality: review?.quality ?? null, reviewId: review?.id ?? null,
-      findings: review ? review.findings.filter(finding => ['open', 'confirmed'].includes(finding.state)).map(finding => ({ ref: finding.ref, state: finding.state, severity: finding.severity, claim: finding.claim })) : [],
+      quality: review?.quality ?? null, reviewId: review?.id ?? agentReviews.at(-1)?.id ?? null,
+      findings: [...(review ? [review] : []), ...agentReviews.filter(item => item.plaintiff)].flatMap(item =>
+        item.findings.filter(finding => ['open', 'confirmed'].includes(finding.state)).map(finding => ({ ref: finding.ref, state: finding.state, severity: finding.severity, claim: finding.claim }))),
     };
   });
-  // An agent that starts before an earlier one has ended runs beside it, on the next free lane.
-  const lanes = [];
-  for (const agent of agents) {
-    let lane = lanes.findIndex(end => end !== null && end <= agent.startedAt);
-    if (lane < 0) lane = lanes.length;
-    lanes[lane] = agent.endedAt ?? (agent.status === 'running' ? null : agent.startedAt);
-    agent.lane = lane;
-    agent.parallel = agents.some(other => other !== agent && other.startedAt < (agent.endedAt ?? Infinity) && agent.startedAt < (other.endedAt ?? Infinity));
-  }
-  const main = list.filter(event => event.agentId === null);
+  const main = byAgent.get(null) ?? [];
   const start = list.find(event => event.kind === 'session.start');
   return {
     sessionId, startedAt: list[0].occurredAt, endedAt: list.at(-1).occurredAt,
     main: { model: start?.data.model ?? main.findLast(event => event.kind === 'turn.complete')?.data.model ?? null,
       turns: main.filter(event => event.kind === 'turn.complete').length, calls: main.filter(event => event.kind === 'tool.request').length },
-    agents, lanes: Math.max(1, lanes.length),
+    agents,
     ...(includeProgress ? { metrics: sessionMetrics(list), checks: verificationHistory(list) } : {}),
   };
+}
+
+// Parent rows precede their descendants; the UI can repeat the ancestors when
+// a page starts in the middle of a branch. Unlinked records get their own root.
+export function agentTreeRows(agents) {
+  const ordered = [...agents].sort((left, right) => right.startedAt - left.startedAt);
+  const ids = new Set(ordered.map(agent => agent.agentId)), children = new Map(), missing = [];
+  for (const agent of ordered) {
+    const parent = agent.parentAgentId;
+    if (parent !== null && (!ids.has(parent) || parent === agent.agentId)) missing.push(agent);
+    else {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(agent);
+    }
+  }
+  const rows = [], visited = new Set();
+  const visit = (siblings, ancestors, group) => {
+    siblings.forEach((agent, index) => {
+      if (visited.has(agent.agentId)) return;
+      visited.add(agent.agentId);
+      const row = { agent, ancestors, group, nextSibling: index < siblings.length - 1 };
+      rows.push(row);
+      const descendants = (children.get(agent.agentId) ?? []).filter(child => !visited.has(child.agentId));
+      visit(descendants, [...ancestors, row], group);
+    });
+  };
+  visit(children.get(null) ?? [], [], 'main');
+  visit(missing, [], 'missing');
+  // A malformed cycle has no recorded root. Show it after the known branches.
+  visit(ordered.filter(agent => !visited.has(agent.agentId)), [], 'missing');
+  return rows;
 }
 
 // The project's sessions, newest first, with how many agents each sent.
@@ -191,14 +258,70 @@ export function recentSessions(events, projectId, limit = 20) {
   const sessions = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.projectId !== projectId || typeof event.sessionId !== 'string') continue;
-    const entry = sessions.get(event.sessionId) ?? { sessionId: event.sessionId, startedAt: event.occurredAt, endedAt: event.occurredAt, agents: 0, calls: 0 };
+    const entry = sessions.get(event.sessionId) ?? { sessionId: event.sessionId, startedAt: event.occurredAt, endedAt: event.occurredAt, agentIds: new Set(), calls: 0 };
     entry.startedAt = Math.min(entry.startedAt, event.occurredAt);
     entry.endedAt = Math.max(entry.endedAt, event.occurredAt);
-    if (event.kind === 'spawn.result' && event.data?.status === 'started') entry.agents += 1;
+    if (event.kind === 'spawn.result' && event.data?.status === 'started' && typeof event.data.childAgentId === 'string') entry.agentIds.add(event.data.childAgentId);
     if (event.kind === 'tool.request') entry.calls += 1;
     sessions.set(event.sessionId, entry);
   }
-  return [...sessions.values()].sort((left, right) => right.endedAt - left.endedAt).slice(0, limit);
+  return [...sessions.values()].sort((left, right) => right.endedAt - left.endedAt).slice(0, limit)
+    .map(({ agentIds, ...session }) => ({ ...session, agents: agentIds.size }));
+}
+
+const SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const TITLE_TAIL_BYTES = 64 * 1024;
+const TITLE_MAX_BYTES = 4 * TITLE_TAIL_BYTES;
+
+// Read only title records from the host's local transcript directory. Keep
+// names in the panel's memory; never copy transcript content into the ledger.
+export async function readSessionTitles($, ctx, sessions) {
+  const titles = new Map();
+  if (!SESSION_ID.test(ctx.sessionId)) return titles;
+  let directory;
+  try {
+    const { transcriptPath } = await $.session.info();
+    const suffix = `/${ctx.sessionId}.jsonl`;
+    if (!transcriptPath?.endsWith(suffix)) return titles;
+    directory = transcriptPath.slice(0, -suffix.length);
+    const projectDirectory = directory.slice(ctx.configRoot.length + '/projects/'.length);
+    if (!directory.startsWith(ctx.configRoot + '/projects/') || !projectDirectory ||
+        projectDirectory === '.' || projectDirectory === '..' || projectDirectory.includes('/')) return titles;
+  } catch { return titles; }
+  await Promise.all(sessions.map(async ({ sessionId }) => {
+    if (!SESSION_ID.test(sessionId)) return;
+    try {
+      const path = `${directory}/${sessionId}.jsonl`;
+      const info = await $.fs.stat(path, { resolve: true });
+      if (info.kind !== 'file' || info.isLink || info.realPath !== path || !Number.isSafeInteger(info.size) || info.size <= 0) return;
+      let generated;
+      // A long tool result can push the latest title outside the usual tail.
+      // Read farther back only for the open thread and keep the read bounded.
+      const lengths = sessionId === ctx.sessionId && info.size > TITLE_TAIL_BYTES
+        ? [TITLE_TAIL_BYTES, TITLE_MAX_BYTES] : [TITLE_TAIL_BYTES];
+      for (const length of lengths) {
+        const offset = Math.max(0, info.size - length);
+        const tail = await $.fs.read(path, { offset, length });
+        const lines = tail.split('\n');
+        if (offset) lines.shift();
+        for (const line of lines.reverse()) {
+          if (!line.includes('"custom-title"') && !line.includes('"ai-title"')) continue;
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (row?.sessionId !== sessionId) continue;
+          const title = row.type === 'custom-title' ? row.customTitle : row.type === 'ai-title' ? row.aiTitle : null;
+          if (typeof title !== 'string' || !title.trim()) continue;
+          const label = [...redact(title).replace(/[\p{Cc}\p{Cf}]+/gu, ' ').trim()].slice(0, 120).join('');
+          if (!label) continue;
+          if (row.type === 'custom-title') { titles.set(sessionId, label); return; }
+          generated ??= label;
+        }
+        if (!offset) break;
+      }
+      if (generated) titles.set(sessionId, generated);
+    } catch { /* Use the recorded start time if metadata is unavailable. */ }
+  }));
+  return titles;
 }
 
 export function durationText(ms) {

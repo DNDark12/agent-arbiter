@@ -136,7 +136,7 @@ function parseEnvelope(text, name) {
 // after it the content is read and checked again.
 const LEASE_MS = 30 * 1000;
 
-export async function readLedger($, directory, signer = null, cache = null) {
+export async function readLedger($, directory, signer = null, cache = null, { cacheLimit = 4096, maxAge = LEASE_MS } = {}) {
   const result = { events: [], invalid: [], parts: [] };
   if (!await $.fs.exists(directory)) return result;
   const entries = await $.fs.list(directory);
@@ -166,7 +166,7 @@ export async function readLedger($, directory, signer = null, cache = null) {
       info.mtimeMs, info.ctimeMs ?? null, info.size ?? null, info.ino ?? null,
       info.realPath ?? null]) : null;
     const cached = cache?.get(path);
-    if (stamp && cached?.stamp === stamp && Date.now() - cached.verifiedAt < LEASE_MS) {
+    if (stamp && cached?.stamp === stamp && Date.now() - cached.verifiedAt < maxAge) {
       result.events.push(JSON.parse(cached.body));
       continue;
     }
@@ -190,7 +190,7 @@ export async function readLedger($, directory, signer = null, cache = null) {
       continue;
     }
     result.events.push(parsed.event);
-    if (cache && stamp && cache.size < 4096) {
+    if (cache && stamp && cache.size < cacheLimit) {
       cache.set(path, { stamp, body: parsed.envelope.body, verifiedAt: Date.now() });
     }
   }

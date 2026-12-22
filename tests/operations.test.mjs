@@ -73,7 +73,7 @@ test('the lesson experiment holds lessons back from about one run in five and re
   const policy=await enforceSpawn(w.$,ctx,{subagentType:'developer',prompt:'Build it.',tool_use_id:'spawn-'+n},identity('developer',null));
   if(policy.lessonsHeldOut){held++;assert.equal(policy.input.prompt,'Build it.');}
   else{taught++;assert.match(policy.input.prompt,/Agent Arbiter lessons/);}
-  await emit(w.$,ctx,null,'spawn.result','run-'+n,{status:'started',childAgentId:'child-'+n,citizen:identity(),
+  await emit(w.$,ctx,null,'spawn.result','run-'+n,{status:'started',childAgentId:'child-'+n,citizen:identity(),lessonExperiment:policy.lessonExperiment,
    ...(policy.lessonsHeldOut?{lessonsHeldOut:true}:{lessons:policy.lessons})});
  }
  assert.ok(held>=5 && held<=20,`held ${held} of 60`);
@@ -143,4 +143,13 @@ test('all-project main scores total usage and keep role and difficulty groups di
   ['dev','easy',2,60],['dev','hard',1,100],['review','hard',1,60],
  ]);
  assert.equal(total.rows.find(row=>row.kind==='subagent').runs,1);
+});
+
+test('lesson experiment rates exclude taught runs recorded outside the experiment', async()=>{
+ const {experimentResults}=await import('../plugins/agent-arbiter/hooks/lessons.js');
+ const spawn=(id,data)=>({projectId:'p',sessionId:'s',kind:'spawn.result',data:{status:'started',childAgentId:id,...data}});
+ const events=[spawn('before',{lessons:['fixture']}),spawn('in',{lessonExperiment:true,lessons:['fixture']}),
+   spawn('control',{lessonExperiment:true,lessonsHeldOut:true}),spawn('after',{lessons:['fixture']})];
+ const reported=experimentResults(events,'p',{violations:[{sessionId:'s',agentId:'before',status:'active'}]});
+ assert.deepEqual([reported.taught,reported.held,reported.taughtViolations],[1,1,0]);
 });

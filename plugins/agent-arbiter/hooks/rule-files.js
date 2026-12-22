@@ -1,0 +1,439 @@
+import { digest, canonical } from './ledger.js';
+import { withProjectLock, projectInstructionFile } from './project-rules.js';
+import { redact } from './privacy.js';
+
+export const RULE_FILE = 'ARBITER.md';
+const HEADING = '# Agent Arbiter rules';
+const CONTEXT_LIMIT = 1200;
+const MAX_FILE = 512 * 1024;
+const size = text => new TextEncoder().encode(text).length;
+const scopePath = (ctx, scope) => scope === 'global'
+  ? `${ctx.archiveRoot}/global-rules.json` : `${ctx.archiveRoot}/projects/${ctx.projectId}/rules.json`;
+const repoFile = ctx => `${ctx.projectRoot}/${RULE_FILE}`;
+const memoryIndex = ctx => `${ctx.archiveRoot}/rule-memory.json`;
+const globalFile = ctx => `${ctx.configRoot}/${RULE_FILE}`;
+const emptyCatalog = () => ({ rules: [] });
+export function withRuleLock($, ctx, apply) {
+  return withProjectLock($, { ...ctx, projectId: 'arbiter-global-rules' }, apply);
+}
+
+async function inspectFile($, path) {
+  if (!await $.fs.exists(path)) return { path, text: '', version: 0, exists: false };
+  const info = await $.fs.stat(path, { resolve: true });
+  if (info.kind !== 'file' || info.isLink || (info.realPath && info.realPath !== path)) {
+    throw new Error(`Choose a regular file at ${path}.`);
+  }
+  if (info.size > MAX_FILE) throw new Error(`Cannot read ${path} safely.`);
+  const text = await $.fs.read(path);
+  if (typeof text !== 'string' || size(text) > MAX_FILE) throw new Error(`Cannot read ${path} safely.`);
+  return { path, text, version: info.version, exists: true };
+}
+
+function prepare(file, text) {
+  if (text === file.text && file.exists) return null;
+  if (!Number.isInteger(file.version)) throw new Error(`Update Claude Code to 2.1.333 or later before changing ${file.path}.`);
+  return { ...file, next: text };
+}
+
+async function writeFile($, update, recheck = async () => {}) {
+  if (!update) return;
+  const { path, text, next, version } = update;
+  await update.recheck?.();
+  await recheck();
+  let result = await $.fs.write(path, next, { ifVersion: version });
+  if (result?.isSet === false && version > 0 && Number.isInteger(result.version) && result.version > 0 &&
+      result.version !== version && await $.fs.read(path) === text) {
+    await update.recheck?.();
+    await recheck();
+    result = await $.fs.write(path, next, { ifVersion: result.version });
+  }
+  if (result?.isSet === false) throw new Error(`${path} changed in the editor. Review it before retrying.`);
+  if (await $.fs.read(path) !== next) throw new Error(`${path} also changed during writing. Check its current contents.`);
+}
+
+async function readJson($, path, fallback) {
+  const file = await inspectFile($, path);
+  return file.exists ? JSON.parse(file.text) : fallback;
+}
+
+async function saveJson($, path, value) {
+  const temporary = `${path}.${crypto.randomUUID()}.part`;
+  try {
+    await $.fs.write(temporary, canonical(value) + '\n');
+    if ((await $.process.run(['/bin/mv', '-f', temporary, path])).exitCode !== 0) {
+      throw new Error(`Could not publish ${path}.`);
+    }
+  } finally {
+    // Remove any temporary file left by an interrupted publication.
+    try { await $.process.run(['/bin/rm', '-f', temporary]); } catch { /* Keep the original failure. */ }
+  }
+}
+
+async function getCatalog($, ctx, scope) {
+  const value = await readJson($, scopePath(ctx, scope), emptyCatalog());
+  if (!Array.isArray(value?.rules)) throw new Error('Invalid Arbiter rule catalog.');
+  return value;
+}
+
+export async function ruleCatalogs($, ctx) {
+  const [global, project] = await Promise.all([getCatalog($, ctx, 'global'), getCatalog($, ctx, 'project')]);
+  return { global, project };
+}
+
+const within = (base, path) => path === base || path.startsWith(base + '/');
+async function verifyMemoryPath($, ctx, directory, allowMissing = false) {
+  const path = typeof directory === 'string' ? directory.trim().replace(/\/+$/, '') : '';
+  if (!path.startsWith('/') || /[\x00-\x1f]/.test(path) || path.split('/').some(part => part === '..' || part === '.') ||
+      within(ctx.projectRoot, path) || within(path, ctx.projectRoot) || within(path, ctx.configRoot) || within(ctx.archiveRoot, path)) {
+    throw new Error('Choose the absolute Claude project memory folder outside the repository.');
+  }
+  const exists = await $.fs.exists(path);
+  const checked = exists || !allowMissing ? path : path.slice(0, path.lastIndexOf('/'));
+  const info = await $.fs.stat(checked, { resolve: true });
+  if (info.kind !== 'dir' || info.isLink || (info.realPath && info.realPath !== checked)) {
+    throw new Error('Choose the canonical Claude project memory folder.');
+  }
+  return path;
+}
+
+async function declaredMemory($, ctx) {
+  const claims = await readJson($, memoryIndex(ctx), {});
+  return Object.keys(claims).find(path => claims[path] === ctx.projectId) ?? null;
+}
+
+async function claimMemory($, ctx, directory, allowMissing = false) {
+  const path = await verifyMemoryPath($, ctx, directory, allowMissing);
+  const claims = await readJson($, memoryIndex(ctx), {});
+  if (Object.entries(claims).some(([other, project]) => project !== ctx.projectId && (within(other, path) || within(path, other)))) {
+    throw new Error('That memory folder already belongs to another Arbiter project.');
+  }
+  const current = Object.keys(claims).find(key => claims[key] === ctx.projectId);
+  if (current && current !== path) {
+    if ((await getCatalog($, ctx, 'project')).rules.length) throw new Error('The project already has rules in a different memory folder.');
+    delete claims[current];
+  }
+  if (current !== path) await saveJson($, memoryIndex(ctx), { ...claims, [path]: ctx.projectId });
+  return path;
+}
+
+export function rememberRuleMemory($, ctx, directory) {
+  return withRuleLock($, ctx, () => claimMemory($, ctx, directory));
+}
+
+async function resolveMemory($, ctx) {
+  const confirmed = await declaredMemory($, ctx);
+  if (confirmed) return verifyMemoryPath($, ctx, confirmed, true);
+  // An explicit host override might be shared by several projects. Require the
+  // operator to confirm it before adopting it as a project-specific destination.
+  if ((await $.settings.read()).autoMemoryDirectory || ctx.root !== ctx.projectRoot ||
+      !/^[A-Za-z0-9_-]+$/.test(ctx.sessionId)) return null;
+  const projects = `${ctx.configRoot}/projects`;
+  if (!await $.fs.exists(projects)) return null;
+  const matches = [];
+  for (const dir of (await $.fs.list(projects)).filter(entry => entry.kind === 'dir' && !entry.isLink &&
+    entry.name && !entry.name.includes('/') && !['.','..'].includes(entry.name))) {
+    const parent = `${projects}/${dir.name}`;
+    if (await $.fs.exists(`${parent}/${ctx.sessionId}.jsonl`)) matches.push(`${parent}/memory`);
+    if (matches.length > 1) return null;
+  }
+  return matches.length === 1 ? claimMemory($, ctx, matches[0], true) : null;
+}
+
+export async function ruleLocations($, ctx) {
+  const memory = await declaredMemory($, ctx);
+  return { memory, repo: await $.fs.exists(repoFile(ctx)), global: globalFile(ctx) };
+}
+
+export function safeRuleText(value, scope) {
+  if (typeof value !== 'string' || value.trim() !== value || value.length < 12 || size(value) > 320 ||
+      /[\x00-\x1f\x7f\u2028\u2029<>@\x60]/.test(value) || redact(value) !== value ||
+      /^[#>*!]|\]\(|\[REDACTED/i.test(value)) return '';
+  // Global guidance must be generic. The reviewer still sees and approves the text.
+  if (scope === 'global' && /[/\\]|\b(?:https?|localhost)\b|\b[A-Fa-f0-9]{12,}\b|\w+\.(?:js|ts|php|md|json|yml|yaml)\b/i.test(value)) return '';
+  return value;
+}
+
+const sameText = (a, b) => a.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ') === b.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ');
+const ruleLine = rule => '- ' + rule.text;
+const fullDocument = rules => HEADING + '\n\n' + rules.map(ruleLine).join('\n') + '\n';
+const linkText = 'Read and follow the [Agent Arbiter rules]';
+const hasGlobalImport = (text, ctx) => markdownLines(text).some(line =>
+  /^\s*@(?:\.\/)?ARBITER\.md\s*$/.test(line) || line.trim() === '@' + globalFile(ctx));
+
+async function globalEntry($, ctx) {
+  const path = `${ctx.configRoot}/CLAUDE.md`;
+  if (!await $.fs.exists(path)) return inspectFile($, path);
+  const info = await $.fs.stat(path, { resolve: true });
+  if (!info.isLink) return inspectFile($, path);
+  const target = info.realPath;
+  if (!target || !/\.md$/i.test(target) || info.kind !== 'file' || ![ctx.home, ctx.configRoot].some(root => root && target.startsWith(root + '/')) ||
+      within(ctx.archiveRoot, target) || target === globalFile(ctx)) throw new Error('Global CLAUDE.md must link to a regular file in your home folder.');
+  const recheck = async () => {
+    if ((await $.fs.stat(path, { resolve: true })).realPath !== target) throw new Error('Global CLAUDE.md symlink changed.');
+  };
+  return { ...await inspectFile($, target), recheck, linked: true };
+}
+function markdownLines(text, select = line => line) {
+  const ordinary = [];
+  let fence = '', comment = false;
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    const boundary = /^ {0,3}(```+|~~~+)(.*)$/.exec(line);
+    if (fence) {
+      if (boundary && boundary[1].startsWith(fence) && !boundary[2].trim()) fence = '';
+    } else if (comment || /^ {0,3}<!--/.test(line)) comment = !line.includes('-->');
+    else if (boundary) fence = boundary[1];
+    else ordinary.push(select(line, index));
+  }
+  if (fence || comment) throw new Error('Close the unclosed Markdown block before adding rules.');
+  return ordinary;
+}
+function appendLines(text, lines, heading = '') {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  if (!lines.length) return text;
+  const existing = new Set(markdownLines(text));
+  const missing = lines.filter(line => !existing.has(line));
+  if (!missing.length) return text;
+  const gap = !text ? '' : text.endsWith(eol + eol) ? '' : text.endsWith(eol) ? eol : eol + eol;
+  return text + gap + (!text && heading ? heading + eol + eol : '') + missing.join(eol) + eol;
+}
+function publishDocument(text, current, retained, additions) {
+  if (!text) return fullDocument(additions);
+  if (text === fullDocument(current) || text === fullDocument(retained)) return fullDocument([...retained, ...additions]);
+  return appendLines(text, additions.map(ruleLine), HEADING);
+}
+
+// Preflight each file before committing a batch intent. Keep the catalog last
+// so an interrupted write can resume without duplicate lines.
+async function prepareScope($, ctx, scope, additions, catalog) {
+  if (!additions.length) return null;
+  const date = Date.now();
+  const retained = catalog.rules.filter(rule => !additions.some(item => item.id === rule.id || sameText(item.text, rule.text)));
+  const publish = text => publishDocument(text, catalog.rules, retained, additions);
+  let updates;
+  if (scope === 'global') {
+    const file = await inspectFile($, globalFile(ctx));
+    const entry = await globalEntry($, ctx);
+    const text = publish(file.text);
+    if (size(text) > CONTEXT_LIMIT) throw new Error('Global ARBITER.md exceeds the context budget.');
+    const reference = hasGlobalImport(entry.text, ctx);
+    const link = entry.linked ? '@' + globalFile(ctx) : '@ARBITER.md';
+    updates = [prepare(file, text), reference ? null : prepare(entry, appendLines(entry.text, [link]))];
+  } else {
+    const memory = await resolveMemory($, ctx);
+    if (!memory) throw new Error('Choose this project’s Claude memory folder before approving project rules.');
+    const file = await inspectFile($, `${memory}/${RULE_FILE}`);
+    const entry = await inspectFile($, `${memory}/MEMORY.md`);
+    const local = prepare(file, publish(file.text));
+    const index = prepare(entry, appendLines(entry.text, ['- [Agent Arbiter project rules](ARBITER.md)']));
+    // Once exported, edits to the repo are authoritative. Append only new
+    // approved rules there and preserve all edits already made by the user.
+    const repo = await inspectFile($, repoFile(ctx));
+    const repoUpdate = repo.exists ? prepare(repo, publish(repo.text)) : null;
+    updates = [local, index, repoUpdate];
+  }
+  return { updates, value: { ...catalog, rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))] } };
+}
+
+export async function publishRuleSelections($, ctx, items, beforeWrite) {
+  const catalogs = await ruleCatalogs($, ctx);
+  const active = await activeRuleCatalogs($, ctx, catalogs);
+  const next = { global: [], project: [] };
+  for (const item of items) {
+    const known = [...active.global.rules, ...active.project.rules, ...next.global, ...next.project];
+    if (known.some(rule => (rule.id === item.id || sameText(rule.text, item.text)) &&
+        !(item.upgrade && item.scope === 'global' && rule.id === item.id && rule.scope === 'project'))) continue;
+    const text = safeRuleText(item.text, item.scope);
+    if (!text || !['global', 'project'].includes(item.scope)) throw new Error('Review the rule text for the selected scope.');
+    next[item.scope].push({ id: item.id, scope: item.scope, text, role: item.role,
+      revision: (await digest(canonical([item.scope, text]))).slice(0, 16) });
+  }
+  const scopes = ['project','global'];
+  const prepared = [];
+  for (const scope of scopes) prepared.push(await prepareScope($,ctx,scope,next[scope],catalogs[scope]));
+  await beforeWrite();
+  for (const [index, changes] of prepared.entries()) {
+    if (!changes) continue;
+    for (const update of changes.updates) await writeFile($,update);
+    await saveJson($,scopePath(ctx,scopes[index]),changes.value);
+  }
+  return next.global.length + next.project.length;
+}
+
+export async function exportRulesPreview($, ctx) {
+  const [catalog, memory] = await Promise.all([getCatalog($, ctx, 'project'), declaredMemory($, ctx)]);
+  if (!memory || !catalog.rules.length) throw new Error('Save a project rule before exporting.');
+  const [source, repo, entry] = await Promise.all([inspectFile($, `${memory}/${RULE_FILE}`),
+    inspectFile($, repoFile(ctx)), projectInstructionFile($, ctx)]);
+  if (!source.exists || !source.text.trim()) throw new Error('The project memory rule file is empty.');
+  return { source, repo, entry: entry.target, instruction: await inspectFile($, entry.target) };
+}
+
+export function exportProjectRules($, ctx, preview) {
+  return withRuleLock($, ctx, async () => {
+    const current = await exportRulesPreview($, ctx), { source, repo, entry, instruction } = current;
+    if (preview.source.path !== source.path || preview.source.text !== source.text || entry !== preview.entry ||
+        repo.text !== preview.repo.text || repo.exists !== preview.repo.exists || instruction.text !== preview.instruction.text ||
+        instruction.exists !== preview.instruction.exists) throw new Error('A file changed after preview. Open a new preview.');
+    if (repo.exists && repo.text !== source.text) throw new Error('The repository ARBITER.md was edited. Its contents take priority.');
+    const root = ctx.projectRoot.replace(/\/+$/, '');
+    if (entry === repo.path) throw new Error('The instruction file must be separate from ARBITER.md.');
+    const relative = '../'.repeat(entry.slice(root.length + 1).split('/').length - 1) || './';
+    const notes = prepare(instruction, appendLines(instruction.text, [`${linkText}(${relative}${RULE_FILE}) when working in this project.`]));
+    const checkEntry = async () => {
+      if ((await projectInstructionFile($, ctx)).target !== entry) throw new Error('The project instruction file changed.');
+    };
+    await writeFile($, prepare(repo, source.text), checkEntry);
+    try { await writeFile($, notes, checkEntry); }
+    catch (error) { throw new Error(`ARBITER.md was copied. Its reference needs attention. ${error.message}`); }
+    const catalog = await getCatalog($, ctx, 'project');
+    if (!catalog.exported) await saveJson($, scopePath(ctx, 'project'), { ...catalog, exported: true });
+  });
+}
+
+function withoutLines(text, remove) {
+  const removed = new Set(markdownLines(text, (line, index) => remove.has(line.trim()) ? index : -1));
+  return text.split(/(?<=\n)/).filter((_, index) => !removed.has(index)).join('');
+}
+
+// The user's exported repo copy is independent. Only remove exact managed
+// guidance from memory and the Global file, preserving handwritten text.
+export function purgeManagedRuleFiles($, ctx, all) {
+  return withRuleLock($, ctx, async () => {
+    const skipped = [];
+    async function attempt(path, work) {
+      try { return await work(); }
+      catch { skipped.push(path); return null; }
+    }
+    const claims = await attempt(memoryIndex(ctx), async () => {
+      const index = await readJson($, memoryIndex(ctx), {});
+      if (!index || typeof index !== 'object' || Array.isArray(index)) throw new Error('Invalid rule memory index.');
+      return index;
+    });
+    async function clean(filePath, projectId, global = false) {
+      return attempt(filePath, async () => {
+        const catalog = await getCatalog($, { ...ctx, projectId }, global ? 'global' : 'project');
+        if (!catalog.rules.length) return false;
+        if (!global) {
+          const directory = filePath.slice(0, -(RULE_FILE.length + 1));
+          if (!await $.fs.exists(directory)) return false;
+          await verifyMemoryPath($, ctx, directory);
+        }
+        const file = await inspectFile($, filePath);
+        const next = withoutLines(file.text, new Set(catalog.rules.map(ruleLine)));
+        if (file.exists) await writeFile($, prepare(file, next));
+        return !markdownLines(next).some(line => line.trim() && line.trim() !== HEADING);
+      });
+    }
+    for (const [directory, projectId] of Object.entries(claims ?? {})) {
+      if ((!all && projectId !== ctx.projectId) || !/^[a-f0-9]{64}$/.test(projectId)) continue;
+      if (!await clean(`${directory}/${RULE_FILE}`, projectId)) continue;
+      const path = `${directory}/MEMORY.md`;
+      await attempt(path, async () => {
+        const index = await inspectFile($, path);
+        if (index.exists) await writeFile($, prepare(index, withoutLines(index.text, new Set(['- [Agent Arbiter project rules](ARBITER.md)']))));
+      });
+    }
+    if (all && await clean(globalFile(ctx), ctx.projectId, true)) {
+      await attempt(`${ctx.configRoot}/CLAUDE.md`, async () => {
+        const entry = await globalEntry($, ctx);
+        if (entry.exists) await writeFile($, prepare(entry, withoutLines(entry.text, new Set(['@ARBITER.md', '@./ARBITER.md', '@' + globalFile(ctx)]))));
+      });
+    }
+    return skipped;
+  });
+}
+
+async function ruleDocuments($, ctx, readGlobal = true) {
+  const warnings = [];
+  async function readRuleFile(path) {
+    const file = await inspectFile($, path);
+    return { ...file, lines: markdownLines(file.text) };
+  }
+  let project, global;
+  try { project = await readRuleFile(repoFile(ctx)); }
+  catch { warnings.push('Repository ARBITER.md could not be read. Using project memory if available.'); }
+  if (!project?.exists) {
+    try {
+      const memory = await declaredMemory($, ctx);
+      if (memory) project = await readRuleFile(`${await verifyMemoryPath($,ctx,memory)}/${RULE_FILE}`);
+    } catch { warnings.push('Project memory ARBITER.md could not be read.'); }
+  }
+  if (readGlobal) {
+    try {
+      const entry = await globalEntry($, ctx);
+      if (hasGlobalImport(entry.text, ctx)) global = await readRuleFile(globalFile(ctx));
+    } catch { warnings.push('Global Arbiter rule files could not be read.'); }
+  }
+  return { project, global, warnings };
+}
+
+export async function activeRuleCatalogs($, ctx, catalogs) {
+  catalogs ??= await ruleCatalogs($, ctx);
+  const docs = await ruleDocuments($, ctx, catalogs.global.rules.length > 0);
+  const active = scope => {
+    const lines = new Set(docs[scope]?.lines);
+    return { ...catalogs[scope], rules: catalogs[scope].rules.filter(rule => lines.has(ruleLine(rule))) };
+  };
+  return { project: active('project'), global: active('global') };
+}
+
+const warnedRules = new Map();
+export function reportRuleWarnings($, { warnings }) {
+  for (const text of warnings) {
+    if (Date.now() - (warnedRules.get(text) ?? 0) < 60000) continue;
+    warnedRules.set(text, Date.now());
+    try { void Promise.resolve($.ui.log('Agent Arbiter: ' + text)).catch(() => {}); } catch { /* Best effort. */ }
+  }
+}
+
+export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false) {
+  const [project,global]=await Promise.all([getCatalog($,ctx,'project').catch(emptyCatalog),getCatalog($,ctx,'global').catch(emptyCatalog)]);
+  const lines = [], receipts = [];
+  const docs = await ruleDocuments($, ctx, global.rules.length > 0);
+  const globalDoc = docs.global, globalLines = globalDoc?.lines ?? [];
+  const live = new Set(globalLines);
+  const overrides = new Set(global.rules.filter(rule=>live.has(ruleLine(rule))).map(rule=>rule.id));
+  const file = docs.project;
+  let available = [], managedRules = [];
+  if (file?.exists) {
+    const managed = new Map(project.rules.map(rule => [ruleLine(rule), rule]));
+    available = file.lines.filter(line => line.trim() && line !== HEADING);
+    const query=prompt.toLowerCase();
+    const relevant = available.filter(line => {
+      const rule = managed.get(line);
+      return !rule || !overrides.has(rule.id) && (rule.role === 'other' || rule.role === role ||
+        rule.text.toLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 5 && query.includes(word)));
+    });
+    const managedCopy = file.text === fullDocument(project.rules);
+    if (managedCopy) managedRules = project.rules.filter(rule => !overrides.has(rule.id))
+      .map(rule => ({ line: ruleLine(rule), receipt: { id: rule.id, revision: rule.revision } }));
+    let bytes = 0;
+    for (const line of [...new Set(relevant)]) {
+      const rule = managed.get(line);
+      const cost = size(line) + 1;
+      if (bytes + cost > CONTEXT_LIMIT) continue;
+      bytes += cost;
+      lines.push(line);
+      if (rule && managedCopy) {
+        receipts.push({ id: rule.id, revision: rule.revision });
+      }
+    }
+  }
+  if (includeGlobal && global.rules.length) {
+    const managed = new Map(global.rules.map(rule => [ruleLine(rule), rule]));
+    const managedCopy=globalDoc?.text===fullDocument(global.rules);
+    for (const line of globalLines.filter(line=>line.trim() && line!==HEADING)) {
+      if (lines.includes(line) || size(lines.join('\n') + '\n' + line) > CONTEXT_LIMIT) continue;
+      lines.push(line);
+      const rule = managed.get(line);
+      if (rule && managedCopy) receipts.push({ id: rule.id, revision: rule.revision });
+    }
+  }
+  const localLines = new Set(file?.lines);
+  const signature = canonical([
+    ...project.rules.filter(rule => localLines.has(ruleLine(rule))).map(rule => ['project',rule.id,rule.revision]),
+    ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
+  ]);
+  return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.join('\n') : '',
+    lines, available, managedRules, receipts, warnings: docs.warnings };
+}

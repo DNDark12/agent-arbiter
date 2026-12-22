@@ -115,6 +115,12 @@ function lex(command) {
   return { tokens, unknown };
 }
 
+export function literalCommandWords(command) {
+  const { tokens, unknown } = lex(command);
+  return !unknown && tokens.length && tokens.every(token => token.type === 'word' && token.literal)
+    ? tokens.map(token => token.value) : null;
+}
+
 const assignment = word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
 const ordinary = new Set(['pwd', 'ls', 'cat', 'rg', 'grep', 'find', 'head', 'tail', 'sed', 'awk', 'printf', 'echo',
   'true', 'false', 'test', '[', 'wc', 'sort', 'uniq', 'cut', 'date', 'sleep', 'mkdir', 'rmdir', 'chmod', 'chown',

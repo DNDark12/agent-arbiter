@@ -10,8 +10,14 @@ for(const surface of ['terminal','desktop'] as const){
   const current=()=>JSON.parse(w.files.get(path) || '{"rules":[],"disabledRules":[]}')
   expect((await $.command.run({command:'arbiter',args:'rules'})).text).toContain('Arbiter panel opened');const ui=await mount($,surface)
   await ui.press({key:'tab-rules'})
-  expect((await ui.find({key:'tab-rules'}))?.text).toContain('⚖')
-  expect((await ui.find({key:'tab-rules'}))?.props.label).toContain('⚖')
+  if(surface==='desktop'){
+   const icons=(await ui.findAll({type:'Svg'})).filter(({props})=>props.alt==='')
+   expect(icons.map(({props})=>[props.width,props.height])).toEqual(Array(5).fill([14,14]))
+   expect((await ui.find({key:'tab-rules'}))?.props).toMatchObject({label:'Rules',variant:'primary'})
+  }else{
+   expect((await ui.find({key:'tab-rules'}))?.text).toContain('⚖')
+   expect((await ui.find({key:'tab-rules'}))?.props.label).toContain('⚖')
+  }
   expect((await ui.find({key:'refresh-rules'}))?.text).toBe('↻')
   expect((await ui.find({key:'refresh-rules'}))?.props.label).toBe('↻')
   expect((await ui.find({key:'page-next'}))?.text).toBe('›')

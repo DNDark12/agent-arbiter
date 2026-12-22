@@ -75,9 +75,34 @@ test('a failed check is only resolved by a reported pass of the same check', asy
   assert.equal(await verificationCheck('grep hello world', 'checkout'), null);
   const events = [first, other, first, first].map((check, i) => ({ kind: 'progress.check', id: String(i), occurredAt: i,
     data: { ...check, outcome: ['failed', 'passed', 'unknown', 'passed'][i] } }));
-  assert.equal(verificationHistory(events.slice(0, 3)).find(row => row.outcome === 'failed').resolvedAt, null);
-  assert.equal(verificationHistory(events).find(row => row.outcome === 'failed').resolvedAt, 3);
+  const unresolved=verificationHistory(events.slice(0,3)).find(row=>row.key===first.key);
+  assert.equal(unresolved.resolvedAt,null);
+  assert.equal(unresolved.previousOutcome,'failed');
+  const repeatedUnknown={...events[2],id:'unknown-again',occurredAt:2.5};
+  const afterUnknown=verificationHistory([...events.slice(0,3),repeatedUnknown]).find(row=>row.key===first.key);
+  assert.equal(afterUnknown.lastKnownOutcome,'failed');
+  assert.equal(afterUnknown.lastKnownAt,0);
+  assert.equal(verificationHistory(events).find(row => row.key === first.key).resolvedAt, 3);
   assert.equal(prunable(events.map(event => ({ ...event, agentId: null })), 40 * 86400_000).length, 4);
+});
+
+test('check history identifies literal checks and keeps the reason for ambiguous results', async () => {
+  const quoted = await history.verificationCheck('npx tsc --project "Config With Spaces.json" --noEmit', 'checkout');
+  const chain = await history.verificationCheck('cd /repo && npx tsc --noEmit | tail -5', 'checkout');
+  assert.match(quoted.key,/^[a-f0-9]{64}$/);
+  assert.equal(quoted.label,'npx tsc');
+  assert.doesNotMatch(JSON.stringify(quoted),/Config With Spaces/);
+  assert.equal((await history.verificationCheck('npx tsc -p "tsconfig.json"', 'checkout')).key,
+    (await history.verificationCheck('npx tsc -p tsconfig.json', 'checkout')).key);
+  assert.equal(history.verificationResult(chain,{result:{exitCode:0}}).reason,'compound');
+  assert.equal(history.verificationResult(quoted,{result:{backgroundTaskId:'abc'}}).reason,'background');
+  assert.equal(history.verificationResult(quoted,{result:'Exit code 2\nprivate output',isError:true}).exitCode,2);
+  assert.equal(await history.verificationCheck('npx tsc --showConfig', 'checkout'),null);
+  assert.equal(await history.verificationCheck('"npm test"', 'checkout'),null);
+  assert.equal(await history.verificationCheck('npm test:typo', 'checkout'),null);
+  const attempt=(check,outcome,at,agentId)=>({kind:'progress.check',id:String(at),occurredAt:at,agentId,data:{...check,outcome}});
+  const rows=history.verificationHistory([attempt(quoted,'unknown',1,'a'),attempt(quoted,'passed',2,'b'),attempt(quoted,'passed',3,'a')]);
+  assert.deepEqual(rows.map(row=>[row.agentId,row.outcome,row.attempts,row.resolvedAt]),[['a','passed',2,3],['b','passed',1,null]]);
 });
 
 test('task updates survive a fresh replay by stable ID, including reorder, retry and clear', async t => {
@@ -127,4 +152,36 @@ test('native checklist reads structured tool results and keeps stable todo IDs a
   assert.equal(first.tasks[0].id, later.tasks[1].id);
   assert.equal(later.tasks[0].status, 'completed');
   assert.equal(await tasks.nativeOperation({ tool: 'TaskUpdate', status: 'completed' }, { result: { success: false } }), null);
+});
+
+test('a truncated native task list cannot complete or chime while an omitted task is pending',async t=>{
+  const { $ }=await world(t),ctx=await observationContext($);
+  const list=tasks=>({result:{tasks}});
+  const rows=Array.from({length:41},(_,index)=>({id:String(index+1),subject:'Task '+index,status:index===40?'pending':'completed'}));
+  const op=await tasks.nativeOperation({tool:'TaskList'},list(rows));
+  const state=await tasks.saveChecklist($,ctx,'large-native',op);
+  assert.equal(state.tasks.length,40);
+  assert.equal(tasks.checklistSummary(state).endedAt,null);
+  assert.equal(state.chime,null);
+  assert.equal(tasks.checklistSummary(tasks.checklistOf((await readProject($,ctx)).events,ctx.sessionId)).endedAt,null);
+});
+
+test('a fresh output sample replaces its expiry timer and expiry redraws the footer',t=>{
+  const ctx={...context,sessionId:'speed-expiry'};
+  const timers=[];let redraws=0;
+  const $={ui:{invalidate:()=>{redraws++;}},clock:{every(ms,run){
+    const timer={ms,run,cancelled:false,cancel(){this.cancelled=true;}};
+    timers.push(timer);return timer;
+  }}};
+  t.after(()=>live.forgetActivity(ctx));
+  live.recordOutputRate($,ctx,20,1000);
+  live.recordOutputRate($,ctx,40,1000);
+  assert.equal(timers[0].cancelled,true);
+  timers[0].run();
+  assert.equal(live.outputRate(ctx),40);
+  assert.equal(timers[1].ms,60000);
+  timers[1].run();
+  assert.equal(timers[1].cancelled,true);
+  assert.equal(live.outputRate(ctx),null);
+  assert.equal(redraws,3);
 });
