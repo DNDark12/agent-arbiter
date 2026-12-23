@@ -215,7 +215,7 @@ function startsCommand(tokens) {
 // Too many of them cannot be followed one by one: the word counts as unread.
 function alternatives(word, marks) {
   const budget = { left: MAX_COMMANDS, whole: word.value };
-  return spread(word, marks, budget) ?? [{ ...word, literal: false, opaque: true }];
+  return spread(word, marks, budget) ?? [{ ...word, literal: false, opaque: true, refs: [{ name: null, start: 0, end: word.value.length }] }];
 }
 function spread(word, marks, budget) {
   const text = word.value, opened = [];

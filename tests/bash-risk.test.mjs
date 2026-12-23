@@ -31,6 +31,14 @@ test('unknown commands are observable without inventing risky actions', () => {
   assert.deepEqual(analyze(''), { actions: [], unknown: false });
 });
 
+test('brace expansion over the analysis limit has an unknown write target', () => {
+  const fixture = 'touch fixture-' + '{a,b}'.repeat(6);
+  const expanded = actions(fixture);
+  assert.equal(expanded.length, 64);
+  assert.ok(expanded.every(item => item.target.startsWith('/project/fixture-')));
+  assert.deepEqual(actions(fixture + '{a,b}'), [action('file.write', '*')]);
+});
+
 test('force push variants include explicit branch targets and targetless fallback', () => {
   for (const flag of ['--force', '-f', '--force-with-lease', '--force-with-lease=main:abc']) {
     assert.deepEqual(actions(`git push ${flag} origin main`), [action('git.force-push', 'main')]);
