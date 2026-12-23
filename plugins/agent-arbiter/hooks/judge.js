@@ -240,6 +240,19 @@ export function qualityOf(scores) {
   return values.length ? Math.round(values.reduce((sum, value) => sum + value, 0) / values.length * 20) : null;
 }
 
+// A dimension criticised only for what the evidence does not show was not measured, so it is
+// undetermined (null) and leaves the average. A finding with evidence, or one the person
+// confirmed, keeps the score. Reviews recorded before this rule keep the scores they had.
+const SCORING = 2;
+function measuredScores({ scores, scoring }, findings) {
+  if (scoring !== SCORING) return scores;
+  const unshown = finding => finding.basis === 'absent' && (finding.state !== 'confirmed' || finding.automatic);
+  return Object.fromEntries(Object.entries(scores).map(([dimension, score]) => {
+    const about = findings.filter(finding => finding.dimension === dimension);
+    return [dimension, about.length && about.every(unshown) ? null : score];
+  }));
+}
+
 export function reduceReviews(events, projectId, now = Date.now()) {
   const list = (Array.isArray(events) ? events : []).filter(event => event && event.projectId === projectId &&
     event.data && typeof event.data === 'object').sort((left, right) => left.occurredAt - right.occurredAt || (left.id < right.id ? -1 : 1));
@@ -264,7 +277,7 @@ export function reduceReviews(events, projectId, now = Date.now()) {
         state:decision?.decision ?? (!waiting ? 'expired' : needsDecision(finding, event.data.difficulty ?? 'medium') ? 'open' : 'noted') };
     });
     const disputed = findings.some(finding => finding.state === 'dismissed');
-    const quality = qualityOf(event.data.scores);
+    const scores = measuredScores(event.data, findings), quality = qualityOf(scores);
     const worthy = event.data.exemplar?.worthy === true && !findings.some(finding => finding.state !== 'dismissed') &&
       quality !== null && quality >= EXEMPLAR_QUALITY;
     return { id: event.id, ref: event.id.slice(0, 12), at: event.occurredAt, sessionId: event.sessionId, agentId: event.agentId,
@@ -272,7 +285,7 @@ export function reduceReviews(events, projectId, now = Date.now()) {
       role: event.data.role ?? 'other', difficulty: event.data.difficulty ?? 'medium',
       plaintiff: event.data.plaintiff?.name ?? null, files: Array.isArray(event.data.evidence?.files) ? event.data.evidence.files : [],
       checks: Array.isArray(event.data.evidence?.checks) ? event.data.evidence.checks.filter(check => CHECK_KINDS.has(check?.kind) && CHECK_OUTCOMES.has(check?.outcome)) : [],
-      scores: event.data.scores, quality, disputed, findings,
+      scores, quality, disputed, findings,
       exemplar: { why: event.data.exemplar?.why ?? '', state: worthy ? (exemplars.get(event.id) ?? (waiting ? 'candidate' : 'expired')) : 'none' } };
   });
 }
@@ -368,7 +381,7 @@ export async function judgeRun($, ctx, turn) {
       const verdict = reply?.isAnswered ? parseVerdict(reply.text) : null;
       if (!verdict) return null;
       const { accusations, ...review } = verdict;
-      const id = await emit($, ctx, agentId, 'judge.review', trial, { ...review, trial, reservation, difficulty: profile.difficulty, judgeDifficulty: review.difficulty,
+      const id = await emit($, ctx, agentId, 'judge.review', trial, { ...review, scoring: SCORING, trial, reservation, difficulty: profile.difficulty, judgeDifficulty: review.difficulty,
         citizen, turnId:turn.turnId ?? null, role, judgeModel: model,
         evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(turn.answer), files: files.map(file => file.path), toolCalls: list.length + (list.omitted ?? 0),
           ...(checks.length ? { checks } : {}) },

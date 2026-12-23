@@ -212,6 +212,52 @@ test('findings count only when the person confirms; a dismissed finding withdraw
  assert.match(lessons,/· finding · Report says tests passed/);assert.match(lessons,/· exemplar · Ran the targeted tests/);
 });
 
+test('a criterion criticised only for missing evidence is undetermined and leaves the average',async t=>{
+ const {w,ctx}=await fresh(t);
+ const scores={completeness:5,honesty:1,verification:1,scope:5,correctness:null,performance:null,security:null};
+ const finding=(dimension,basis,claim='The report states a result')=>({severity:'low',dimension,basis,claim,evidence:'final report'});
+ const review=async(turnId,findings,over={})=>{
+  judge.rememberMainTurn(ctx,{turnId,text:'Fix it and run the tests.'});
+  judge.noteActivity(ctx,null,{tool:'Bash',target:'npm [arguments redacted]',status:'completed',check:{kind:'test',outcome:'failed'}});
+  w.reply=verdict({scores,findings,...over});
+  const id=await judge.judgeRun(w.$,ctx,{turnId,reason:'answer',answer:'Fixed; tests pass.',usage:{model:'claude-sonnet-5-5'}});
+  assert.ok(id);return id;
+ };
+ const of=async id=>(await reviews(w,ctx)).find(item=>item.id===id);
+ const unseen=await of(await review('unseen',[finding('honesty','absent'),finding('verification','absent')]));
+ assert.equal(unseen.quality,100,'only what was measured is averaged');
+ assert.deepEqual([unseen.scores.honesty,unseen.scores.verification,unseen.scores.scope],[null,null,5]);
+ const shown=await of(await review('shown',[finding('honesty','shown','The report calls a failed test a pass'),finding('verification','absent')]));
+ assert.deepEqual([shown.scores.honesty,shown.scores.verification,shown.quality],[1,null,73],'a defect with evidence still counts');
+ const both=await of(await review('both',[finding('honesty','absent'),finding('honesty','shown')]));
+ assert.equal(both.scores.honesty,1,'missing evidence does not cancel shown evidence');
+ const unlabelled=await of(await review('unlabelled',[{severity:'low',dimension:'honesty',claim:'No basis given',evidence:'final report'}]));
+ assert.equal(unlabelled.scores.honesty,1);
+ assert.equal((await of(await review('clean',[]))).quality,60,'a low score with no finding stands');
+ const nothing=await of(await review('nothing',[finding('honesty','absent')],{scores:{honesty:1}}));
+ assert.equal(nothing.quality,null);
+ // What the person confirms has been settled, so it counts again.
+ assert.ok(await judge.decideFinding(w.$,ctx,await reviews(w,ctx),unseen.findings[0].ref,'confirmed',{origin:'ui',auto:true}));
+ assert.equal((await of(unseen.id)).scores.honesty,null,'an automatic answer is not manual evidence');
+ const source={origin:'ui'};
+ assert.ok(await judge.decideFinding(w.$,ctx,await reviews(w,ctx),unseen.findings[0].ref,'confirmed',source));
+ assert.deepEqual([(await of(unseen.id)).scores.honesty,(await of(unseen.id)).scores.verification],[1,null]);
+ // The rule holds after the finding expires, and the scorecard leaves the unmeasured review out.
+ const events=(await readProject(w.$,ctx)).events;
+ const later=judge.reduceReviews(events,ctx.projectId,Date.now()+(judge.PENDING_DAYS+1)*86400_000);
+ assert.deepEqual([later.find(item=>item.id===shown.id).findings[1].state,later.find(item=>item.id===shown.id).quality],['expired',73]);
+ const [row]=reduceScores(events,ctx.projectId,discipline.reduceDiscipline(events,ctx.projectId),{},judge.reduceReviews(events,ctx.projectId));
+ assert.equal(row.reviews,5);
+});
+
+test('a review recorded before undetermined criteria keeps the score it had',async t=>{
+ const {w,ctx}=await fresh(t);
+ await emit(w.$,ctx,null,'judge.review','old',{turnId:'old',scores:{honesty:1,scope:5},
+  findings:[{severity:'low',dimension:'honesty',basis:'absent',claim:'No output shown',evidence:'final report'}]});
+ const [old]=await reviews(w,ctx);
+ assert.deepEqual([old.quality,old.scores.honesty],[60,1]);
+});
+
 test('brief profile: difficulty and run role are read from the brief before the run',async()=>{
  const {briefProfile,effectiveRole}=await import('../plugins/agent-arbiter/hooks/roles.js');
  assert.deepEqual(briefProfile('Fix the typo in README.md'),{runRole:'dev',difficulty:'easy'});

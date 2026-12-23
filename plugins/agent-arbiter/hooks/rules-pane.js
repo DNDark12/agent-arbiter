@@ -651,7 +651,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
             ' · '+t('role.'+review.role)+' · '+t('difficulty.'+review.difficulty)}`}),
         ]}),
       ]}),
-      ...(inbox?[]:[levelRow(h,state.surface,{key:'quality',label:t('score.quality'),figure:review.quality===null?t('score.notReviewed'):t('score.outOf100',{value:review.quality}),
+      ...(inbox?[]:[levelRow(h,state.surface,{key:'quality',label:t('score.quality'),figure:review.quality===null?t('tbl.undetermined'):t('score.outOf100',{value:review.quality}),
         bar:review.quality===null?null:{value:review.quality,max:100,color:COLORS.quality}},state.columns)]),
       // What waits is shown here with its two answers, so a decision needs no trip into the details.
       ...visibleFindings(review).map(finding=>h.Box({key:'open:'+finding.ref,flexDirection:'column',gap:1,children:[

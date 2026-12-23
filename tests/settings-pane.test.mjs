@@ -1014,6 +1014,21 @@ test('session history exposes paging above a short tree and repeats a parent acr
  assert.equal(p.find('run:parent'),undefined,'the checks view does not render agent rows');
 });
 
+test('the panel shows a criterion without evidence as undetermined, not as a low score',async t=>{
+ const p=await pane(t,'citizens');
+ const id=await emit(p.$,p.ctx,null,'judge.review','unmeasured',{scoring:2,role:'dev',difficulty:'medium',scores:{honesty:1},
+  findings:[{severity:'low',dimension:'honesty',basis:'absent',claim:'No output shown for the test run',evidence:'final report'}]});
+ await p.press('refresh-rules');
+ await p.press('agent-section-reviews');
+ await p.select('review-filter','unseen');
+ assert.match(p.text(),/undetermined/);
+ assert.doesNotMatch(p.text(),/20\/100|Not reviewed/);
+ await p.press('review:'+id);
+ assert.match(p.text(),/Honesty: undetermined/);
+ await p.press('confirm:'+id.slice(0,12)+'-0');
+ assert.match(p.text(),/Honesty: 1\/5/);
+});
+
 test('Global scores survive pane redraws after the project scan expires',async t=>{
  const p=await pane(t,'citizens'), now=Date.now();
  let at=now;
