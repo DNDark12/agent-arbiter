@@ -10,7 +10,7 @@ export async function world(t) {
  // version: as the engine gives it, from the name's own size and times.
  const versionOf=async p=>{try{const s=await fs.lstat(p,{bigint:true});return Number(s.mtimeNs%(2n**40n))*1000+Number(s.size%1000n)+1}catch(e){if(e.code==='ENOENT')return 0;throw e}};
  const stat=async p=>{const s=await fs.lstat(p);return {kind:s.isDirectory()?'dir':'file',isLink:s.isSymbolicLink(),realPath:await fs.realpath(p),mtimeMs:s.mtimeMs,size:Number(s.size),version:await versionOf(p)}};
- const $={plugin:{root},clock:{sleep:ms=>new Promise(resolve=>setTimeout(resolve,ms))},settings:{read:async()=>({})},tool:{list:async()=>[]},session:{root:async()=>root,id:async()=>'s',repo:async()=>null,surfaces:async()=>['terminal']},env:{get:async k=>k==='CLAUDE_CONFIG_DIR'?root:undefined},ui:{ask:async()=> 'Allow'},fs:{
+ const $={plugin:{root},clock:{sleep:ms=>new Promise(resolve=>setTimeout(resolve,ms))},settings:{read:async()=>({})},tool:{list:async()=>[]},session:{root:async()=>root,cwd:async()=>root,id:async()=>'s',repo:async()=>null,surfaces:async()=>['terminal']},env:{get:async k=>k==='CLAUDE_CONFIG_DIR'?root:undefined},ui:{ask:async()=> 'Allow'},fs:{
   stat, read:p=>fs.readFile(p,'utf8'),write:async(p,s,options)=>{await fs.mkdir(dirname(p),{recursive:true});
    if(options?.ifVersion===undefined){await fs.writeFile(p,s);return;}
    if((await fs.lstat(p).then(x=>x.isSymbolicLink(),()=>false)))throw new Error('a link is not followed');

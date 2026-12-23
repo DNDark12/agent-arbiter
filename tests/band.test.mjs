@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js';
-import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows} from '../plugins/agent-arbiter/hooks/visuals.js';
+import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows,textWidth} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
 import {timelineRow} from '../plugins/agent-arbiter/hooks/history-view.js';
@@ -217,7 +217,7 @@ test('subagent strips put running agents first before counting what does not fit
   assert.match(find(rows,'Svg')[0].props.alt,/agent-run/);
   buttons[1].props.onPress();assert.deepEqual(opened,['all']);
   const running=texts(agentStrips(table(),'desktop',list,640,4,()=>{},now));
-  assert.ok(running.includes('agent-run · sonnet-4') && running.includes('3 call(s) · 1m 5s'),running.join('|'));
+  assert.ok(running.includes('agent-run · sonnet-4 · 3 call(s)') && running.includes('1m 5s'),running.join('|'));
   assert.match(agentStripSvg({name:'a',state:'running'}).source,/prefers-reduced-motion: no-preference/);
   assert.ok(texts(agentStrips(table(false),'terminal',list,0,4,()=>{},now)).some(text=>text.trim()==='◉'));
 });
@@ -229,11 +229,12 @@ test('a strip is drawn again only when its run changes, and its time counts by i
   const draw=(agent,at)=>agentStrips(own(),'desktop',[agent],640,4,()=>{},at);
   const early=draw(run,now),late=draw(run,now+3600000);
   assert.equal(JSON.stringify(early),JSON.stringify(late),'an hour passing changes nothing that is sent');
-  assert.deepEqual(find(early,'Client')[0].props,{key:'strip-time:a',module:'./clock.js',props:{startedAt:now-65000,before:'3 call(s) · ',after:'',text:{size:'caption'}}});
+  assert.deepEqual(find(early,'Client')[0].props,{key:'strip-time:a',module:'./clock.js',props:{startedAt:now-65000,before:'',after:'',text:{size:'caption'}}});
   const picture=drawn=>find(drawn,'Svg')[0].props.source;
   assert.equal(picture(draw({...run,calls:4},now)),picture(early),'one more call keeps the picture, so its motion goes on');
   assert.notEqual(picture(draw({...run,status:'done',durationMs:70000},now)),picture(early));
-  assert.equal(find(draw({...run,status:'done',durationMs:70000},now),'Client').length,0,'a finished run has a fixed time');
+  assert.ok(!find(draw({...run,status:'done',durationMs:70000},now),'Client')
+    .some(node=>node.props.module==='./clock.js'),'a finished run has a fixed time');
 
   // The band: no repeating timer where the clock runs itself, one where it cannot.
   const {$}=await world(t),ctx=await observationContext($);
@@ -316,7 +317,7 @@ test('the agents bar counts this session’s finished agents and lists them with
   assert.deepEqual([row.value,row.max,row.live,row.waiting],[1,2,true,false]);
   assert.equal(bandRows({detained:0,pending:0,decided:0,detainedAt:0,agents:[{...agents[0],endedAt:now-10*60000}]},now).length,0,'long-finished agents leave the band');
   const words=texts(agentStrips(table(),'desktop',agents,640,4,()=>{},now));
-  assert.ok(words.includes('reviewer · haiku-4-5') && words.includes('4 call(s) · 1m 0s · 92/100'),words.join('|'));
+  assert.ok(words.includes('reviewer · haiku-4-5 · 4 call(s) · 92/100') && words.includes('1m 0s'),words.join('|'));
   const model=bandDetailModel({agents},'agents');
   assert.deepEqual([model.waiting.length,model.settled.length],[1,1]);
 });
@@ -348,7 +349,7 @@ test('the expanded band shows an approval only while it waits for a response',as
   assert.equal(decisionNote('approval').outcome,'unanswered','the tool call still shows its decision note');
 });
 
-test('the desktop agent strips match the summary track width as the panel resizes',async t=>{
+test('desktop agent strips share the summary right edge and keep statistics outside it',async t=>{
   const {$}=await world(t),ctx=await observationContext($);
   $.ui={...$.ui,resolve:()=>table(),invalidate(){}};
   const hooks=[];
@@ -356,22 +357,116 @@ test('the desktop agent strips match the summary track width as the panel resize
   const render=hooks.find(([event,match])=>event==='ui.render' && match.component==='AbovePrompt')[2];
   const draw=bodyColumns=>render($,{surface:'desktop',props:{bodyColumns,maxRows:8,hasSurvey:false}},()=>null);
   await emit($,ctx,null,'spawn.result','agent',{childAgentId:'a',status:'started',citizen:{name:'coder'}});
+  await emit($,ctx,null,'spawn.result','agent-b',{childAgentId:'b',status:'started',citizen:{name:'reviewer'}});
+  await emit($,ctx,'b','turn.complete','finished',{reason:'answer',durationMs:5000});
   await refreshStatus($,ctx);
   selectBandProgress($,ctx,'agents');
 
-  for(const columns of [45,90,220]){
+  let previousWidth=0;
+  for(const columns of [42,90,220]){
     const tree=await draw(columns);
     const track=find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"'));
-    const strip=find(tree,'Box').find(node=>node.props.key==='agent-strips');
-    assert.equal(find(strip,'Svg')[0].props.width,track.props.width,`at ${columns} columns`);
-    const column=find(tree,'Box').find(node=>node.props.key==='band-agent-column');
-    assert.equal(column.props.alignItems,'flex-end');
-    assert.ok(find(column,'Svg').includes(track) && find(column,'Box').includes(strip),'the track and strips share their right edge');
+    const boxes=find(tree,'Box');
+    const strip=boxes.find(node=>node.props.key==='agent-strips');
+    const actions=boxes.find(node=>node.props.key==='actions');
+    const stripTrack=boxes.find(node=>node.props.key==='strip-track:a');
+    const stats=boxes.find(node=>node.props.key==='strip-stats:a');
+    const graphic=find(stripTrack,'Svg')[0];
+    const width=Number(/viewBox="0 0 (\d+)/.exec(graphic.props.source)[1]);
+    assert.equal(graphic.props.width,width);
+    assert.equal(width,track.props.width,'both graphics end at the same coordinate');
+    assert.ok(width>previousWidth);
+    assert.equal(strip.props.width,'100%');
+    assert.equal(strip.props.paddingLeft,undefined,'both graphics start at the same coordinate');
+    assert.equal(stats.props.width,actions.props.width);
+    assert.equal(boxes.find(node=>node.props.key==='label-agents').props.width,'Agents'.length+2);
+    const [, paintedWidth, inset]=/<rect y="2" width="(\d+)" height="20" x="(\d+)"/.exec(graphic.props.source);
+    assert.equal(Number(paintedWidth)+Number(inset),width);
+    assert.equal(Number(inset),Math.round(3*8.5));
+    assert.match(texts(stripTrack).join(' '),/0 call\(s\)/);
+    assert.doesNotMatch(texts(stats).join(' '),/call\(s\)/);
+    assert.equal(boxes.find(node=>node.props.key==='strip-stats:b').props.width,stats.props.width);
+    assert.deepEqual(texts(boxes.find(node=>node.props.key==='strip-stats:b')),['0 call(s) · 5s']);
+    assert.doesNotMatch(texts(boxes.find(node=>node.props.key==='strip-track:b')).join(' '),/call\(s\)/);
+    assert.notEqual(tree.props.children[0],strip);
+    previousWidth=width;
   }
+  const narrowColumns=42;
+  const widthAt=async()=>{
+    const tree=await draw(narrowColumns);
+    const track=find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"'));
+    const strip=find(tree,'Box').find(node=>node.props.key==='agent-strips');
+    return [track?.props.width,find(strip,'Svg')[0]?.props.source];
+  };
+  const [trackBefore,stripBefore]=await widthAt();
+  Object.assign(bandSnapshot(ctx),{pending:201,decided:999});
+  assert.deepEqual(await widthAt(),[trackBefore,stripBefore]);
   const narrow=await draw(24);
   assert.ok(find(narrow,'Button').some(node=>node.props.key==='strip:a'),'the run still opens when the meter falls back to text');
   const narrowStrip=find(narrow,'Box').find(node=>node.props.key==='agent-strips');
-  assert.equal(find(narrowStrip,'Svg').length,0,'a narrow window falls back to text strips');
+  assert.equal(find(narrowStrip,'Svg').length,0,'keep the readable fallback if the reserved column leaves too little room');
+});
+
+test('a strip too narrow for its counts puts them on a second line',()=>{
+  const now=1e12,agent=(id,more={})=>({agentId:id,name:'security-integrity-reviewer',model:'claude-opus-4-6',status:'done',calls:12,startedAt:now-9e5,endedAt:now-1000,durationMs:9e5,quality:92,violations:[1,2],...more});
+  const draw=(agents,width,room)=>agentStrips(table(),'desktop',agents,width,room,()=>{},now)[0];
+  const box=(tree,key)=>find(tree,'Box').find(node=>node.props.key===key);
+  const narrow=draw([agent('a')],255,4);
+  assert.deepEqual(texts(box(narrow,'strip-track:a')),['security-integrity-reviewer · opus-4-6']);
+  assert.deepEqual(texts(box(narrow,'strip-figures:a')),['12 call(s) · 92/100 · 2 violation(s)']);
+  const wide=draw([agent('a')],900,4);
+  assert.equal(box(wide,'strip-figures:a'),undefined);
+  assert.deepEqual(texts(box(wide,'strip-track:a')),['security-integrity-reviewer · opus-4-6 · 12 call(s) · 92/100 · 2 violation(s)']);
+  // However many agents share the rows, each strip shown keeps all of its counts, and
+  // what is left out is counted.
+  const list=n=>Array.from({length:n},(_,index)=>agent('a'+index)),short=n=>list(n).map(item=>({...item,quality:null,violations:[]}));
+  for(const make of [list,short])for(const count of [1,2,5,6,8,20])for(const width of [255,320,420])for(const room of [2,3,4,5,7,12]){
+    const tree=draw(make(count),width,room),where=`${count} agents, ${room} rows, ${width}px`;
+    const boxes=find(tree,'Box'),rows=boxes.filter(node=>node.props.key?.startsWith('strip-row:')),more=find(tree,'Button').find(node=>node.props.key==='strip-more');
+    let lines=more?1:0;
+    assert.ok(rows.length>0,where);
+    for(const row of rows){
+      const id=row.props.key.slice('strip-row:'.length),figures=box(row,'strip-figures:'+id),track=box(row,'strip-track:'+id);
+      const inside=figures && find(track,'Box').includes(figures);
+      lines+=figures && !inside?2:1;
+      const full=make===list?'12 call(s) · 92/100 · 2 violation(s)':'12 call(s)';
+      assert.ok(texts(figures ?? track).join('').endsWith(full),where);
+      if(!figures)assert.ok(textWidth(texts(track).join(''))<=width-51,where+': one text must fit whole');
+      if(inside)assert.equal(figures.props.flexShrink,0);
+      // Two rows hold one strip and the count of the rest: there the name gives way.
+      if(inside && room>2)assert.ok(width-51-textWidth(texts(figures).join(''))>=72,where+': room for a name');
+    }
+    assert.ok(lines<=room,`${lines} lines: ${where}`);
+    assert.equal(Boolean(more),rows.length<count,where);
+  }
+});
+
+test('unrelated progress and approvals do not move the selected agent track or strips',async t=>{
+  setLanguage('vi');t.after(()=>setLanguage('en'));
+  const {$}=await world(t),ctx=await observationContext($);
+  $.ui={...$.ui,resolve:()=>table(),invalidate(){}};
+  const hooks=[];
+  registerBand((...args)=>hooks.push(args));
+  const render=hooks.find(([event,match])=>event==='ui.render' && match.component==='AbovePrompt')[2];
+  const draw=()=>render($,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
+  await emit($,ctx,null,'spawn.result','agent',{childAgentId:'a',status:'started',citizen:{name:'coder'}});
+  await refreshStatus($,ctx);
+  selectBandProgress($,ctx,'agents');
+  const geometry=async()=>{
+    const tree=await draw();
+    const label=find(tree,'Box').find(node=>node.props.key==='label-agents');
+    const track=find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"'));
+    const strip=find(tree,'Box').find(node=>node.props.key==='agent-strips');
+    return [label.props.width,track.props.width,find(strip,'Svg')[0].props.source];
+  };
+  const initial=await geometry();
+  const settle=beginWait($,ctx,null,'other-approval','approval');
+  try{assert.deepEqual(await geometry(),initial);}
+  finally{await settle();}
+  await saveProjectSettings($,ctx,{mode:'observe',checklist:true});
+  await saveChecklist($,ctx,'ongoing',reportedOperation({tasks:[{id:'one',label:'Check',status:'in_progress'}]}));
+  await refreshStatus($,ctx);
+  assert.deepEqual(await geometry(),initial);
 });
 
 test('the collapsed band puts waiting items, running agents and the unfinished checklist ahead of counters',async t=>{

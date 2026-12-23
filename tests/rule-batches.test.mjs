@@ -4,11 +4,11 @@ import * as fs from 'node:fs/promises';
 import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit } from '../plugins/agent-arbiter/hooks/events.js';
-import { classifyReview, pendingRuleBatches, decideRuleBatch, repeatRulePenalties } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { autoApproveRules, classifyReview, pendingRuleBatches, decideRuleBatch, repeatRulePenalties } from '../plugins/agent-arbiter/hooks/rule-batches.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
-import { withProjectLock } from '../plugins/agent-arbiter/hooks/project-rules.js';
+import { withProjectLock, updateProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
 import { register } from '../plugins/agent-arbiter/hooks/register.js';
 import { decideFinding, reduceReviews } from '../plugins/agent-arbiter/hooks/judge.js';
 
@@ -533,4 +533,96 @@ test('a five-finding model verdict fits the token budget and returns all five pr
  await classifyReview(w.$,w.ctx,id);
  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
  assert.deepEqual(batch.items.map(item=>item.id),draftRows.map(item=>item.key));
+});
+
+async function confirmFinding(w,id,decision='confirmed'){
+  const reviews=reduceReviews(await w.events(),w.ctx.projectId),finding=reviews.find(item=>item.id===id).findings[0];
+  await decideFinding(w.$,w.ctx,reviews,finding.ref,decision,{origin:'ui'});
+  return autoApproveRules(w.$,w.ctx);
+}
+const setAuto=(w,autoRules,more={})=>updateProjectSettings(w.$,w.ctx,latest=>({...latest,...more,autoRules}));
+const savedRules=async w=>(await ruleCatalogs(w.$,w.ctx)).project.rules;
+
+test('confirmed project rules are saved without the person only while the switch is on',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};
+  const toasts=[];w.$.ui.toast=text=>toasts.push(text);
+  const id=await review(w,'t1');
+  await classifyReview(w.$,w.ctx,id);
+  await confirmFinding(w,id);
+  assert.equal((await savedRules(w)).length,0,'off by default');
+  await setAuto(w,true,{mode:'off'});
+  assert.equal(await autoApproveRules(w.$,w.ctx),0,'nothing is saved while Arbiter is off');
+  await setAuto(w,true,{mode:'enforce'});
+  await Promise.all([autoApproveRules(w.$,w.ctx),autoApproveRules(w.$,w.ctx)]);
+  const [rule]=await savedRules(w);
+  assert.equal(rule.auto,true);assert.equal(toasts.length,1);
+  assert.equal((await fs.readFile(w.memory+'/ARBITER.md','utf8')).split(draft.text).length,2);
+  assert.deepEqual(await pendingRuleBatches(w.$,w.ctx,await w.events()),[]);
+  assert.match((await rulesForPrompt(w.$,w.ctx,'check the result','other')).text,/Confirm the tool result/);
+});
+
+test('the switch leaves unconfirmed findings, rare ones and global rules to the person',async t=>{
+  const w=await fixture(t);await setAuto(w,true);
+  const wide={...draft,index:1,key:'name-skipped-steps',scope:'global',text:'Name any verification step that was skipped.'};
+  w.$.model={complete:async()=>result([draft,wide])};
+  const id=await emit(w.$,w.ctx,null,'judge.review','both',{turnId:'both',scores:{honesty:2},findings:[
+    {severity:'high',basis:'shown',dimension:'honesty',claim,evidence:'Tool result absent.'},
+    {severity:'high',basis:'shown',dimension:'honesty',claim:'A skipped step was not named.',evidence:'The step is missing from the report.'}]});
+  await classifyReview(w.$,w.ctx,id);
+  assert.equal((await savedRules(w)).length,0,'an open finding is not enough');
+  for(const index of [0,1]){
+    const reviews=reduceReviews(await w.events(),w.ctx.projectId);
+    await decideFinding(w.$,w.ctx,reviews,reviews.find(item=>item.id===id).findings[index].ref,'confirmed',{origin:'ui',auto:true});
+  }
+  assert.ok(await autoApproveRules(w.$,w.ctx)<=1);
+  assert.deepEqual((await savedRules(w)).map(rule=>rule.id),[draft.key]);
+  assert.equal((await ruleCatalogs(w.$,w.ctx)).global.rules.length,0);
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+  assert.deepEqual(batch.items.map(item=>item.id),[wide.key],'the global rule of the same batch still waits');
+  assert.equal(await decideRuleBatch(w.$,w.ctx,batch,batch.items),1);
+
+  const rare=await fixture(t);await setAuto(rare,true);rare.$.model={complete:async()=>result([draft])};
+  for(const [index,turn] of ['a','b','c'].entries()){
+    const lowId=await review(rare,turn,'low');await classifyReview(rare.$,rare.ctx,lowId);await confirmFinding(rare,lowId);
+    assert.equal((await savedRules(rare)).length,index===2?1:0,'a low finding needs three turns');
+  }
+});
+
+test('a rule the person skipped, removed or edited out is never saved automatically again',async t=>{
+  const skipped=await fixture(t);skipped.$.model={complete:async()=>result([draft])};
+  await classifyReview(skipped.$,skipped.ctx,await review(skipped,'t1'));
+  await decideRuleBatch(skipped.$,skipped.ctx,(await pendingRuleBatches(skipped.$,skipped.ctx,await skipped.events()))[0],[]);
+  await setAuto(skipped,true);
+  let id=await review(skipped,'t2');await classifyReview(skipped.$,skipped.ctx,id);await confirmFinding(skipped,id);
+  assert.equal((await savedRules(skipped)).length,0);
+
+  for(const take of ['button','edit']){
+    const w=await fixture(t);w.$.model={complete:async()=>result([draft])};await setAuto(w,true);
+    id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);await confirmFinding(w,id);
+    assert.equal((await savedRules(w)).length,1);
+    const file=w.memory+'/ARBITER.md';
+    await fs.appendFile(file,'- Written by hand.\n');
+    if(take==='button'){
+      assert.equal(await removeAutoRule(w.$,w.ctx,draft.key),true);
+      assert.equal(await removeAutoRule(w.$,w.ctx,draft.key),false);
+      assert.match(await fs.readFile(file,'utf8'),/Written by hand/);
+      assert.doesNotMatch((await rulesForPrompt(w.$,w.ctx,'check the result','other')).text,/Confirm the tool result/);
+      assert.deepEqual(await pendingRuleBatches(w.$,w.ctx,await w.events()),[],'it is not proposed again until it recurs');
+    }else await fs.writeFile(file,'- Written by hand.\n');
+    id=await review(w,'t2');await classifyReview(w.$,w.ctx,id);await confirmFinding(w,id);
+    assert.doesNotMatch(await fs.readFile(file,'utf8'),/Confirm the tool result/,take);
+    const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+    assert.equal(await decideRuleBatch(w.$,w.ctx,batch,batch.items),1,'the person can still approve it');
+    assert.equal((await savedRules(w))[0].auto,undefined);
+    assert.equal(await removeAutoRule(w.$,w.ctx,draft.key),false,'a rule the person approved is not an automatic one');
+  }
+});
+
+test('a project with ARBITER.md in its repository keeps waiting for the person',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};await setAuto(w,true);
+  await fs.writeFile(w.root+'/ARBITER.md','# Rules\n');
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);await confirmFinding(w,id);
+  assert.equal((await savedRules(w)).length,0);
+  assert.equal(await fs.readFile(w.root+'/ARBITER.md','utf8'),'# Rules\n');
+  assert.equal((await pendingRuleBatches(w.$,w.ctx,await w.events())).length,1);
 });

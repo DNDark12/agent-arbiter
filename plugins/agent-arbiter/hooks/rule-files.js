@@ -246,7 +246,9 @@ async function prepareScope($, ctx, scope, additions, catalog) {
     const repoUpdate = repo.exists ? prepare(repo, publish(repo.text)) : null;
     updates = [local, index, repoUpdate];
   }
-  return { updates, value: { ...catalog, rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))] } };
+  const removed = (catalog.removed ?? []).filter(entry => !additions.some(rule => rule.id === entry.id));
+  return { updates, value: { ...catalog, rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))],
+    ...(catalog.removed && { removed }) } };
 }
 
 export async function publishRuleSelections($, ctx, items, beforeWrite) {
@@ -260,7 +262,7 @@ export async function publishRuleSelections($, ctx, items, beforeWrite) {
     const text = safeRuleText(item.text, item.scope);
     if (!text || !['global', 'project'].includes(item.scope)) throw new Error('Review the rule text for the selected scope.');
     next[item.scope].push({ id: item.id, scope: item.scope, text, role: item.role,
-      revision: (await digest(canonical([item.scope, text]))).slice(0, 16) });
+      revision: (await digest(canonical([item.scope, text]))).slice(0, 16), ...(item.auto && { auto: true }) });
   }
   const scopes = ['project','global'];
   const prepared = [];
@@ -308,6 +310,23 @@ export function exportProjectRules($, ctx, preview) {
 function withoutLines(text, remove) {
   const removed = new Set(markdownLines(text, (line, index) => remove.has(line.trim()) ? index : -1));
   return text.split(/(?<=\n)/).filter((_, index) => !removed.has(index)).join('');
+}
+
+// Take back a rule that was saved automatically. The catalog remembers it, so only the
+// person can approve it again.
+export function removeAutoRule($, ctx, id) {
+  return withRuleLock($, ctx, async () => {
+    const catalog = await getCatalog($, ctx, 'project'), rule = catalog.rules.find(item => item.id === id && item.auto);
+    if (!rule) return false;
+    const memory = await declaredMemory($, ctx), line = new Set([ruleLine(rule)]);
+    const files = [await inspectFile($, repoFile(ctx))];
+    if (memory) files.push(await inspectFile($, `${await verifyMemoryPath($, ctx, memory, true)}/${RULE_FILE}`));
+    const updates = files.filter(file => file.exists).map(file => prepare(file, withoutLines(file.text, line)));
+    for (const update of updates) await writeFile($, update);
+    await saveJson($, scopePath(ctx, 'project'), { ...catalog, rules: catalog.rules.filter(item => item !== rule),
+      removed: [...(catalog.removed ?? []).filter(item => item.id !== id), { id, at: Date.now() }] });
+    return true;
+  });
 }
 
 // The user's exported repo copy is independent. Only remove exact managed

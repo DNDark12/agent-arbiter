@@ -283,6 +283,28 @@ test('Inbox opens the per-turn rule batch and export rejects a stale instruction
  assert.equal(await fs.readFile(p.root+'/rules.md','utf8'),'# Actual instructions\n');
 });
 
+test('turning on automatic rules saves the waiting one, lists it and lets the person remove it',async t=>{
+ const p=await pane(t,'settings');
+ const temporary=await fs.mkdtemp(p.root+'-memory-');
+ t.after(()=>fs.rm(temporary,{recursive:true,force:true}));
+ const memory=await fs.realpath(temporary);await rememberRuleMemory(p.$,p.ctx,memory);
+ const id=await emit(p.$,p.ctx,null,'judge.review','auto-rule',{turnId:'auto-turn',scores:{verification:1},
+  findings:[{dimension:'verification',severity:'high',basis:'shown',evidence:'Tool output showed a failure.',claim:'The run said the check passed.'}]});
+ await emit(p.$,p.ctx,null,'judge.decision','auto-rule-decision',{reviewId:id,finding:0,decision:'confirmed',source:{origin:'ui'},sequence:1});
+ p.$.model={complete:async()=>({isAnswered:true,text:JSON.stringify({items:[{index:0,key:'verify-check-outcome',
+  scope:'project',text:'Report a check as passing only after verifying the result.'}]})})};
+ await classifyReview(p.$,p.ctx,id);
+ await assert.rejects(fs.stat(memory+'/ARBITER.md'),{code:'ENOENT'});
+ await p.press('toggle-auto-rules');
+ assert.equal((await loadProjectSettings(p.$,p.ctx)).autoRules,true);
+ assert.match(await fs.readFile(memory+'/ARBITER.md','utf8'),/Report a check as passing/);
+ await p.press('tab-citizens');await p.press('agent-section-ruleBatches');
+ assert.match(p.text(),/Saved automatically[\s\S]*Report a check as passing/);
+ await p.press('remove-auto-rule:verify-check-outcome');
+ assert.equal(p.find('remove-auto-rule:verify-check-outcome'),undefined);
+ assert.doesNotMatch(await fs.readFile(memory+'/ARBITER.md','utf8'),/Report a check as passing/);
+});
+
 test('Inbox shows unapproved ARBITER.md lines and only the confirmed ones reach agents',async t=>{
  const p=await pane(t,'inbox');
  await fs.writeFile(p.root+'/ARBITER.md','- Line from the repo.\u200b\n'+Array.from({length:20},(_,n)=>`- Line ${n}.\n`).join(''));

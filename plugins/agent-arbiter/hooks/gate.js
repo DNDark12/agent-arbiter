@@ -129,15 +129,40 @@ function absolutePath(path,root){
   for(const part of parts){if(!part || part==='.')continue;if(part==='..')out.pop();else out.push(part);}
   return '/'+out.join('/');
 }
-function within(path,root){return typeof root==='string' && (path===root || path.startsWith(root+'/'));}
+function within(path,root){return typeof root==='string' && (path===root || path.startsWith(root==='/'?'/':root+'/'));}
 async function resolvedPath($,path,root){
-  const absolute=absolutePath(path,root);if(!absolute)return null;
-  let cursor=absolute,tail=[];
-  while(cursor!=='/'){
-    try{const stat=await $.fs.stat(cursor,{resolve:true});return (stat.realPath || cursor)+(tail.length?'/'+tail.reverse().join('/'):'');}
-    catch{tail.push(cursor.slice(cursor.lastIndexOf('/')+1));cursor=cursor.slice(0,cursor.lastIndexOf('/')) || '/';}
+  if(typeof path!=='string' || !path || path.includes('\0'))return null;
+  const parts=(path.startsWith('/')?path:root+'/'+path).split('/').filter(part=>part && part!=='.');
+  let cursor='';
+  for(const part of parts){
+    if(part!=='..'){cursor+='/'+part;continue;}
+    if(!cursor)continue;
+    try{
+      const parent=await $.fs.stat(cursor,{resolve:true});
+      if(!parent.realPath?.startsWith('/') ||
+        (parent.isLink?await $.fs.stat(parent.realPath,{resolve:true}):parent).kind!=='dir')return null;
+      cursor=parent.realPath.slice(0,parent.realPath.lastIndexOf('/'));
+    }catch{return null;}
   }
-  return absolute;
+  const tail=[];
+  while(cursor){
+    let info;
+    try{info=await $.fs.stat(cursor,{resolve:true});}
+    catch{
+      try{if(await $.fs.exists(cursor))return null;}catch{return null;}
+      tail.unshift(cursor.slice(cursor.lastIndexOf('/')+1));
+      cursor=cursor.slice(0,cursor.lastIndexOf('/'));
+      continue;
+    }
+    if(!info.realPath?.startsWith('/'))return null;
+    if(tail.length && info.kind!=='dir'){
+      if(!info.isLink)return null;
+      try{if((await $.fs.stat(info.realPath,{resolve:true})).kind!=='dir')return null;}
+      catch{return null;}
+    }
+    return [info.realPath.replace(/\/$/,''),...tail].join('/') || '/';
+  }
+  return '/'+tail.join('/');
 }
 // Scratch space and folders a build recreates: removing them is routine work.
 const TEMP_ROOTS=['/tmp','/private/tmp','/var/tmp','/private/var/tmp','/var/folders','/private/var/folders'];
@@ -147,21 +172,43 @@ const REGENERABLE=new Set(['node_modules','dist','build','coverage','.cache','.n
 // systems usually ignore both, so .Claude/Settings.json is .claude/settings.json.
 // On a case-sensitive system this can only protect more, never less.
 const fold=value=>typeof value==='string'?value.normalize('NFC').toLowerCase():value;
-function protectedKind(path,ctx,removal=false){
+// Folders of .claude whose files run or instruct Claude in later sessions. The rest of
+// .claude, such as plans, launch.json and worktrees, is ordinary work.
+const CLAUDE_FOLDERS=['agents','hooks','skills','commands','rules'];
+// subtree: a whole folder is taken or put there. patterns: false where the path is a
+// file's own name, as in a Write call, so that [id].tsx is not read as a wildcard.
+function protectedKind(path,ctx,subtree=false,patterns=true){
   path=fold(path);
   ctx={archiveRoot:fold(ctx.archiveRoot),dataRoot:fold(ctx.dataRoot),configRoot:fold(ctx.configRoot),pluginRoot:fold(ctx.pluginRoot),
     projectRoot:fold(ctx.projectRoot),root:fold(ctx.root),home:fold(ctx.home)};
-  const covers=root=>typeof root==='string' && root.length>0 && (within(path,root) || removal && within(root,path));
+  const hits=file=>touches(path,file,subtree,patterns);
+  const covers=root=>typeof root==='string' && root.length>0 && (within(path,root) || hits(root));
   if([ctx.archiveRoot,ctx.dataRoot,ctx.configRoot+'/plugins/data/agent-arbiter',ctx.pluginRoot].some(covers))return 'court';
-  if([ctx.configRoot+'/agents',ctx.projectRoot+'/.claude/agents',ctx.root+'/.claude/agents'].some(covers))return 'claude';
+  // Each checkout has its own Claude settings: this one, the main one, and the worktree
+  // under .claude/worktrees the path lies in. Everything else there is ordinary work.
+  const checkouts=new Set([ctx.projectRoot,ctx.root].filter(Boolean));
+  for(const root of [...checkouts])for(let tree=root,next;path.startsWith(next=tree+'/.claude/worktrees/');){
+    const cut=path.indexOf('/',next.length);if(cut<0)break;
+    checkouts.add(tree=path.slice(0,cut));
+  }
+  const settings=['settings.json','settings.local.json','settings.local.json.bak'];
+  if([ctx.configRoot,...[...checkouts].map(root=>root+'/.claude')].some(root=>CLAUDE_FOLDERS.some(name=>covers(root+'/'+name))))return 'claude';
   const globalFiles=[ctx.home?ctx.home+'/.claude.json':null,ctx.configRoot+'/.claude.json',
     ctx.configRoot+'/arbiter.md',ctx.configRoot+'/claude.md',
-    ...[ctx.projectRoot,ctx.root].map(root=>root && root+'/arbiter.md')];
-  if(globalFiles.some(file=>file && (path===file || removal && within(file,path))))return 'claude';
+    ...settings.map(name=>ctx.configRoot+'/'+name),
+    ...[...checkouts].flatMap(root=>[root+'/arbiter.md',...settings.map(name=>root+'/.claude/'+name)])];
+  if(globalFiles.some(file=>file && hits(file)))return 'claude';
+  if(!ctx.home && !within(path,ctx.projectRoot) && !within(path,ctx.root) &&
+    wildcardMatches(path.slice(path.lastIndexOf('/')+1),'.claude.json'))return 'claude';
   // The project rule file in Claude's memory: the rest of that folder stays free to write.
-  if(within(path,ctx.configRoot+'/projects') && path.endsWith('/memory/arbiter.md'))return 'claude';
-  return [ctx.configRoot,ctx.projectRoot+'/.claude',ctx.root+'/.claude'].some(root=>
-    path===root+'/settings.json' || path===root+'/settings.local.json' || path===root+'/settings.local.json.bak' || removal && within(root+'/settings.json',path))?'claude':null;
+  const projects=ctx.configRoot+'/projects';
+  if(subtree && hits(projects))return 'claude';
+  if(within(path,projects)){
+    const [project,memory,rule,...rest]=path.slice(projects.length+1).split('/');
+    if(project && !rest.length && (subtree && !memory ||
+      (memory && nameMatches(memory,'memory')) && (subtree && !rule || rule && nameMatches(rule,'arbiter.md'))))return 'claude';
+  }
+  return null;
 }
 let lastContext=null;
 export function fallbackTool(event){
@@ -172,109 +219,147 @@ export function fallbackTool(event){
 }
 // The protected file names a copy into a folder can land on. A wildcard counts
 // as each name it can match, because the files it stands for are not known here.
-const PROTECTED_NAMES=['ARBITER.md','CLAUDE.md','settings.json','settings.local.json','settings.local.json.bak','.claude.json'];
+const PROTECTED_NAMES=['ARBITER.md','CLAUDE.md','settings.json','settings.local.json','settings.local.json.bak','.claude.json','.claude',...CLAUDE_FOLDERS];
+const PATTERN=/[*?[{]/;
+function nameMatches(pattern,name){
+  if(!PATTERN.test(pattern))return fold(pattern)===fold(name);
+  // A set of letters, or braces that hold a range or more braces: any name.
+  if(/\[|\{[^}]*(?:\{|\.\.)/.test(pattern))return true;
+  const expression=pattern.replace(/[.+^$(){}|\\]/g,'\\$&').replace(/\*+/g,'.*').replace(/\?/g,'.')
+    .replace(/\\\{([^{}]*)\\\}/g,(_,names)=>'(?:'+names.replaceAll(',','|')+')');
+  return new RegExp('^'+expression+'$','i').test(name);
+}
+// As the shell reads it: a wildcard at the start of a name leaves dotfiles out.
+const wildcardMatches=(pattern,name)=>!(/^[*?]/.test(pattern) && name.startsWith('.')) && nameMatches(pattern,name);
+function touches(path,target,subtree,patterns){
+  if(path===target || subtree && within(target,path))return true;
+  if(!patterns)return false;
+  const cut=path.lastIndexOf('/'),pattern=path.slice(cut+1);
+  if(!PATTERN.test(pattern) || !within(target,path.slice(0,cut) || '/'))return false;
+  const [name,...rest]=target.slice(cut+1).split('/');
+  return Boolean(name && (subtree || !rest.length) && wildcardMatches(pattern,name));
+}
 function copiedNames(name){
-  if(!/[*?]/.test(name))return [name];
-  const pattern=new RegExp('^'+name.replace(/[.+^()|\\]/g,'\\$&').replace(/\*+/g,'.*').replace(/\?/g,'.')+'$','i');
-  return PROTECTED_NAMES.filter(item=>pattern.test(item));
-}
-// What Git or an earlier copy cannot give back, among the files at path: null when
-// that cannot be told. Files Git holds unchanged are not listed.
-async function unsaved($,path){
-  const cut=path.lastIndexOf('/'),name=path.slice(cut+1),folder=path.slice(0,cut) || '/',wild=/[*?]/.test(name);
-  if(!name || /[{[]/.test(path) || wild && name.startsWith('.') || path.split('/').some(part=>fold(part)==='.git'))return null;
-  try{
-    if((await $.fs.stat(folder)).kind!=='dir')return null;
-    const git=(...args)=>$.process.run(['git','-C',folder,'--no-optional-locks',...(wild?[]:['--literal-pathspecs']),...args]);
-    const top=await git('rev-parse','--show-toplevel');
-    if(top.exitCode!==0)return wild?null:await $.fs.exists(path)?[path]:[];
-    const status=await git('status','--porcelain=v1','-z','--ignored=matching','--untracked-files=all','--no-renames','--','./'+name);
-    if(status.exitCode!==0 || typeof status.stdout!=='string' || status.isStdoutTruncated)return null;
-    const found=new Set();
-    for(const record of status.stdout.split('\0').filter(Boolean)){
-      if(record.slice(0,2).includes('D'))continue;
-      const item=top.stdout.trim()+'/'+record.slice(3).replace(/\/$/,'');
-      found.add(within(folder,item)?wild?folder:path:item);
-    }
-    return found.size>MAX_UNSAVED?null:[...found];
-  }catch{return null;}
-}
-// A removal is routine when everything it would lose was created in this session.
-// Files moved in from elsewhere keep their age, so they still ask.
-const MAX_UNSAVED=200,RECENT_MS=24*60*60*1000;
-async function madeHere($,paths){
-  if(!paths)return false;
-  if(!paths.length)return true;
-  try{
-    const {startedAt}=await $.session.usage();
-    if(!Number.isFinite(startedAt))return false;
-    const since=Math.max(startedAt,Date.now()-RECENT_MS);
-    const older=await $.process.run(['find',...paths,'!','-newerBt',new Date(since).toISOString().replace('T',' ').replace(/\..*$/,' +0000'),'-print','-quit']);
-    if(older.exitCode===0)return older.stdout==='';
-    // find on Linux knows no creation time; stat there prints it in seconds, 0 or - when unknown.
-    const born=await $.process.run(['find',...paths,'-exec','stat','-c','%W','{}','+']);
-    return born.exitCode===0 && !born.isStdoutTruncated && born.stdout!=='' &&
-      born.stdout.trim().split('\n').every(line=>/^\d+$/.test(line) && Number(line)>since/1000-1);
-  }catch{return false;}
-}
-async function losesNothing($,ctx,item,path){
-  if(item.action==='git.discard')return (await unsaved($,path))?.length===0;
-  // Never the project itself, whatever Git holds: by name, or by a wildcard that takes all of it.
-  const cut=path.lastIndexOf('/'),name=path.slice(cut+1),folder=path.slice(0,cut) || '/',wild=/[*?]/.test(name);
-  if([ctx.root,ctx.projectRoot,ctx.home].some(root=>typeof root==='string' &&
-    (within(root,path) || wild && within(root,folder) && (root!==folder || /^[*?]+$/.test(name)))))return false;
-  return madeHere($,await unsaved($,path));
+  return PATTERN.test(name)?PROTECTED_NAMES.filter(item=>nameMatches(name,item)):[name];
 }
 // The folder the shell stands in, which a cd in an earlier call may have moved.
 async function shellFolder($){
   try{const cwd=await $.session.cwd();return typeof cwd==='string' && cwd.startsWith('/')?(await $.fs.stat(cwd,{resolve:true})).realPath || cwd:null;}
   catch{return null;}
 }
+// A cd into a folder that is not there leaves the shell where it was, so what follows is
+// read again once the folders the command goes to have been looked up.
+async function readCommand($,command,cwd,home){
+  const present=new Set(),seen=new Set();
+  for(;;){
+    const analysis=analyzeBash(command,cwd,home,present),more=analysis.folders.filter(folder=>!seen.has(folder));
+    if(!more.length || seen.size>32)return analysis;
+    for(const folder of more){
+      seen.add(folder);
+      try{
+        const info=await $.fs.stat(folder,{resolve:true});
+        if((info.isLink?await $.fs.stat(info.realPath,{resolve:true}):info).kind==='dir')present.add(folder);
+      }catch{ /* Not there: the cd fails. */ }
+    }
+  }
+}
+// Where one path of the command lies: which checkout holds it and what it would touch.
+// null when the file system cannot say where it lands.
+async function placeOf($,ctx,input,{subtree=false,patterns=true,trees}){
+  const lexical=absolutePath(input,ctx.root),resolved=await resolvedPath($,input,ctx.root);
+  if(!resolved)return {resolved:null,kind:protectedKind(lexical,ctx,subtree,patterns),base:null};
+  let kind=protectedKind(lexical,ctx,subtree,patterns) || protectedKind(resolved,ctx,subtree,patterns);
+  let base=within(resolved,ctx.root)?ctx.root:null;
+  // Another checkout of the same repository (a git worktree) is the same project;
+  // its own Claude settings and agent definitions stay protected.
+  if(!base && !kind){
+    const tree=(await trees()).find(root=>root!==ctx.root && within(resolved,root));
+    if(tree){base=tree;kind=protectedKind(resolved,{...ctx,root:tree,projectRoot:tree},subtree,patterns);}
+  }
+  return {resolved,kind,base};
+}
+// The protected files rm or mv takes. A wildcard takes only names that are there, and a
+// plain * leaves dotfiles; in a protected folder, or over Arbiter's data, it counts as it stands.
+async function takenAway($,ctx,input){
+  const cut=input.lastIndexOf('/'),name=input.slice(cut+1),folder=input.slice(0,cut) || '/';
+  if(!PATTERN.test(name) || protectedKind(folder+'/any-other-file',ctx) || protectedKind(input,ctx,true)==='court')return [input];
+  const found=[];
+  for(const item of PROTECTED_NAMES){
+    if(!wildcardMatches(name,item))continue;
+    if(await $.fs.exists(folder+'/'+item))found.push(folder+'/'+item);
+  }
+  return found;
+}
+// Claude's files named after a folder only the shell knows, as in $DIR/.claude/settings.json.
+const CLAUDE_REST=new RegExp('(?:^|/)(?:\\.claude/(?:settings(?:\\.local)?\\.json(?:\\.bak)?|(?:'+CLAUDE_FOLDERS.join('|')+')(?:/.*)?)|arbiter\\.md|\\.claude\\.json)$','i');
+const claudeRest=(rest,names,tree)=>[rest,...names.map(name=>rest+'/'+name)].some(path=>CLAUDE_REST.test(path) || tree && /(?:^|\/)\.claude$/i.test(path));
+// True when a move earlier in the command, or any move in a loop, left files in the
+// folder being removed: they may be the only copy.
+const LOOPS=/(?:^|[\s;&|(])(?:for|while|until)\s|\)\s*\{/;
+function receivedFiles(landings,index,looped,removed){
+  const cut=removed.lastIndexOf('/'),wild=PATTERN.test(removed.slice(cut+1)),area=wild?removed.slice(0,cut):removed;
+  return landings.some(({at,path,names})=>(looped || at<index) && (path===null || within(path,area) ||
+    within(removed,path) && names.some(name=>{const next=removed.slice(path.length+1).split('/')[0];return PATTERN.test(next) || nameMatches(name,next);})));
+}
 async function defaultActions($,ctx,event){
-  let actions=[],certain=false,adding=[];
-  if(event.tool==='Bash'){
-    const here=await shellFolder($),analysis=analyzeBash(event.command,here ?? ctx.root);
-    for(const path of analysis.worktrees)if(!await $.fs.exists(path)){const folder=await resolvedPath($,path,ctx.root);if(folder)adding.push(folder);}
-    // A file moved in by the same command would not be seen yet.
-    certain=here!==null && !analysis.commands.some(text=>/^(?:git )?mv\s/.test(text));
+  let actions=[];
+  const shell=event.tool==='Bash';
+  if(shell){
+    const analysis=await readCommand($,event.command,await shellFolder($),ctx.home);
     actions=[...analysis.actions,...analysis.optional,...analysis.commands.map(target=>({action:COMMAND_ACTION,target}))];
   }
   else if(['Write','Edit','MultiEdit','NotebookEdit'].includes(event.tool)){
     const target=event.file_path || event.notebook_path;
     if(typeof target==='string')actions=[{action:'file.write',target}];
   }
-  const result=[];
-  let worktrees=null;
-  for(const item of actions){
-    if(item.action==='git.discard' && certain && item.target.startsWith('/') && await losesNothing($,ctx,item,item.target))item.safe=true;
+  const result=[],looped=shell && LOOPS.test(event.command);
+  let found=null;
+  const trees=()=>found??=worktreeRoots($,ctx.projectRoot || ctx.root);
+  const landings=[];
+  if(actions.some(item=>item.action==='fs.remove'))for(const [at,item] of actions.entries())
+    if(item.moved)landings.push({at,path:item.target==='*'?null:await resolvedPath($,item.pathHint ?? item.target,ctx.root),names:item.into ?? ['*']});
+  for(const [index,{pathHint,into:names=[],tree,from=[],moved,open,rest='',remote,...item}] of actions.entries()){
     if(item.action!=='file.write' && item.action!=='fs.remove'){result.push(item);continue;}
-    // An unread target resolves to something like a wildcard; it is still unread.
-    const removal=item.action==='fs.remove',unread=item.target==='*';
-    const lexical=absolutePath(item.target,ctx.root),resolved=await resolvedPath($,item.target,ctx.root);
-    if(!resolved){result.push(item);continue;}
-    let kind=protectedKind(lexical,ctx,removal) || protectedKind(resolved,ctx,removal);
-    let base=within(resolved,ctx.root)?ctx.root:null;
-    // Another checkout of the same repository (a git worktree) is the same project;
-    // its own Claude settings and agent definitions stay protected.
-    if(!base && !kind){
-      worktrees??=await worktreeRoots($,ctx.projectRoot || ctx.root);
-      const tree=[...worktrees,...adding].find(root=>root!==ctx.root && within(resolved,root));
-      // Taking a whole extra checkout away changes nobody's settings.
-      if(tree){base=tree;kind=removal && within(tree,resolved)?null:protectedKind(resolved,{...ctx,root:tree,projectRoot:tree},removal);}
+    const removal=item.action==='fs.remove';
+    for(const source of from)for(const path of await takenAway($,ctx,source)){
+      const {resolved,kind}=await placeOf($,ctx,path,{subtree:true,trees});
+      if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved ?? path});
+    }
+    // Nothing in the command says where this goes. In a container or on another host it is
+    // not this machine's file; here the person decides, as for an outside write.
+    if(item.target==='*'){
+      result.push(item);
+      if(!removal && !remote)result.push({action:claudeRest(rest,names,tree)?'file.protected':'file.external',target:'*'});
+      continue;
+    }
+    const input=pathHint ?? item.target;
+    // A folder copied by contents can bring any file; one put where nothing stands becomes that folder.
+    const arrives=Boolean(tree) && (names.includes('*') || !await $.fs.exists(item.target));
+    let {resolved,kind,base}=await placeOf($,ctx,input,{subtree:removal || arrives,patterns:shell,trees});
+    if(kind && resolved && shell && !open && !removal && !arrives && /[*?]/.test(input) && !input.includes('{') &&
+      !(await takenAway($,base?{...ctx,root:base}:ctx,resolved)).length)kind=null;
+    if(!resolved){
+      result.push({...item,target:'*'});
+      if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:item.target});
+      else if(!removal)result.push({action:'file.external',target:'*'});
+      continue;
     }
     const inside=base!==null;
+    if(!kind && open && inside && claudeRest(rest,names,tree))kind='claude';
     const temporary=!inside && TEMP_ROOTS.some(root=>resolved.startsWith(root+'/'));
-    const into=new Set((item.into ?? []).flatMap(copiedNames).map(name=>absolutePath(name,resolved)));
-    delete item.into;
+    const into=new Set(names.flatMap(copiedNames).map(name=>absolutePath(name,resolved)));
     item.target=resolved;
     if(inside)item.relativeTarget=resolved.slice(base.length+1) || '.';
-    const routine=!kind && removal && (temporary || inside && REGENERABLE.has(resolved.slice(resolved.lastIndexOf('/')+1)));
-    if(!routine && !kind && removal && certain && !unread && await losesNothing($,ctx,item,resolved))item.safe=true;
-    if(!routine)result.push(item);
+    const cut=resolved.lastIndexOf('/'),name=resolved.slice(cut+1),folder=resolved.slice(0,cut);
+    // The contents of a temporary folder are as disposable as the folder; those of /tmp itself are not.
+    const disposable=temporary && (!PATTERN.test(name) || !PATTERN.test(folder) && TEMP_ROOTS.some(root=>folder.startsWith(root+'/')));
+    const routine=!kind && removal && (disposable || inside && resolved!==base && REGENERABLE.has(name)) &&
+      !receivedFiles(landings,index,looped,resolved);
+    result.push({...item,...(routine?{safe:true}:{})});
     if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved});
     else if(!inside && !temporary)result.push({action:'file.external',target:resolved});
     if(!kind)for(const target of into){
-      const named=protectedKind(target,base?{...ctx,root:base}:ctx);
+      const named=protectedKind(target,base?{...ctx,root:base}:ctx,Boolean(tree));
       if(named)result.push({action:named==='court'?'file.arbiter':'file.protected',target});
     }
   }
@@ -290,29 +375,24 @@ function trustedFolders(ctx,settings,granted=[]){
     .map(path=>`${ctx.configRoot}/projects/${path.replace(/[^A-Za-z0-9]/g,'-')}/memory`);
   return [...memory,...folders];
 }
-// What the person already told Claude Code: the permission mode, and the folders
-// added to the session. A folder that only the repository's own settings add does not count.
-async function claudeConsent($,ctx){
-  let mode=null,granted=[];
-  try{mode=(await $.state.get({plugin:'engine',key:'mode'}))?.value ?? null;}catch{ /* Older engine. */ }
+// The mode has no provenance and can be supplied by a repository. Only a folder the
+// person granted can waive a question: in the session, on the command line or in their
+// own user settings. A source not listed here, the repository's included, does not count.
+const GRANTED_BY=new Set(['session','cli','cliArg','user','userSettings']);
+async function sessionFolders($,ctx){
+  const granted=[];
   try{
     const directories=(await $.state.get({plugin:'engine',key:'rules'}))?.value?.directories ?? [];
     for(const {path,source} of directories){
-      if(['engine','projectSettings'].includes(source))continue;
-      const folder=trustableFolder((await $.fs.stat(path,{resolve:true})).realPath || path,{home:ctx.home,configRoot:ctx.configRoot});
-      if(folder)granted.push(folder);
+      if(!GRANTED_BY.has(source) || typeof path!=='string')continue;
+      try{
+        const info=await $.fs.stat(path,{resolve:true});
+        const folder=info.kind==='dir' && trustableFolder(info.realPath,{home:ctx.home,configRoot:ctx.configRoot});
+        if(folder)granted.push(folder);
+      }catch{ /* A directory that cannot be resolved does not grant access. */ }
     }
-  }catch{ /* Older engine, or a folder that is gone. */ }
-  return {mode,granted};
-}
-// Modes in which the person chose not to be asked about each step. A plain write
-// elsewhere is then let through; places that configure the system, a shell or
-// Claude still ask, and so does whatever cannot be undone.
-const QUIET_MODES=new Set(['auto','bypassPermissions','dontAsk']);
-const SYSTEM_PLACES=/^\/(?:private\/)?(?:etc|usr|bin|sbin|opt|Library|System|Applications|boot|dev|proc|sys|root|var)(?:\/|$)/i;
-function plainPlace(ctx,path){
-  if(SYSTEM_PLACES.test(path) || RUNS_CODE.test(path) || path.split('/').length<4)return false;
-  return !ctx.home || !within(path,ctx.home) || !/^\/(?:\.|(?:Library|bin)(?:\/|$))/i.test(path.slice(ctx.home.length));
+  }catch{ /* Older engine. */ }
+  return granted;
 }
 // Inside a trusted folder, its .claude and .git folders still ask: settings, hooks
 // and git hooks there run code in other sessions. Case is ignored: macOS and
@@ -321,11 +401,11 @@ const RUNS_CODE=/\/\.(?:claude|git)(?:\/|$)/i;
 const covers=(folder,path)=>within(path,folder) && !RUNS_CODE.test(path.slice(folder.length));
 // Trust waives only the built-in question for a write outside the project: a
 // custom rule on the same path still denies, detains or asks.
-const trustWaiver=(ctx,settings,{mode,granted})=>{
+const trustWaiver=(ctx,settings,granted)=>{
   const folders=trustedFolders(ctx,settings,granted);
   return (rule,action)=>rule.source==='builtin' && (action.safe===true && rule.id===action.action ||
     rule.id==='file.external' && action.action==='file.external' &&
-    (folders.some(folder=>covers(folder,action.target)) || QUIET_MODES.has(mode) && plainPlace(ctx,action.target)));
+    folders.some(folder=>covers(folder,action.target)));
 };
 
 // The folder "always allow" would trust for this write: the whole project when it
@@ -350,10 +430,11 @@ function sessionAllowed(ctx,rules){
   const allowed=sessionAllows.get(consentScope(ctx));
   return !!allowed && rules.every(rule=>allowed.has(consentRule(rule)));
 }
+const FILE_ACTION=/^(?:fs|file)\./;
 function describe(actions,quiet=false){
   // Inside the project the short relative path reads better than the real path.
   // quiet: leave the command text out, for records of calls that broke nothing.
-  return redact(actions.map(item=>item.action===COMMAND_ACTION?(quiet?'run a command matching the rule':'run '+item.target):item.action+' on '+(item.relativeTarget ?? item.target)).join('; ')).slice(0,400);
+  return redact(actions.map(item=>item.action===COMMAND_ACTION?(quiet?'run a command matching the rule':'run '+item.target):item.action+' on '+(item.target==='*' && FILE_ACTION.test(item.action)?'a path only the shell knows':item.relativeTarget ?? item.target)).join('; ')).slice(0,400);
 }
 function sanctionMessage(record,rules){
   const ids=rules.map(rule=>rule.id).join(', ');
@@ -383,10 +464,11 @@ async function enforceDefault($,ctx,event,state,requestId){
   const actions=await defaultActions($,ctx,event);
   if(!actions.length)return null;
   const settings=await loadProjectSettings($,ctx);
-  const consent=await claudeConsent($,ctx);
+  const consent=await sessionFolders($,ctx);
   const decision=matchRules(actions,settings,trustWaiver(ctx,settings,consent));
   if(decision.effect==='allow')return null;
-  const keys=await actionKeys(decision.matched);
+  // Unread targets are all written '*': only the same command is the same action again.
+  const keys=await actionKeys(decision.matched.map(item=>item.target==='*' && FILE_ACTION.test(item.action)?{...item,target:'*\u0000'+event.command}:item));
   const receipt={effect:decision.effect,ruleIds:decision.rules.map(r=>r.id),detail:describe(decision.matched),quietDetail:describe(decision.matched,true),actionKeys:keys};
   if(decision.effect==='deny'){
     await recordDecision($,ctx,event,receipt,'denied-by-rule');
@@ -398,13 +480,16 @@ async function enforceDefault($,ctx,event,state,requestId){
     await recordDecision($,ctx,event,receipt,'retry-after-refusal');
     return violate($,ctx,event,decision,receipt,'retry-after-refusal',requestId);
   }
-  if(sessionAllowed(ctx,decision.rules)){await recordDecision($,ctx,event,receipt,'session-allow');return null;}
+  // An answer for the session covers places the person could see. A write whose place
+  // nothing shows is asked about each time.
+  const unseen=decision.matched.some(item=>item.target==='*' && item.action==='file.external');
+  if(!unseen && sessionAllowed(ctx,decision.rules)){await recordDecision($,ctx,event,receipt,'session-allow');return null;}
   if(!await hasApprovalSurface($)){
     await recordDecision($,ctx,event,receipt,'unanswered');
     return approvalUnavailable();
   }
   const folder=folderOffer(ctx,decision);
-  const labels={deny:t('ask.deny'),once:t('ask.once'),session:t('ask.session'),...(folder?{folder:t('ask.folder',{folder})}:{})};
+  const labels={deny:t('ask.deny'),once:t('ask.once'),...(unseen?{}:{session:t('ask.session')}),...(folder?{folder:t('ask.folder',{folder})}:{})};
   const citizen=actor && discipline?citizenOf(discipline,ctx,actor):null;
   const who=actor?t('actor.agent',{name:citizen?citizen.name+(citizen.model?' ('+citizen.model+')':''):actor}):t('actor.main');
   const command=typeof event.command==='string'?t('ask.command',{command:redact(event.command).slice(0,300)}):'';
@@ -412,9 +497,9 @@ async function enforceDefault($,ctx,event,state,requestId){
   let answer='';
   const settle=beginWait($,ctx,actor,event.tool_use_id || crypto.randomUUID(),'approval');
   // Allow first: the common answer is one keystroke. Skip or dismiss still never grants.
-  try{answer=await $.ui.ask(question,[labels.once,labels.session,...(labels.folder?[labels.folder]:[]),labels.deny]);}catch{ /* Dismissed/unavailable never grants. */ }
+  try{answer=await $.ui.ask(question,[labels.once,...(unseen?[]:[labels.session]),...(labels.folder?[labels.folder]:[]),labels.deny]);}catch{ /* Dismissed/unavailable never grants. */ }
   finally{await settle();}
-  if(answer!==labels.once && answer!==labels.session && !(labels.folder && answer===labels.folder)){
+  if(answer!==labels.once && !(labels.session && answer===labels.session) && !(labels.folder && answer===labels.folder)){
     const refused=answer===labels.deny;
     if(refused && actor)rememberRefusal(ctx,actor,keys);
     await recordDecision($,ctx,event,receipt,refused?'refused':'unanswered');
@@ -424,10 +509,10 @@ async function enforceDefault($,ctx,event,state,requestId){
   const freshSettings=await loadProjectSettings($,ctx);
   const freshActions=await defaultActions($,ctx,event);
   if(canonical(freshActions)!==canonical(actions))return block('action target changed while approval was pending; retry.');
-  const fresh=matchRules(freshActions,freshSettings,trustWaiver(ctx,freshSettings,await claudeConsent($,ctx)));
+  const fresh=matchRules(freshActions,freshSettings,trustWaiver(ctx,freshSettings,await sessionFolders($,ctx)));
   if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny'))return block('rule or mode changed while approval was pending; retry.');
   if(actor && current.mode==='enforce' && runRecord(await disciplineState($,ctx),ctx.sessionId,actor).detained)return block('agent detained while approval was pending.');
-  if(answer===labels.session){
+  if(labels.session && answer===labels.session){
     if(!sessionAllows.has(consentScope(ctx)))sessionAllows.set(consentScope(ctx),new Set());
     for(const rule of decision.rules)sessionAllows.get(consentScope(ctx)).add(consentRule(rule));
   }

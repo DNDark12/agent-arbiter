@@ -18,7 +18,7 @@ const BUILTINS = Object.freeze([
   { id: 'exec.remote', label: 'Run code downloaded from the internet', effect: 'ask' },
   { id: 'system.sudo', label: 'Run commands as administrator', effect: 'ask' },
   { id: 'file.external', label: 'Write outside the project', effect: 'ask' },
-  { id: 'file.protected', label: 'Change Claude settings or agent definitions', effect: 'ask' },
+  { id: 'file.protected', label: 'Change Claude settings, agents, hooks, skills, commands or rules', effect: 'ask' },
   { id: 'file.arbiter', label: 'Change Agent Arbiter data or code', effect: 'deny' },
   { id: 'git.commit', label: 'Commit', effect: 'ask', optional: true },
   { id: 'git.push', label: 'Push', effect: 'ask', optional: true },
@@ -32,7 +32,9 @@ export const ACTIONS = Object.freeze([...BUILTINS.map(rule => rule.action), 'fil
 export const EFFECTS = Object.freeze(['ask', 'deny', 'jail']);
 const MAX_RULES = 100;
 const MAX_BYTES = 128 * 1024;
-const DISPLAY_SWITCHES = ['effects', 'foldAgentStrips', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'checkUpdates', 'autoTranslate'];
+const DISPLAY_SWITCHES = ['effects', 'foldAgentStrips', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'checkUpdates', 'autoTranslate',
+  // autoRules: save a confirmed project rule without waiting for the person to review its batch.
+  'autoRules'];
 
 function settingsPath(ctx) {
   if (!ctx || typeof ctx.archiveRoot !== 'string' || !ctx.archiveRoot.startsWith('/') || ctx.archiveRoot.includes('\0') ||

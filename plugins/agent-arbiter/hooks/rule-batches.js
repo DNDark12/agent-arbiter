@@ -3,7 +3,8 @@ import { emit, readProject, withProjectEvents } from './events.js';
 import { reduceReviews } from './judge.js';
 import { loadProjectSettings } from './project-rules.js';
 import { redact } from './privacy.js';
-import { activeRuleCatalogs, publishRuleSelections, safeRuleText, withRuleLock } from './rule-files.js';
+import { t } from './i18n.js';
+import { activeRuleCatalogs, publishRuleSelections, ruleCatalogs, ruleLocations, safeRuleText, withRuleLock } from './rule-files.js';
 
 const THRESHOLD = { high: 1, medium: 2, low: 3 };
 const CLAIM_MS = 55000;
@@ -99,6 +100,7 @@ export async function classifyReview($, ctx, reviewId) {
     throw error;
   }
   if (batch) {
+    await autoApproveRules($, ctx).catch(() => 0);
     try { $.ui.invalidate('ui.render'); } catch { /* The next render reads the new batch. */ }
     // A finding may become eligible while the model is answering this claim.
     const later = await classifyReview($, ctx, reviewId).catch(() => null);
@@ -166,6 +168,8 @@ function classifyState(events, projectId) {
 export async function pendingRuleBatches($, ctx, events) {
   const { global, project } = await activeRuleCatalogs($, ctx);
   const active = new Map([...project.rules, ...global.rules].map(rule => [rule.id, rule.scope]));
+  // A rule the person took back is proposed again only when it recurs after that.
+  const removedAt = new Map((project.removed ?? []).map(entry => [entry.id, entry.at]));
   const { reviews, batches, closed, intents } = classifyState(events, ctx.projectId);
   const sightings = new Map(), pending = [];
   // Compute evidence only up to each turn, so delayed evidence can't inflate a
@@ -178,10 +182,12 @@ export async function pendingRuleBatches($, ctx, events) {
       const finding = review.findings[item.index];
       if ((active.has(item.id) && !(item.upgrade && active.get(item.id) === 'project')) ||
           !eligible(finding ?? {})) continue;
+      const takenBack = batch.occurredAt <= (removedAt.get(item.id) ?? -1);
       const seen = sightings.get(item.id) ?? new Set();
       seen.add(batch.data.key); sightings.set(item.id, seen);
-      if (seen.size >= (THRESHOLD[item.severity] ?? THRESHOLD.low) && !items.has(item.id)) {
-        items.set(item.id, { ...item, count: seen.size, claim: finding.claim, evidence: finding.evidence });
+      if (seen.size >= (THRESHOLD[item.severity] ?? THRESHOLD.low) && !items.has(item.id) && !takenBack) {
+        items.set(item.id, { ...item, count: seen.size, claim: finding.claim, evidence: finding.evidence,
+          ...(finding.state === 'confirmed' && { confirmed: true }) });
       }
     }
     const decision = closed.get(batch.id), intent = intents.get(batch.id);
@@ -204,6 +210,29 @@ export async function pendingRuleBatches($, ctx, events) {
     const proposal = { ...batch, items };
     byTurn.set(batch.key, proposal);
     return [proposal];
+  });
+}
+
+// The person's switch: save the waiting project rules whose finding is confirmed. A rule
+// for every project, one the person has decided on, edited out or taken back, and any
+// rule that would change a file in the repository still wait for them.
+export async function autoApproveRules($, ctx) {
+  if (ctx.authError || (await loadProjectSettings($, ctx)).autoRules !== true) return 0;
+  return withRuleLock($, ctx, async () => {
+    const settings = await loadProjectSettings($, ctx);
+    if (settings.autoRules !== true || settings.mode === 'off' || (await ruleLocations($, ctx)).repo) return 0;
+    const { events } = await readProject($, ctx), { project, global } = await ruleCatalogs($, ctx);
+    const decided = new Set([...project.rules, ...global.rules, ...(project.removed ?? [])].map(rule => rule.id));
+    for (const decision of classifyState(events, ctx.projectId).closed.values()) {
+      for (const id of decision.considered ?? (decision.approved ?? []).map(rule => rule.id)) decided.add(id);
+    }
+    const rules = (await pendingRuleBatches($, ctx, events)).filter(batch => !batch.selected).flatMap(batch => batch.items)
+      .filter(item => item.confirmed && item.scope === 'project' && !item.upgrade && !decided.has(item.id) && safeRuleText(item.text, 'project'));
+    if (!rules.length) return 0;
+    const count = await publishRuleSelections($, ctx, rules.map(item => ({ ...item, auto: true })), async () => {});
+    // Standing guidance changed without a press: say so, and let an open panel redraw.
+    if (count) try { $.ui.toast(t('toast.autoRules', { count })); $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
+    return count;
   });
 }
 

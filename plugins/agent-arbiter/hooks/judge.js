@@ -16,7 +16,7 @@ import { redact, maskText, SECRET_FILE } from './privacy.js';
 import { loadProjectSettings } from './project-rules.js';
 import { citizenSummary, disciplineState, runRecord } from './discipline.js';
 import { roleOf, effectiveRole, briefProfile } from './roles.js';
-import { canClassifyReview, classifyReview } from './rule-batches.js';
+import { autoApproveRules, canClassifyReview, classifyReview } from './rule-batches.js';
 import { mainCitizen } from './citizens.js';
 
 // The default; a project may choose another in its settings (judgeModel).
@@ -396,6 +396,7 @@ export async function decideFinding($, ctx, reviews, ref, decision, source) {
     });
   });
   if (id && needsClassification) void classifyReview($,ctx,finding.review.id).catch(() => {});
+  else if (id && decision === 'confirmed') void autoApproveRules($,ctx).catch(() => {});
   return id;
 }
 

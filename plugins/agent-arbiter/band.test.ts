@@ -167,6 +167,8 @@ test('the open list releases a detainee in place, after the person says so once 
 
 test('the time beside a working agent counts in the band without a hook running', async ($, on) => {
   world(on)
+  const opened: string[] = []
+  on('ui.open', (_$, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
   on('agent.spawn', () => ({ agentId: 'clock-child', model: 'sonnet' }))
   await $.agent.spawn({ tool_use_id: 'clock-spawn', prompt: 'Read the fixture.', description: 'Read the fixture.',
     subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false })
@@ -175,12 +177,17 @@ test('the time beside a working agent counts in the band without a hook running'
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   await band.key({ in: 'band-toggle-agents', key: 'return' })
   expect(await band.find({ key: 'strip:clock-child' })).toBeDefined()
+  expect((await band.find({ key: 'strip-stats:clock-child' }))?.props.width)
+    .toBe((await band.find({ key: 'actions' }))?.props.width)
   const time = async () => (await band.find({ in: 'strip-time:clock-child', type: 'Text' }))?.text ?? ''
   const before = await time()
-  expect(before).toMatch(/call\(s\) · \d+s$/)
+  expect(before).toMatch(/^\d+s$/)
   await new Promise(resolve => setTimeout(resolve, 2100))
   await band.advance(2000)
   const after = await time(), seconds = (text: string) => Number(/(\d+)s$/.exec(text)?.[1])
   expect(seconds(after) - seconds(before)).toBeGreaterThan(1)
+  await band.resize({ in: 'strip:clock-child', columns: 42, rows: 1 })
+  await band.pointer({ in: 'strip:clock-child', type: 'up', button: 'left', x: 36, y: 0 })
+  expect(opened).toEqual(['arbiter-rules'])
   await band.unmount()
 })

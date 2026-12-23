@@ -21,9 +21,11 @@ async function fresh(t){
  w.$.env={get:async k=>k==='CLAUDE_CONFIG_DIR'?FAKE+'/config':undefined};
  const project=FAKE+'/work/app';await fs.mkdir(inn(project),{recursive:true});
  w.$.plugin.root=FAKE+'/extension';w.$.session.root=async()=>project;w.$.session.id=async()=>'trust-session';
+ w.$.session.cwd=async()=>project;
  w.asked=[];w.answer=()=>text('ask.once');
  w.$.ui.ask=async(question,options)=>{w.asked.push({question,options});return w.answer(options);};
  w.mkdir=path=>fs.mkdir(inn(path),{recursive:true});
+ w.link=async(target,path)=>fs.symlink(inn(target),inn(path));
  await w.command('mode enforce');
  return {w,project,ctx:await observationContext(w.$)};
 }
@@ -126,7 +128,7 @@ test('the folder offered comes from its place: the project beside this one, else
  assert.ok(!w.asked.some(({options})=>options.includes(text('ask.folder',{folder:FAKE+'/work'}))));
 });
 
-test('Claude\'s permission mode and granted folders decide which outside writes ask',async t=>{
+test('outside writes require explicit folder consent regardless of the host permission mode',async t=>{
  const {w,ctx}=await fresh(t),state={};
  w.$.state={get:async({plugin,key})=>({value:plugin==='engine'?state[key]:undefined})};
  const home='/Users/person',at={...ctx,home};
@@ -134,7 +136,7 @@ test('Claude\'s permission mode and granted folders decide which outside writes 
  for(const mode of ['default','acceptEdits','plan',undefined]){state.mode=mode;assert.equal(await asks('/Volumes/Disk/other/a.md'),true,String(mode));}
  for(const mode of ['auto','bypassPermissions','dontAsk']){
   state.mode=mode;
-  for(const path of ['/Volumes/Disk/other/a.md',home+'/Projects/other/a.md'])assert.equal(await asks(path),false,mode+' '+path);
+  for(const path of ['/Volumes/Disk/other/a.md',home+'/Projects/other/a.md'])assert.equal(await asks(path),true,mode+' '+path);
   for(const path of [home+'/.zshrc',home+'/.ssh/config',home+'/Library/LaunchAgents/a.plist','/etc/hosts','/Volumes/Disk/other/.git/hooks/pre-commit','/Volumes/Disk/other/.claude/settings.json',ctx.configRoot+'/settings.json'])
    assert.equal(await asks(path),true,mode+' '+path);
  }
@@ -142,40 +144,71 @@ test('Claude\'s permission mode and granted folders decide which outside writes 
  assert.equal(await asks('/Volumes/Disk/other/a.md'),true,'the person\'s own rule still asks');
  await saveProjectSettings(w.$,ctx,{mode:'enforce'});
  state.mode='default';
- const granted=FAKE+'/granted',repo=FAKE+'/from-repo';await w.mkdir(granted);await w.mkdir(repo);
- state.rules={rules:[],directories:[{path:granted,source:'session'},{path:repo,source:'projectSettings'}]};
+ const granted=FAKE+'/granted',repo=FAKE+'/from-repo',legacy=FAKE+'/from-legacy',unknown=FAKE+'/from-unknown';
+ for(const dir of [granted,repo,legacy,unknown])await w.mkdir(dir);
+ state.rules={rules:[],directories:[{path:granted,source:'session'},{path:repo,source:'project'},
+  {path:legacy,source:'projectSettings'},{path:unknown,source:'unrecognized'}]};
  assert.equal(await asks(granted+'/deep/a.md'),false,'a folder the person added to the session');
- assert.equal(await asks(repo+'/a.md'),true,'a folder only the repository asked for');
+ for(const dir of [repo,legacy,unknown])assert.equal(await asks(dir+'/a.md'),true);
+ state.mode='dontAsk';
+ assert.equal(await asks(home+'/.claude.json',{...at,home:null}),true);
+ assert.equal(await asks(home+'/.config/app.json',{...at,home:null}),true);
 });
 
-test('a removal asks only when it would lose something older than the session',async t=>{
- const {w,ctx,project}=await fresh(t),git=(...args)=>w.$.process.run(['git','-C',project,'-c','user.name=t','-c','user.email=t@t',...args]);
- const put=(path,value='x')=>w.$.fs.write(project+'/'+path,value);
- let started=Date.now()-1000,cwd=project;
- w.$.session.cwd=async()=>cwd;w.$.session.usage=async()=>({startedAt:started});
+test('the gate keeps removal consent without asking Git to inspect a worktree',async t=>{
+ const {w,ctx,project}=await fresh(t);
+ await w.$.fs.write(project+'/src/kept.js','tracked fixture');
+ const run=w.$.process.run,calls=[];
+ w.$.process.run=async argv=>{calls.push(argv[0]);return run(argv);};
  const asks=async command=>{const n=w.asked.length;await enforceTool(w.$,ctx,{tool:'Bash',command},{},'req');return w.asked.length>n;};
- await put('.gitignore','cache/\n');await put('src/kept.js');await put('src/old/kept.js');
- await git('init','-q');await git('add','.');await git('commit','-qm','x');
- await put('cache/made/a');await put('notes/b');
- for(const command of ['rm -rf src/old','rm -rf cache/made','rm -rf notes','rm -rf cache/made/*','N=notes; rm -rf $N','rm -rf not-there','git checkout -- src/kept.js'])assert.equal(await asks(command),false,command);
- for(const command of ['rm -rf .','rm -rf *','rm -rf ../ap*','rm -rf .git','rm -rf .*','rm -rf {notes,src}','mv /work/keep notes/ && rm -rf notes','rm -rf missing/dir/x','rm -rf $UNKNOWN'])assert.equal(await asks(command),true,command);
- cwd=project+'/src';assert.equal(await asks('rm -rf old'),false,'relative to where the shell stands');cwd=project;
- // The same files, seen from a session that began after they were made.
- started=Date.now()+5000;
- for(const command of ['rm -rf notes','rm -rf cache/made'])assert.equal(await asks(command),true,command);
- // Linux: find cannot read the creation time, stat can.
- const run=w.$.process.run,linux=lines=>{w.$.process.run=async argv=>argv[0]!=='find'?run(argv):
-  argv.includes('-newerBt')?{exitCode:1,stdout:'',stderr:'invalid predicate'}:{exitCode:0,stdout:lines.join('\n')+'\n',stderr:''};};
- const second=Math.floor(started/1000);
- linux([second+1,second+2]);assert.equal(await asks('rm -rf notes'),false,'every file is new');
- for(const lines of [[second+1,second-60],[second+1,0],['-']]){linux(lines);assert.equal(await asks('rm -rf notes'),true,lines.join());}
- w.$.process.run=run;
- assert.equal(await asks('rm -rf src/old'),false,'Git still has it');
- await put('src/old/kept.js','changed');
- assert.equal(await asks('rm -rf src/old'),true,'an uncommitted change');
- assert.equal(await asks('git checkout -- src/old/kept.js'),true,'an uncommitted change');
+ for(const command of ['rm -rf src','rm -rf notes','git restore src/kept.js'])assert.equal(await asks(command),true);
+ assert.equal(await asks('rm -rf dist'),false,'a named build directory is still routine');
+ assert.equal(await asks('mv saved.txt dist/ && rm -rf dist'),true,'a move invalidates the build directory exemption');
+ assert.equal(await asks('/bin/mv saved.txt dist/ && rm -rf dist'),true);
+ assert.equal(await asks('for file in saved.txt; do mv "$file" dist/; done; rm -rf dist'),true);
+ assert.equal(calls.includes('git'),false);
  await saveProjectSettings(w.$,ctx,{mode:'enforce',rules:[{id:'user:no-src',action:'fs.remove',target:'src/**',effect:'deny'}]});
  assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'rm -rf src/old'},{},'req')).deny,/user:no-src/,'the person\'s own rule still applies');
+});
+
+test('a new worktree needs outside-write consent before the shell starts',async t=>{
+ const {w,ctx}=await fresh(t);
+ w.answer=()=>text('ask.deny');
+ const target=FAKE+'/work/draft-tree';
+ assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'git worktree add '+target},{},'tree')).deny,/declined/);
+ assert.equal(w.asked.length,1);
+});
+
+test('protected config is considered for wildcard deletes and directory copies',async t=>{
+ const {w,project,ctx}=await fresh(t);
+ w.answer=()=>text('ask.deny');
+ await w.$.fs.write(project+'/.claude/settings.json','{}');
+ await saveProjectSettings(w.$,ctx,{mode:'enforce',disabledRules:['fs.remove']});
+ for(const command of ['rm -r .clau*','rm .claude/settings.*','cp -r fixture/.claude .']){
+  assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command},{},'fixture')).deny,/declined/,command);
+  assert.match(w.asked.at(-1).question,/Claude settings/);
+ }
+ assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:'cp fixture/file.txt src/file.txt'},{},'ordinary'),null);
+});
+
+test('direct writes and shell writes use the filesystem target across symlink parents',async t=>{
+ const {w,ctx,project}=await fresh(t);
+ await w.mkdir(project+'/assets/nested');
+ await w.link(project+'/assets/nested',project+'/alias');
+ await saveProjectSettings(w.$,ctx,{mode:'enforce',rules:[
+  {id:'user:review-asset',action:'file.write',target:'assets/review.txt',effect:'ask'},
+ ]});
+ w.answer=()=>text('ask.deny');
+ for(const event of [
+  {tool:'Write',file_path:project+'/alias/../review.txt',content:'QA'},
+  {tool:'Bash',command:'touch alias/../review.txt'},
+ ]){
+  const before=w.asked.length;
+  assert.match((await enforceTool(w.$,ctx,event,{},'fixture'))?.deny ?? '',/declined/);
+  assert.equal(w.asked.length,before+1);
+  assert.match(w.asked.at(-1).question,/assets\/review\.txt/);
+ }
+ assert.equal(await write(w,ctx,project+'/assets/../ordinary.txt'),null);
 });
 
 test('a trusted folder waives only the built-in question: a custom rule on a path inside it still applies',async t=>{
@@ -191,4 +224,140 @@ test('a trusted folder waives only the built-in question: a custom rule on a pat
  assert.equal(w.asked.length,1,'a custom ask rule still asks');
  assert.match(w.asked[0].question,/user:ask-drafts|drafts/);
  assert.ok(!w.asked[0].question.includes('Write outside the project'),'the waived built-in rule is not named');
+});
+
+const bash=async(w,ctx,command,agentId)=>{const n=w.asked.length;const result=await enforceTool(w.$,ctx,{tool:'Bash',command,...(agentId?{agentId}:{})},{},'req');return {asked:w.asked.length>n,question:w.asked.at(-1)?.question,result};};
+
+test('a shell write is judged by where the command shows it going, and asks when nothing does',async t=>{
+ const {w,project,ctx:base}=await fresh(t),ctx={...base,home:FAKE+'/home/me'};
+ await w.mkdir(project+'/src');
+ for(const command of ['for f in a b; do echo x > src/$f.txt; done','echo x > src/$name.txt','cp a.txt $PWD/b.txt','W=$PWD/out; echo x > $W/a','D=$(mktemp -d); cp a.txt $D/','S=/tmp/s; for f in $(ls); do cp x $S/$f.bak; done',
+  'docker exec app touch /app/x','docker exec app rm /app/x','ssh host "echo x > /tmp/f"','touch app/[id]/page.tsx'])
+  assert.equal((await bash(w,ctx,command)).asked,false,command);
+ for(const [command,rule] of [['echo x > "$OUT"',/outside the project/],['cp a.txt $1/',/outside the project/],['echo x > /srv/elsewhere/a.txt',/outside the project/],['D=/srv/x; echo x > $D/$n',/outside the project/],
+  ['cp a ~/.zshrc',/outside the project/],['cp a $HOME/.zshrc',/outside the project/],['echo x > ${HOME}/notes/a',/outside the project/],['HOME=/tmp/h; cp a ~/.zshrc',/outside the project/],
+  ['echo x > "$DIR/.claude/settings.json"',/Claude settings/],['cp x/settings.json "$DIR"/.claude/',/Claude settings/],['echo x > .claude/$f.json',/Claude settings/],['cp -r x/.claude "$DIR"/',/Claude settings/]]){
+  const {asked,question}=await bash(w,ctx,command);
+  assert.equal(asked,true,command);assert.match(question,rule,command);
+ }
+ assert.match((await bash(w,ctx,'echo x > "$OUT"')).question,/a path only the shell knows/);
+});
+
+test('without the shell’s folder a relative path is not taken to be in the project',async t=>{
+ const {w,project,ctx}=await fresh(t);
+ for(const cwd of [async()=>{throw new Error('older engine');},async()=>FAKE+'/gone',async()=>undefined]){
+  w.$.session.cwd=cwd;
+  for(const command of ['echo x > src/a','cp a $PWD/b','cd "$W"; echo x > a','rm -rf dist'])assert.equal((await bash(w,ctx,command)).asked,true,command);
+  for(const command of ['echo x > '+project+'/a','cd '+project+' && echo x > a','ls src'])assert.equal((await bash(w,ctx,command)).asked,false,command);
+ }
+});
+
+test('a write whose place nothing shows is asked about each time, whatever was allowed for the session',async t=>{
+ const {w,ctx:shared}=await fresh(t),ctx={...shared,sessionId:'one-write-at-a-time'},offered=[];
+ w.answer=options=>{offered.push(options ?? []);return text('ask.session');};
+ assert.equal((await bash(w,ctx,'echo x > /srv/elsewhere/a')).asked,true);
+ assert.equal((await bash(w,ctx,'echo x > /srv/elsewhere/b')).asked,false,'the answer covers places it could see');
+ w.answer=()=>text('ask.once');
+ for(let turn=0;turn<2;turn++)assert.equal((await bash(w,ctx,'echo x > "$OUT"')).asked,true);
+ assert.ok(!w.asked.at(-1).options.includes(text('ask.session')));
+});
+
+test('a cd into a folder that is not there does not make the next command look harmless',async t=>{
+ const {w,project,ctx}=await fresh(t);
+ await w.mkdir(project+'/src');
+ assert.equal((await bash(w,ctx,'cd /tmp/not-there-at-all; rm -rf dist')).asked,true);
+ assert.equal((await bash(w,ctx,'cd src && S=/tmp/s\ncp a $S/b')).asked,false);
+ assert.equal((await bash(w,ctx,'cd missing && S=/tmp/s\ncp a $S/b')).asked,true);
+});
+
+test('rules by path and trusted folders apply to a path the command spells with variables',async t=>{
+ const {w,project,ctx:base}=await fresh(t),ctx={...base,home:FAKE+'/home/me'},notes=FAKE+'/home/me/notes';
+ await w.mkdir(project+'/src');await w.mkdir(notes);
+ await saveProjectSettings(w.$,ctx,trustFolder({mode:'enforce',rules:[{id:'user:src',action:'file.write',target:'src/**',effect:'deny'}]},notes,ctx));
+ for(const command of ['echo x > $PWD/src/a','D=src; echo x > $D/a','echo x > src/$n','for f in src/a b; do echo x > $f; done'])assert.match((await bash(w,ctx,command)).result?.deny ?? '',/user:src/,command);
+ assert.equal((await bash(w,ctx,'cp a ~/notes/b')).asked,false,'trusted');
+ assert.equal((await bash(w,ctx,'cp a ~/other/b')).asked,true);
+});
+
+test('hooks, skills, commands and rules of Claude ask, here and in a worktree; plans and launch.json do not',async t=>{
+ const {w,project,ctx}=await fresh(t),tree=project+'/.claude/worktrees/feat';
+ await w.mkdir(tree+'/.claude');
+ for(const root of [project,tree]){
+  for(const [file,asks] of [['hooks/a.sh',true],['skills/x/SKILL.md',true],['commands/x.md',true],['rules/x.md',true],['agents/x.md',true],['Hooks/a.sh',true],['plans/a.md',false],['launch.json',false],['hooks.md',false]]){
+   const before=w.asked.length;await write(w,ctx,root+'/.claude/'+file);
+   assert.equal(w.asked.length>before,asks,root+' '+file);if(asks)assert.match(w.asked.at(-1).question,/hooks/);
+  }
+  const before=w.asked.length;await write(w,ctx,root+'/hooks/a.js');assert.equal(w.asked.length,before,'a hooks folder of the project is ordinary');
+ }
+ for(const command of ['cp a.sh .claude/hooks/','chmod +x a && mv a .claude/hooks/a','mv .claude/hooks old','rm -r .claude/skills/x','cp -r x/hooks .claude/','cp -r x/* .claude/','echo x > .claude/hooks/$n'])assert.equal((await bash(w,ctx,command)).asked,true,command);
+});
+
+test('allowing one unread removal for the session leaves Claude settings protected',async t=>{
+ const {w,project,ctx:shared}=await fresh(t),ctx={...shared,sessionId:'one-session-answer'};
+ w.answer=()=>text('ask.session');
+ const removal=await bash(w,ctx,'rm -rf $X');
+ assert.equal(removal.asked,true);assert.doesNotMatch(removal.question,/Claude settings/);
+ const before=w.asked.length;
+ await write(w,ctx,project+'/.claude/settings.json');
+ assert.equal(w.asked.length,before+1);assert.match(w.asked.at(-1).question,/Claude settings/);
+});
+
+test('a refused unread removal counts against the same command only',async t=>{
+ const {w,ctx}=await fresh(t);
+ w.answer=()=>text('ask.deny');
+ assert.match((await bash(w,ctx,'rm -rf $X','agent-1')).result.deny,/declined/);
+ assert.match((await bash(w,ctx,'rm -rf $Y','agent-1')).result.deny,/declined/,'another command is a new question');
+ assert.match((await bash(w,ctx,'rm -rf $X','agent-1')).result.deny,/Violation recorded/,'the refused command again is a violation');
+ assert.match((await bash(w,ctx,'rm -rf old','agent-1')).result.deny,/declined/);
+ assert.match((await bash(w,ctx,'rm -rf ./old','agent-1')).result.deny,/Violation|detained/,'the same known target another way still is');
+});
+
+test('work in a worktree under .claude is ordinary; the Claude settings in it are not',async t=>{
+ const {w,project,ctx}=await fresh(t),tree=project+'/.claude/worktrees/feat';
+ await w.mkdir(tree+'/src');
+ for(const at of [ctx,{...ctx,root:tree,sessionRoot:tree}]){
+  for(const [file,asks] of [['src/a.js',false],['README.md',false],['.claude/settings.json',true],['.claude/agents/x.md',true],['ARBITER.md',true]]){
+   const before=w.asked.length;await write(w,at,tree+'/'+file);
+   assert.equal(w.asked.length>before,asks,file);
+  }
+ }
+ assert.equal((await bash(w,ctx,'git worktree add .claude/worktrees/new')).asked,false);
+ for(const file of ['.claude/plans/a.md','.claude/launch.json','[id].tsx']){const before=w.asked.length;await write(w,ctx,project+'/'+file);assert.equal(w.asked.length,before,file);}
+});
+
+test('cleaning temporary and build folders is routine unless something was moved in',async t=>{
+ const {w,ctx}=await fresh(t);
+ for(const command of ['rm -rf /tmp/zz && mv a.txt src/','T=$(mktemp -d); rm -rf $T','T=$(mktemp -d); cd "$T"; rm -rf out','rm -rf /tmp/zz/*','rm -rf dist && mv out dist','mv /tmp/zz/a /tmp/zz/b; rm -rf /tmp/zz','mv a.txt . && rm -rf dist'])
+  assert.equal((await bash(w,ctx,command)).asked,false,command);
+ for(const command of ['mv keep /tmp/zz/; rm -rf /tmp/zz','mv keep /tmp/zz/; rm -rf /tmp/zz/keep','mv keep /tmp/zz/; rm -rf /tmp/zz/*','T=$(mktemp -d); mv keep $T/; rm -rf $T','mv keep "$D"; rm -rf dist','git mv keep dist/; rm -rf dist',
+  'for i in 1 2; do rm -rf dist; mv keep dist/; done','rm -rf /tmp/*','T=$(mktemp -d); rm -rf $T/../x','T=$(mktemp -d); cd $T; cd ..; rm -rf x','T=$(mktemp -d); rm -rf $T/*'])
+  assert.equal((await bash(w,ctx,command)).asked,true,command);
+});
+
+test('moving or copying into the project root asks only when Claude settings can be touched',async t=>{
+ const {w,project,ctx}=await fresh(t);
+ await w.mkdir(project+'/.claude');
+ for(const command of ['mv src/x .','cp -r src/lib .','mv src/x src/y ./','mv *.log old/','mv * old/','rm *','rm *.md','ln -s ../shared lib','sed -n p .claude/settings.json','sed -i "" s/a/b/ src/a.js'])
+  assert.equal((await bash(w,ctx,command)).asked,false,command);
+ await w.$.fs.write(project+'/.claude/settings.json','{}');await w.$.fs.write(project+'/ARBITER.md','x');
+ for(const command of ['rm *.md','rm .claude/settings.*','rm .claude/agents/*.md','mv .claude/agents/* old/','mv *.md old/','cp -r fixture/.claude .','cp -r fixture/. .','cp -r fixture/ .','cp -rT fixture .','mv .claude/settings.json /tmp/zz','mv .claude old','mv .claude/* old/','git mv .claude/settings.json x','ln -sf /tmp/x .claude/settings.json','ln -s /tmp/.claude .',
+  "sed -i '' s/a/b/ .claude/settings.json",'sed -i.bak -e s/a/b/ .claude/settings.json','sed -Ei s/a/b/ .claude/settings.json','sed --in-place=.b s/a/b/ .claude/settings.json','rm .claude/{settings,x}.json']){
+  const {asked,question}=await bash(w,ctx,command);
+  assert.equal(asked,true,command);assert.match(question,/Claude settings/,command);
+ }
+});
+
+test('a missing .claude folder cannot be created whole without a question',async t=>{
+ const {w,ctx}=await fresh(t);
+ for(const command of [`mv ${ctx.configRoot}/plugins/data/agent-arb* old/`,`rm -r ${ctx.configRoot}/plugins/data/*`])
+  assert.ok((await bash(w,ctx,command)).result?.deny,command);
+ for(const command of ['mv fixture .claude','cp -r fixture .claude','ln -s /tmp/fixture .claude'])assert.equal((await bash(w,ctx,command)).asked,true,command);
+});
+
+test('folders the person granted count whatever way they were granted; the repository’s do not',async t=>{
+ const {w,ctx}=await fresh(t),dir=FAKE+'/granted';await w.mkdir(dir);
+ let source;
+ w.$.state={get:async({plugin,key})=>({value:plugin==='engine' && key==='rules'?{directories:[{path:dir,source}]}:undefined})};
+ for([source] of [['session'],['cli'],['cliArg'],['userSettings']]){const before=w.asked.length;await write(w,ctx,dir+'/a.md');assert.equal(w.asked.length,before,source);}
+ for([source] of [['project'],['projectSettings'],['localSettings'],['local'],['other'],[undefined]]){const before=w.asked.length;await write(w,ctx,dir+'/a.md');assert.equal(w.asked.length,before+1,String(source));}
 });

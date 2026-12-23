@@ -12,8 +12,8 @@ import { progressGraph, progressItems, progressTitle } from './progress-view.js'
 import { readProjectShared, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
 import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
-import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview} from './rule-batches.js';
-import {ruleCatalogs,ruleLocations,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
+import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,autoApproveRules} from './rule-batches.js';
+import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
@@ -522,11 +522,12 @@ async function lessonsView($,h,ctx,state,settings,data){
     }):[h.Text({dimColor:true,children:t(library?'cmd.libraryNone':'pane.lessonsNone')})]),...controls,
   ]});
 }
-async function ruleBatchesView($,h,ctx,state,data){
+async function ruleBatchesView($,h,ctx,state,data,settings){
   const [batches,locations,catalogs,unapproved]=await Promise.all([
     pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),pendingRuleLines($,ctx),
   ]);
   const {visible,controls}=paged($,h,state,'rule-batches',batches.filter(batch=>inScope(ctx,state,batch)));
+  const automatic=paged($,h,state,'auto-rules',catalogs.project.rules.filter(rule=>rule.auto).reverse());
   return h.Box({flexDirection:'column',gap:1,children:[
     ...(unapproved?[h.Box({key:'rule-lines',flexDirection:'column',children:[
       h.Text({children:t('pane.ruleLinesHint',{count:unapproved.lines.length})}),
@@ -541,6 +542,18 @@ async function ruleBatchesView($,h,ctx,state,data){
           batch.selected.find(rule=>rule.id===item.id)?.scope ?? 'skip':item.scope])),
       })}),
     ]})):[h.Text({dimColor:true,children:t('pane.ruleBatchesNone')})]),...controls,
+    ...(settings.autoRules===true?[h.Text({dimColor:true,children:t(locations.repo?'pane.autoRulesRepo':'pane.autoRulesOn')})]:[]),
+    ...(automatic.visible.length?[h.Text({bold:true,children:t('pane.autoRulesTitle')}),
+      ...automatic.visible.map(rule=>h.Box({key:'auto-rule:'+rule.id,flexDirection:'column',children:[
+        h.Text({children:rule.text}),
+        h.Box({flexDirection:'row',flexWrap:'wrap',alignItems:'center',columnGap:1,children:[
+          h.Text({dimColor:true,children:t('pane.autoRuleRow',{time:localTime(rule.activeAt)})}),
+          h.Button({key:'remove-auto-rule:'+rule.id,label:t('pane.autoRuleRemove'),onPress:()=>runAction($,ctx,async current=>{
+            if(!await removeAutoRule($,current,rule.id))throw new Error(t('settings.changed'));
+            return t('pane.autoRuleRemoved');
+          })}),
+        ]}),
+      ]})),...automatic.controls]:[]),
     h.Text({children:t('pane.ruleCatalogCounts',{project:catalogs.project.rules.length,global:catalogs.global.rules.length})}),
     ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[]),
     ...(locations.repo?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
@@ -749,7 +762,7 @@ async function citizensView($,h,ctx,state,settings){
   const data=await dataset($,ctx,state);
   const section=state.agentSection;
   const body=section==='lessons'?await lessonsView($,h,ctx,state,settings,data):section==='reviews'?reviewsView($,h,ctx,state,settings,data):
-    section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data):await scoresView($,h,ctx,state,settings,data);
+    section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data,settings):await scoresView($,h,ctx,state,settings,data);
   const tabs=sectionTabs(h,state.surface,{key:'agent-sections',prefix:'agent-section-',parent:t('pane.tab.citizens'),selected:section,
     sections:AGENT_SECTIONS.map(value=>[value,t('settings.section.'+value)]),
     onSelect:value=>change($,state,{agentSection:value,detail:null,message:''})});
@@ -780,6 +793,13 @@ async function settingsView($,h,ctx,state,settings){
       ...(settings.hardened?[h.Text({children:t('settings.hardened')})]:[]),
       toggle('toggle-judge',t('pane.judge'),settings.judge,()=>mutate($,ctx,latest=>({...latest,judge:!latest.judge}))),
       h.Select({key:'judge-model',label:t('settings.judgeModel'),value:settings.judgeModel ?? 'haiku',options:JUDGE_MODELS.map(value=>({value,label:t('settings.judgeModel.'+value)})),onSelect:value=>mutate($,ctx,latest=>({...latest,judgeModel:value}))}),
+      toggle('toggle-auto-rules',t('settings.autoRules'),settings.autoRules===true,()=>runAction($,ctx,async()=>{
+        const saved=await updateProjectSettings($,ctx,latest=>({...latest,autoRules:latest.autoRules!==true}));
+        if(!saved.autoRules)return;
+        const count=await autoApproveRules($,ctx);
+        if(count)return t('pane.ruleBatchSaved',{count});
+      })),
+      h.Text({dimColor:true,children:t('settings.autoRulesHint')}),
       toggle('toggle-lessons',t('pane.lessons'),settings.lessons,()=>mutate($,ctx,latest=>({...latest,lessons:!latest.lessons}))),
       toggle('toggle-experiment',t('settings.experiment'),settings.lessonExperiment,()=>mutate($,ctx,latest=>({...latest,lessonExperiment:!latest.lessonExperiment}))),
       ...(currentLanguage()==='vi'?[toggle('settings-auto-translate',t('settings.autoTranslate'),settings.autoTranslate,

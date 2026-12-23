@@ -150,11 +150,15 @@ function pixelStream(fill, start, end, moving, now) {
   return `<defs>${definitions.join('')}</defs>${style}<g clip-path="url(#filled)">${layers}</g>`;
 }
 
-export function pillTrackSvg({ label, color, value = 0, max = null, width = 240, moving = true }) {
+export function pillTrackSvg({ label, color, value = 0, max = null, width = 240, left = 0, moving = true }) {
   const fill = paint(color), pill = label ? pillWidth(label) : 0, mid = PILL_HEIGHT / 2;
   const pillShape = `<rect width="${pill}" height="${PILL_HEIGHT}" rx="${mid}" fill="${fill}"/>`;
   const pillText = x => `<text x="${x + pill / 2}" y="${mid + 4}" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11.5" font-weight="650" fill="#1B1B1B" style="font-variant-numeric: tabular-nums">${escapeText(label)}</text>`;
-  const svg = (w, body) => ({ width: w, height: PILL_HEIGHT, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${PILL_HEIGHT}" viewBox="0 0 ${w} ${PILL_HEIGHT}"><style>:root{color-scheme:light dark}.track-tick{fill:#CED7E5}@media(prefers-color-scheme:light){.track-tick{fill:#384152}}</style>${body}</svg>` });
+  const svg = (w, body) => {
+    const width = left + w;
+    const artwork = left ? `<g transform="translate(${left} 0)">${body}</g>` : body;
+    return { width, height: PILL_HEIGHT, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${PILL_HEIGHT}" viewBox="0 0 ${width} ${PILL_HEIGHT}"><style>:root{color-scheme:light dark}.track-tick{fill:#CED7E5}@media(prefers-color-scheme:light){.track-tick{fill:#384152}}</style>${artwork}</svg>` };
+  };
   if (!Number.isFinite(max) || max <= 0) return svg(pill, pillShape + pillText(0));
   const track = Math.max(pill + 24, Math.round(width));
   const free = track - pill, share = fraction({ value, max });
@@ -262,11 +266,11 @@ export function agentTreeGutterSvg({ parents = [], nextSibling = false, hasChild
 // One subagent as a thin strip under the band's bar: tinted by how its run
 // stands, a twinkle while it works. Its words are native text over the picture,
 // so the picture, and its animation, stays the same until the run's state changes.
-export const STRIP_HEIGHT = 16;
+export const STRIP_HEIGHT = 20;
 export const MIN_STRIP_WIDTH = 80;
 // Room around a strip inside its picture, so strips stand apart from each other.
-const STRIP_PAD = 4;
-export function agentStripSvg({ state = 'running', width = 300, effects = true }) {
+const STRIP_PAD = 2;
+export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true }) {
   const color = paint(RUN_COLORS[state] ?? RUN_COLORS.done), w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
   const height = STRIP_HEIGHT + STRIP_PAD * 2, mid = height / 2, moving = effects && state === 'running';
   // The twinkle stays clear of the time at the right.
@@ -274,12 +278,13 @@ export function agentStripSvg({ state = 'running', width = 300, effects = true }
   if (moving) for (let x = 22; x < w - (w > 240 ? 150 : 10); x += 6) {
     const y = STRIP_PAD + 4 + Math.floor(hash(x * 31) * 3) * 3;
     if (hash(x * 17) > .45) continue;
-    twinkle.push(`<rect x="${x}" y="${y}" width="2" height="2" fill="${color}" opacity=".35" class="tw" style="animation-delay:-${(hash(x * 7) * 2.4).toFixed(2)}s"/>`);
+    twinkle.push(`<rect x="${left + x}" y="${y}" width="2" height="2" fill="${color}" opacity=".35" class="tw" style="animation-delay:-${(hash(x * 7) * 2.4).toFixed(2)}s"/>`);
   }
   const style = moving ? '<style>@media (prefers-reduced-motion: no-preference) { .tw { animation: tw 2.4s ease-in-out infinite } .dot { animation: tw 1.6s ease-in-out infinite } } @keyframes tw { 50% { opacity: .9 } }</style>' : '';
-  return { width: w, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${height}" viewBox="0 0 ${w} ${height}">${style}` +
-    `<rect y="${STRIP_PAD}" width="${w}" height="${STRIP_HEIGHT}" rx="${r}" fill="${color}" fill-opacity=".15"/>${twinkle.join('')}` +
-    `<circle cx="${r + 2}" cy="${mid}" r="3" fill="${color}"${moving ? ' class="dot"' : ''}/></svg>` };
+  const total = left + w;
+  return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">${style}` +
+    `<rect y="${STRIP_PAD}" width="${w}" height="${STRIP_HEIGHT}" x="${left}" rx="${r}" fill="${color}" fill-opacity=".15"/>${twinkle.join('')}` +
+    `<circle cx="${left + r + 2}" cy="${mid}" r="3" fill="${color}"${moving ? ' class="dot"' : ''}/></svg>` };
 }
 
 // A time that counts by itself where the surface can run one, else null.
