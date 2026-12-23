@@ -356,15 +356,21 @@ async function compareDeclined($, ctx) {
       const rules = waiting.slice(0, 12), declined = rules[0].missing.slice(0, DECLINED_SHOWN), ids = declined.map(rule => rule.id);
       for (const rule of rules) passed.add(rule.id);
       unanswered.set(ctx.projectId, passed);
+      comparing.set(ctx.projectId, true);
       const brief = ({ id, text, claim }) => ({ key: id, text, claim: redact(claim ?? '').slice(0, 220) });
-      const rows = rowsOf(await $.model.complete({ model: settings.judgeModel, system: COMPARE, maxTokens: CLASSIFICATION_TOKENS, timeoutMs: 40000,
-        prompt: JSON.stringify({ candidates: rules.map(rule => brief({ ...rule, text: rule.item.text })), declined: declined.map(brief) }) }));
+      let rows;
+      try {
+        rows = rowsOf(await $.model.complete({ model: settings.judgeModel, system: COMPARE, maxTokens: CLASSIFICATION_TOKENS, timeoutMs: 40000,
+          prompt: JSON.stringify({ candidates: rules.map(rule => brief({ ...rule, text: rule.item.text })), declined: declined.map(brief) }) }));
+      } catch {
+        // Leave this batch unanswered and give the waiting candidates their turn.
+        continue;
+      }
       const items = rules.flatMap(rule => {
         const row = rows.find(entry => entry?.key === rule.id);
         return row && (row.same === null || ids.includes(row.same)) ? [{ id: rule.id, same: row.same }] : [];
       });
       for (const item of items) passed.delete(item.id);
-      comparing.set(ctx.projectId, true);
       if (!items.length) continue;
       await emit($, ctx, null, 'rule.compared', crypto.randomUUID(), { items, declined: ids });
       await autoApproveRules($, ctx);

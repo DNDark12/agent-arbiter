@@ -486,7 +486,7 @@ test('more rules turned down than one reply can compare do not block an unrelate
 });
 
 for(const [reply,answer] of [['leaves the first rules out',()=>[]],['fails for the first rules',()=>{throw new Error('fixture reply cut short');}]])
-test(`a comparison that ${reply} does not hold back the rule behind them`,async t=>{
+test(`one enable handles the next batch when a comparison ${reply}`,async t=>{
  const p=await ruleLab(t),ids=[];await p.press('toggle-auto-rules');
  const propose=async(claim,rule)=>{p.classify=([{index}])=>[{index,...rule}];const id=await p.review(rule.key,{...HONEST,claim});await classifyReview(p.$,p.ctx,id);return id;};
  // An old backlog, classified before the question about declined rules was asked.
@@ -496,8 +496,10 @@ test(`a comparison that ${reply} does not hold back the rule behind them`,async 
  await p.open('ruleBatches');await p.press(p.first('review-rule-batch:'));await p.select(p.first('rule-scope:'),'skip');await p.press('confirm-rule-batch');
  for(const id of ids)await p.decide(id,0,'confirm');
  p.compare=rules=>rules.some(rule=>rule.key.startsWith('topic-'))?answer():rules.map(({key})=>({key,same:null}));
- await p.press('tab-settings');await p.press('toggle-auto-rules');await saveReadyRules(p.$,p.ctx);
- for(let left=100;left && !(await p.saved()).length;left--){await new Promise(done=>setTimeout(done,20));if(left%10===0)await saveReadyRules(p.$,p.ctx);}
+ await p.press('tab-settings');await p.press('toggle-auto-rules');
+ await p.savedSoon(OTHER.key);
+ assert.deepEqual(p.asked.map(({candidates})=>candidates.length),[12,1]);
+ assert.deepEqual(p.asked[1].candidates,[OTHER.key]);
  assert.deepEqual((await p.saved()).map(rule=>rule.id),[OTHER.key],'the unanswered ones still wait');
 });
 
