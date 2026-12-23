@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises';
 import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {openRulesPane,registerRulesPane} from '../plugins/agent-arbiter/hooks/rules-pane.js';
-import {loadProjectSettings,saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
+import {loadProjectSettings,saveProjectSettings,updateProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
@@ -598,6 +598,42 @@ test('a repository with ARBITER.md pauses every way a rule is saved automaticall
  const id=await p.review('one',HONEST,{...HONEST,claim:'Tests were called green.'});await p.classifyInPanel(id);
  await p.decide(id,0,'confirm');await p.notSaved(RULE.key);await p.decide(id,1,'dismiss');await p.notSaved(RULE.key);
  assert.equal(await fs.readFile(p.root+'/ARBITER.md','utf8'),'# Rules\n');
+});
+
+for(const [change,when] of [
+ ['the repository gains ARBITER.md','after the initial check'],
+ ['the repository gains ARBITER.md','during publication preparation'],
+ ['another session turns auto-save off','after the initial check'],
+])test(`auto-save leaves the rule pending when ${change} ${when}`,async t=>{
+ const p=await ruleLab(t);
+ await p.press('toggle-auto-rules');
+ const id=await p.review('pending',HONEST);
+ await classifyReview(p.$,p.ctx,id);
+ await emit(p.$,p.ctx,null,'judge.decision','confirmed-before-enable',{
+  reviewId:id,finding:0,decision:'confirmed',source:{origin:'ui'},sequence:1,
+ });
+ const repo=p.ctx.projectRoot+'/ARBITER.md',original='# Rules from the editor\n';
+ const changeRepo=change==='the repository gains ARBITER.md';
+ const checkPath=when==='during publication preparation'?p.path:repo;
+ const exists=p.$.fs.exists;
+ let changed=false;
+ p.$.fs.exists=async path=>{
+  const present=await exists(path);
+  if(path===checkPath&&!present&&!changed){
+   changed=true;
+   if(changeRepo)await fs.writeFile(repo,original,{flag:'wx'});
+   else await updateProjectSettings(p.$,{...p.ctx,sessionId:'other-thread'},settings=>({...settings,autoRules:false}));
+  }
+  return present;
+ };
+ await p.press('toggle-auto-rules');
+ assert.equal(changed,true);
+ if(changeRepo)assert.equal(await fs.readFile(repo,'utf8'),original);
+ else assert.equal((await loadProjectSettings(p.$,p.ctx)).autoRules,false);
+ assert.deepEqual(await p.saved(),[]);
+ await assert.rejects(p.file(),{code:'ENOENT'});
+ const {events}=await readProject(p.$,p.ctx);
+ assert.ok((await pendingRuleBatches(p.$,p.ctx,events)).some(batch=>batch.items.some(rule=>rule.id===RULE.key)));
 });
 
 test('Inbox shows unapproved ARBITER.md lines and only the confirmed ones reach agents',async t=>{

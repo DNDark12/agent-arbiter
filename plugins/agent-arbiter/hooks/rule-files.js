@@ -247,11 +247,12 @@ async function prepareScope($, ctx, scope, additions, catalog) {
     const entry = await inspectFile($, `${memory}/MEMORY.md`);
     const local = prepare(file, publish(file.text));
     const index = prepare(entry, appendLines(entry.text, ['- [Agent Arbiter project rules](ARBITER.md)']));
-    // Once exported, edits to the repo are authoritative. Append only new
-    // approved rules there and preserve all edits already made by the user.
-    const repo = await inspectFile($, repoFile(ctx));
-    const repoUpdate = repo.exists ? prepare(repo, publish(repo.text)) : null;
-    updates = [local, index, repoUpdate];
+    updates = [local, index];
+    // Only manual approval can update the repository, even if a copy appears during preparation.
+    if (additions.every(rule => !rule.auto)) {
+      const repo = await inspectFile($, repoFile(ctx));
+      if (repo.exists) updates.push(prepare(repo, publish(repo.text)));
+    }
   }
   const removed = (catalog.removed ?? []).filter(entry => !additions.some(rule => rule.id === entry.id));
   return { updates, value: { ...catalog, rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))],
@@ -274,7 +275,7 @@ export async function publishRuleSelections($, ctx, items, beforeWrite) {
   const scopes = ['project','global'];
   const prepared = [];
   for (const scope of scopes) prepared.push(await prepareScope($,ctx,scope,next[scope],catalogs[scope]));
-  await beforeWrite();
+  if (await beforeWrite() === false) return 0;
   for (const [index, changes] of prepared.entries()) {
     if (!changes) continue;
     for (const update of changes.updates) await writeFile($,update);

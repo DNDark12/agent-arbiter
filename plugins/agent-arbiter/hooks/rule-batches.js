@@ -1,7 +1,7 @@
 import { canonical } from './ledger.js';
 import { emit, readProject, withProjectEvents } from './events.js';
 import { reduceReviews } from './judge.js';
-import { loadProjectSettings } from './project-rules.js';
+import { loadProjectSettings, withProjectLock } from './project-rules.js';
 import { redact } from './privacy.js';
 import { t } from './i18n.js';
 import { activeRuleCatalogs, publishRuleSelections, ruleCatalogs, ruleLocations, safeRuleText, withRuleLock } from './rule-files.js';
@@ -329,7 +329,13 @@ export async function autoApproveRules($, ctx) {
   return withRuleLock($, ctx, async () => {
     const rules = (await automaticRules($, ctx))?.ready ?? [];
     if (!rules.length) return 0;
-    const count = await publishRuleSelections($, ctx, rules.map(item => ({ ...item, auto: true })), async () => {});
+    // Serialize publication with preference changes, after the ledger scan.
+    const count = await withProjectLock($, ctx, async () => {
+      const settings = await loadProjectSettings($, ctx);
+      if (settings.autoRules !== true || settings.mode === 'off' || (await ruleLocations($, ctx)).repo) return 0;
+      return publishRuleSelections($, ctx, rules.map(item => ({ ...item, auto: true })),
+        async () => !(await ruleLocations($, ctx)).repo);
+    });
     // Standing guidance changed without a press: say so, and let an open panel redraw.
     if (count) try { $.ui.toast(t('toast.autoRules', { count })); $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
     return count;
