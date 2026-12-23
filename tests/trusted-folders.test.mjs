@@ -374,3 +374,48 @@ test('a link or a move does not hide where a write lands',async t=>{
  for(const command of [`ln -s ${FAKE} lnk`,'ln -s src b && echo x > b/f','ln -s ../dist src/d && echo x > log','for d in . a; do ln -s $PWD/$d/node_modules /tmp/zz/$d/node_modules; done; echo x > log','ln -s $PWD/node_modules /tmp/zz/w/node_modules; echo x > /tmp/zz/w/a; rm -rf /tmp/zz/w','ln a.txt b.txt','mv src/* old/','mv * old/','mv "src/$X" old/','mv /tmp/q/x a.txt','f=$(mktemp); sed s/a/b/ a.txt > $f && mv $f a.txt'])
   {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
 });
+
+test('braces, find, xargs and chained moves do not hide where a command writes',async t=>{
+ const {w,project,ctx}=await fresh(t);await w.mkdir(project+'/src');await w.mkdir(project+'/.claude/hooks');
+ for(const command of ['rm -rf /tmp/{a,../srv}','rm -rf {/srv/x,docs}/dist','touch {/srv/a,b}','touch /{srv,tmp}/{a,b}','cp a {src,/srv}/','touch .claude/{hooks,skills}/a','touch "$X"{a,b}','touch {~/a,b}','x=$(cat <<EOF\nfoo\nEOF); echo x > /srv/a',"x=$(cat <<'EOF'\ndon't\nEOF); echo x > /srv/a",'touch /srv/'+'{a,b}'.repeat(12),
+  "find /srv -name '*.md' -exec rm {} +",'find src /srv -type f -exec truncate -s 0 {} +','find .claude/hooks -type f -exec sed -i s/a/b/ {} +','find -L src -exec sed -i s/a/b/ {} +',
+  'ls | xargs -I{} cp {} /srv/x/','ls | xargs -I {} cp {} /srv/{}','ls | xargs --replace cp {} /srv/x','ls src/* | xargs -I{} mv {} dist/; rm -rf dist',
+  'mv src /tmp/zz && mv /tmp/zz /tmp/yy && rm -rf /tmp/yy','echo x 1<> /srv/a','S=/tmp/a; S[0]=/srv/x; rm -rf $S'])
+  assert.equal((await bash(w,ctx,command)).asked,true,command);
+ for(const command of ['touch src/{a,b}.js',"touch 'src/{a,/srv}'",'echo "{a,/srv/x}" > src/a','rm -rf /tmp/{a,b}','git show stash@{0}',"find src -name '*.js' -exec sed -i s/a/b/ {} +","find . -name '*.orig' -exec rm {} \\;",
+  'find src -exec cp {} dist/ \\;','grep -rl x src | xargs sed -i s/a/b/','ls | xargs -I{} cp {} dist/','mkdir -p /tmp/q && mv /tmp/q /tmp/r && rm -rf /tmp/r'])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
+});
+
+test('a test, a sed pattern, a commit message or a new temporary file is not taken for an outside write',async t=>{
+ const {w,project,ctx}=await fresh(t);await w.mkdir(project+'/src');
+ for(const command of ['[[ $a > $b ]] && echo yes','if [[ "$a" > "$b" ]]; then echo y; fi','(( $a > $b )) && echo y','for ((i=0;i>$n;i++)); do echo $i; done',
+  "sed -i 's/[^/]*\\.wasm$/x.wasm/' src/a.js","sed -E 's/[^/]+$/new/' src/a.js","basename x | sed 's/.*[/]//;s/www//'",
+  'git commit -m "$(cat <<\'EOF\'\nfix: smile :)\n\n1) don\'t map x => $y\nEOF\n)"','echo "$(cat <<EOF\na) => $b\nEOF\n)"',
+  'f=$(mktemp -d "/tmp/foo.XXXX"); echo a > $f/x','f=`mktemp`; echo a > $f','f=$(mktemp -q); echo a > "$f"',
+  'dd if=a of=/dev/null','cp a /dev/null','ls | tee /dev/null','command -v sudo'])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
+ for(const command of ['[[ -f x ]] > /srv/y','echo [[ x > /srv/y ]]','((echo a) > /srv/x)','((echo a > /srv/x))','((echo>/srv/x))','[[ a > b ]] && echo x > /srv/z','[[ -f <(echo x > /srv/z) ]]',
+  "sed 's/[/]a/b/w /srv/x' a","sed 's/[/]/w \\/srv\\/x/' a",'git commit -m "$(cat <<\'EOF\'\nfix: (\nEOF\n)"; echo x > /srv/q','echo "$(echo ")")"; echo x > /srv/q',"echo $(date # don't\n); echo x > /srv/q; echo 'a'",
+  'f=$(mktemp -d "/srv/foo.XXXX"); echo a > $f/x','mv src/a.js /dev/null','command -v git && git push --force','command sudo ls'])
+  assert.equal((await bash(w,ctx,command)).asked,true,command);
+});
+
+test('a session answer about Claude settings does not cover a path only the shell knows',async t=>{
+ const {w,ctx}=await fresh(t);w.answer=()=>text('ask.session');
+ assert.equal((await bash(w,ctx,'echo x > .claude/settings.json')).asked,true);
+ assert.equal((await bash(w,ctx,'echo x > .claude/settings.json')).asked,false);
+ w.answer=()=>text('ask.once');
+ assert.equal((await bash(w,ctx,'echo x > "$DIR/.claude/settings.json"')).asked,true);
+ assert.ok(!w.asked.at(-1).options.includes(text('ask.session')));
+});
+
+test('a granted folder may be reached through a link, and still asks for a .claude or .git folder put in it',async t=>{
+ const {w,ctx}=await fresh(t),dir=FAKE+'/granted',link=FAKE+'/work/link';await w.mkdir(dir);await w.link(dir,link);
+ w.$.state={get:async({plugin,key})=>({value:plugin==='engine' && key==='rules'?{directories:[{path:link,source:'session'}]}:undefined})};
+ for(const path of [dir+'/a.md',link+'/b.md']){const before=w.asked.length;await write(w,ctx,path);assert.equal(w.asked.length,before,path);}
+ assert.equal((await bash(w,ctx,`cp -r x/docs ${dir}/`)).asked,false);
+ for(const command of [`cp -r x/.claude ${dir}/`,`mv x/.git ${dir}/`,`cp f ${dir}/.claude/`])assert.equal((await bash(w,ctx,command)).asked,true,command);
+ assert.equal((await bash(w,ctx,`cp -r x/.claude ${FAKE}/other/`)).asked,true);
+ assert.ok(!w.asked.at(-1).options.includes(text('ask.folder',{folder:FAKE+'/other'})),'trusting the folder would not cover this copy');
+});

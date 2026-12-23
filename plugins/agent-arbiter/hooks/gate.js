@@ -386,7 +386,9 @@ async function defaultActions($,ctx,event){
       !receivedFiles(landings,index,looped,resolved) && !throughLink(input);
     result.push({...item,...(routine?{safe:true}:{})});
     if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved});
-    else if(!inside && !temporary)result.push({action:'file.external',target:resolved});
+    else if(!inside && !temporary)result.push({action:'file.external',target:resolved,
+      // A copy can bring one of these folders by name into a folder that is trusted.
+      ...(names.some(name=>!PATTERN.test(name) && RUNS_CODE.test('/'+name)) && {runsCode:true})});
     if(!kind)for(const target of into){
       const named=protectedKind(target,base?{...ctx,root:base}:ctx,Boolean(tree));
       if(named)result.push({action:named==='court'?'file.arbiter':'file.protected',target});
@@ -416,7 +418,8 @@ async function sessionFolders($,ctx){
       if(!GRANTED_BY.has(source) || typeof path!=='string')continue;
       try{
         const info=await $.fs.stat(path,{resolve:true});
-        const folder=info.kind==='dir' && trustableFolder(info.realPath,{home:ctx.home,configRoot:ctx.configRoot});
+        const real=info.isLink?await $.fs.stat(info.realPath,{resolve:true}):info;
+        const folder=real.kind==='dir' && trustableFolder(info.realPath,{home:ctx.home,configRoot:ctx.configRoot});
         if(folder)granted.push(folder);
       }catch{ /* A directory that cannot be resolved does not grant access. */ }
     }
@@ -433,7 +436,7 @@ const covers=(folder,path)=>within(path,folder) && !RUNS_CODE.test(path.slice(fo
 const trustWaiver=(ctx,settings,granted)=>{
   const folders=trustedFolders(ctx,settings,granted);
   return (rule,action)=>rule.source==='builtin' && (action.safe===true && rule.id===action.action ||
-    rule.id==='file.external' && action.action==='file.external' &&
+    rule.id==='file.external' && action.action==='file.external' && !action.runsCode &&
     folders.some(folder=>covers(folder,action.target)));
 };
 
@@ -446,7 +449,7 @@ function offeredFolder(ctx,target){
   return sibling?target.slice(0,next):target.slice(0,target.lastIndexOf('/')) || '/';
 }
 function folderOffer(ctx,decision){
-  if(!decision.rules.length || decision.rules.some(rule=>rule.id!=='file.external') || decision.matched.some(item=>item.action!=='file.external'))return null;
+  if(!decision.rules.length || decision.rules.some(rule=>rule.id!=='file.external') || decision.matched.some(item=>item.action!=='file.external' || item.runsCode))return null;
   const offers=new Set(decision.matched.map(item=>trustableFolder(offeredFolder(ctx,item.target),ctx)));
   return offers.size===1 && !offers.has(null)?[...offers][0]:null;
 }
@@ -511,7 +514,7 @@ async function enforceDefault($,ctx,event,state,requestId){
   }
   // An answer for the session covers places the person could see. A write whose place
   // nothing shows is asked about each time.
-  const unseen=decision.matched.some(item=>item.target==='*' && item.action==='file.external');
+  const unseen=decision.matched.some(item=>item.target==='*' && ['file.external','file.protected'].includes(item.action));
   if(!unseen && sessionAllowed(ctx,decision.rules)){await recordDecision($,ctx,event,receipt,'session-allow');return null;}
   if(!await hasApprovalSurface($)){
     await recordDecision($,ctx,event,receipt,'unanswered');

@@ -18,12 +18,74 @@ function resolve(base, path) {
 // A bounded literal recognizer for approval hints, not a shell interpreter or
 // security boundary. Unknown syntax is reported for observation, never a risk.
 const VARIABLE = /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})/y;
+// Where the $( that opens at start ends. A parenthesis in quotes, a comment or a heredoc's
+// text, as in a commit message, does not count. Where one of those does not end, or they
+// nest too deep, every parenthesis counts, so as little as possible is left unread.
+function substitutionEnd(command, start) {
+  const end = quotedEnd(command, start, 0);
+  if (end >= 0) return end;
+  for (let i = start, depth = 0; i < command.length; i++) {
+    if (command[i] === '(') depth++;
+    if (command[i] === ')' && --depth === 0) return i;
+  }
+  return command.length - 1;
+}
+function quotedEnd(command, start, level) {
+  if (level > 32) return -1;
+  let depth = 0;
+  const heredocs = [];
+  for (let i = start; i < command.length; i++) {
+    const char = command[i];
+    if (char === '\\') i++;
+    else if (char === "'") { i = command.indexOf("'", i + 1); if (i < 0) return -1; }
+    else if (char === '"') {
+      for (i++; command[i] !== '"'; i++) {
+        if (i >= command.length) return -1;
+        if (command[i] === '\\') i++;
+        else if (command.startsWith('$(', i)) { i = quotedEnd(command, i + 1, level + 1); if (i < 0) return -1; }
+      }
+    } else if (char === '#' && /[\s;&|()]/.test(command[i - 1])) { i = command.indexOf('\n', i) - 1; if (i < 0) return -1; }
+    else if (command.startsWith('<<<', i)) i += 2;
+    else if (command.startsWith('<<', i)) {
+      const mark = /^<<(-?)[^\S\n]*(?:'([^'\n]*)'|"([^"\n]*)"|\\?([\w.-]+))/.exec(command.slice(i, i + 200));
+      if (!mark) return -1;
+      heredocs.push({ stripTabs: mark[1] === '-', delimiter: mark[2] ?? mark[3] ?? mark[4] }); i += mark[0].length - 1;
+    } else if (char === '\n') {
+      for (const { stripTabs, delimiter } of heredocs.splice(0)) {
+        for (let next = i + 1; ; ) {
+          const end = command.indexOf('\n', next);
+          if (end < 0) return -1;
+          const line = command.slice(next, end);
+          if ((stripTabs ? line.replace(/^\t+/, '') : line) === delimiter) { i = end; break; }
+          next = end + 1;
+        }
+      }
+    } else if (char === '(') depth++;
+    else if (char === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+// What the shell only compares: [[ a > b ]] and (( a > b )) write no file. The length of
+// such a test at the start of text, or 0. (( … )) can also open two subshells, so its
+// contents must read as arithmetic.
+function comparison(text) {
+  if (text.startsWith('[[')) {
+    const test = /^\[\[\s[^\n;#]*?\s\]\](?=[\s;&|)]|$)/.exec(text)?.[0] ?? '';
+    // <( … ) runs a command, also here.
+    return /[<>]\(/.test(test) ? 0 : test.length;
+  }
+  const inner = /^\(\(([^\n'"`\\()]*)\)\)/.exec(text)?.[1];
+  return inner !== undefined && !/[\w\])}]\s+[\w$({[]|[<>]\s*[/~.&]/.test(inner) ? inner.length + 4 : 0;
+}
+
 function lex(command) {
   const tokens = [];
   let value = '', active = false, literal = true, unknown = false, quote = null;
   // refs: what only the shell can fill in, in order: a plain variable by its name, ~ for
   // the home folder, null for the rest. opaque: at least one is null. glob: an unquoted wildcard.
   let refs = [], glob = false, opaque = false;
+  // braces: where an unquoted { , or } stands in the word. compared: how far a test runs.
+  let braces = [], compared = 0;
   const heredocs = [];
   const skipHeredocs = position => {
     for (const { delimiter, stripTabs } of heredocs.splice(0)) {
@@ -44,9 +106,11 @@ function lex(command) {
         heredocs.push({ delimiter: value, stripTabs: tokens.at(-1).value.endsWith('-') });
         unknown = true;
       }
-      tokens.push({ type: 'word', value, literal, ...(refs.length ? { refs } : {}), ...(glob ? { glob } : {}), ...(opaque ? { opaque } : {}) });
+      const word = { type: 'word', value, literal, ...(refs.length ? { refs } : {}), ...(glob ? { glob } : {}), ...(opaque ? { opaque } : {}) };
+      // The shell does not split the target of a redirect or an assignment this way.
+      tokens.push(...tokens.at(-1)?.type === 'redirect' || assignment(word) ? [word] : alternatives(word, braces));
     }
-    value = ''; active = false; literal = true; refs = []; glob = false; opaque = false;
+    value = ''; active = false; literal = true; refs = []; glob = false; opaque = false; braces = [];
   };
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
@@ -74,14 +138,16 @@ function lex(command) {
       // neighboring command. Deliberately do not evaluate/expand substitutions.
       if (char === '`') {
         while (++i < command.length) { value += command[i]; if (command[i] === '`') break; }
-      } else if (command[i + 1] === '(' || command[i + 1] === '{') {
-        const open = command[++i], close = open === '(' ? ')' : '}';
-        value += open;
+      } else if (command[i + 1] === '(') {
+        const end = substitutionEnd(command, i + 1);
+        value += command.slice(i + 1, end + 1); i = end;
+      } else if (command[i + 1] === '{') {
+        value += command[++i];
         let depth = 1;
         while (++i < command.length) {
           value += command[i];
-          if (command[i] === open) depth++;
-          if (command[i] === close && --depth === 0) break;
+          if (command[i] === '{') depth++;
+          if (command[i] === '}' && --depth === 0) break;
         }
       }
       refs.push(variable ? { name: variable[1] ?? variable[2], start, end: start + variable[0].length, ...(quote !== '"' && { bare: true }) } : { name: null, start, end: value.length });
@@ -104,7 +170,9 @@ function lex(command) {
       }
       continue;
     }
-    const redirect = command.slice(i).match(/^(?:\d+)?(?:&>>|&>|>>|>\||>&|>|<<<|<<-?|<&|<)/);
+    if (i >= compared && !active && (command.startsWith('[[', i) || command.startsWith('((', i)) && startsCommand(tokens))
+      compared = i + comparison(command.slice(i, i + 2000));
+    const redirect = i >= compared && command.slice(i).match(/^(?:\d+)?(?:&>>|&>|>>|>\||>&|<>|>|<<<|<<-?|<&|<)/);
     if (redirect && (!active || !/^\d/.test(redirect[0]))) {
       flush(); tokens.push({ type: 'redirect', value: redirect[0] }); i += redirect[0].length - 1; continue;
     }
@@ -116,6 +184,7 @@ function lex(command) {
       if (['(', ')', ';;'].includes(operator)) unknown = true;
       tokens.push({ type: 'separator', value: operator }); continue;
     }
+    if ('{,}'.includes(char)) braces.push(value.length);
     active = true; value += char;
     if ('*?['.includes(char)) { literal = false; unknown = true; glob = true; }
     if (char === '~' && (value.length === 1 || /^\w+=~$/.test(value))) {
@@ -136,6 +205,52 @@ export function literalCommandWords(command) {
 }
 
 const assignment = word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
+// Whether the next word begins a command, or the arithmetic of a for loop.
+function startsCommand(tokens) {
+  let i = tokens.length - 1;
+  while (tokens[i]?.type === 'word' && KEYWORDS.has(tokens[i].value) && tokens[i].literal) i--;
+  return i < 0 || tokens[i].type === 'separator';
+}
+// The words the shell makes of a{b,c}d. marks: the unquoted braces and commas of the word.
+// Too many of them cannot be followed one by one: the word counts as unread.
+function alternatives(word, marks) {
+  const budget = { left: MAX_COMMANDS, whole: word.value };
+  return spread(word, marks, budget) ?? [{ ...word, literal: false, opaque: true }];
+}
+function spread(word, marks, budget) {
+  const text = word.value, opened = [];
+  let group = null;
+  for (const at of marks) {
+    if (text[at] === '{') opened.push({ at, commas: [] });
+    else if (text[at] === ',') opened.at(-1)?.commas.push(at);
+    else {
+      const last = opened.pop();
+      if (last?.commas.length && !group) group = { ...last, end: at };
+      // The outermost pair splits first.
+      else if (last?.commas.length && last.at < group.at) group = { ...last, end: at };
+    }
+  }
+  if (!group) {
+    if (--budget.left < 0) return null;
+    // {~/a,b}: the shell reads a ~ that now begins the word as a home folder.
+    if (budget.left === MAX_COMMANDS - 1 && word.value === budget.whole || !text.startsWith('~') || word.refs?.some(ref => ref.start === 0)) return [word];
+    const own = /^~(?:\/|$)/.test(text);
+    return [{ ...word, literal: false, refs: [{ name: own ? '~' : null, start: 0, end: 1 }, ...word.refs ?? []], ...(!own && { opaque: true }) }];
+  }
+  if (marks.length > 256) return null;
+  const cuts = [group.at, ...group.commas, group.end], found = [];
+  const part = (from, to, offset) => ({ refs: (word.refs ?? []).filter(ref => ref.start >= from && ref.end <= to).map(ref => ({ ...ref, start: ref.start + offset, end: ref.end + offset })),
+    marks: marks.filter(at => at >= from && at < to).map(at => at + offset) });
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const from = cuts[i] + 1, to = cuts[i + 1], before = part(0, group.at, 0), chosen = part(from, to, group.at - from);
+    const after = part(group.end + 1, text.length, group.at + to - from - group.end - 1);
+    const refs = [...before.refs, ...chosen.refs, ...after.refs], value = text.slice(0, group.at) + text.slice(from, to) + text.slice(group.end + 1);
+    const words = spread({ ...word, value, refs: refs.length ? refs : undefined }, [...before.marks, ...chosen.marks, ...after.marks], budget);
+    if (!words) return null;
+    found.push(...words);
+  }
+  return found;
+}
 const ordinary = new Set(['pwd', 'ls', 'cat', 'rg', 'grep', 'find', 'head', 'tail', 'sed', 'awk', 'printf', 'echo',
   'true', 'false', 'test', '[', 'wc', 'sort', 'uniq', 'cut', 'date', 'sleep', 'mkdir', 'rmdir', 'chmod', 'chown',
   'node', 'npx', 'tsx', 'tsc', 'make', 'curl', 'wget', 'docker', 'go', 'cargo', 'pytest']);
@@ -226,13 +341,15 @@ const CONTAINER_VALUE = new Set(['-e', '--env', '-u', '--user', '-w', '--workdir
   '--cap-add', '--cap-drop']);
 const SSH_VALUE = new Set([...'bcDEeFIiJLlmOopQRSWw'].map(letter => `-${letter}`));
 const XARGS_VALUE = new Set(['-I', '-n', '-P', '-L', '-d', '-E', '-s', '-a', '--max-args', '--max-procs',
-  '--replace', '--delimiter', '--arg-file', '--max-lines', '--max-chars']);
+  '--delimiter', '--arg-file', '--max-lines', '--max-chars']);
 const SAIL_PASSTHROUGH = new Set(['composer', 'npm', 'npx', 'yarn', 'pnpm', 'bun', 'node', 'php', 'mysql',
   'mariadb', 'psql', 'redis', 'redis-cli', 'bash', 'sh']);
 const MAX_DEPTH = 4;
 const MAX_COMMANDS = 64;
 // The folder of a command told to run elsewhere, in words that do not show where.
 const UNREAD = '';
+// One operand nothing in the command shows.
+const UNREAD_ITEM = { type: 'word', value: '{}', literal: false, refs: [{ name: null, start: 0, end: 2 }], opaque: true };
 
 // The working directory inside a container or on another host: its paths are not this machine's.
 const REMOTE = false;
@@ -253,6 +370,8 @@ function unwrap(words, directory) {
   while (words[index]) {
     const name = basename(words[index].value);
     if (!PREFIXES.includes(name)) break;
+    // command -v only looks a name up.
+    if (name === 'command' && /^-[pvV]*[vV]/.test(words[index + 1]?.value ?? '')) break;
     if (ELEVATE.has(name)) elevated = true;
     index++;
     while (words[index]) {
@@ -371,6 +490,14 @@ function sedArguments(args) {
 // The files a sed script writes with its w and W commands or the w flag of s. null when
 // the script cannot be followed to its end and could still hold one.
 function sedWrites(script) {
+  const strict = sedReads(script, true);
+  // Another sed may end s/[/]/ inside the brackets. Where that reading breaks off, it refuses
+  // the script; where it names a file this one does not, the script cannot be followed.
+  return strict && sedReads(script, false).every(path => strict.includes(path)) ? strict : null;
+}
+// brackets: whether a delimiter inside [...] is an ordinary character. null as above; in the
+// other reading what it cannot follow is an error of the script.
+function sedReads(script, brackets) {
   const found = [];
   let rest = script;
   const take = pattern => { const match = pattern.exec(rest); if (match) rest = rest.slice(match[0].length); return match; };
@@ -381,7 +508,7 @@ function sedWrites(script) {
       if (rest[i] === '[') bracket = true;
       if (rest[i] === ']') bracket = false;
       if (rest[i] !== delimiter) continue;
-      if (bracket && rest.slice(i).includes(']')) return false;
+      if (bracket && brackets && rest.slice(i).includes(']')) continue;
       rest = rest.slice(i + 1);
       return true;
     }
@@ -392,7 +519,7 @@ function sedWrites(script) {
     const start = take(/^(?:\/|\\([^\n]))/);
     return start ? part(start[1] ?? '/') && Boolean(take(/^[IM]*/)) : null;
   };
-  const unread = () => /[wW]/.test(rest) ? null : found;
+  const unread = () => brackets && /[wW]/.test(rest) ? null : found;
   for (;;) {
     take(/^[\s;}]+/);
     if (!rest) return found;
@@ -494,7 +621,7 @@ function split(tokens) {
   return found;
 }
 function assignedOnce(command, name) {
-  const set = command.match(new RegExp(`(?<![\\w$])${name}\\+?=(?!"?\\$\\{?${name}\\b)`, 'g'))?.length ?? 0;
+  const set = command.match(new RegExp(`(?<![\\w$])${name}(?:\\[[^\\]\\n]*\\])?\\+?=(?!"?\\$\\{?${name}\\b)`, 'g'))?.length ?? 0;
   return set === 1 && !new RegExp(`\\b(?:for|select)\\s+${name}\\b|-v\\s+${name}\\b|\\b(?:read|unset|getopts|mapfile|readarray|declare|typeset|local|let)\\b[^;\\n|&]*\\b${name}\\b`).test(command);
 }
 // A new temporary file or folder. Its place may be unknown too, so NEW_ITEM stands
@@ -502,8 +629,10 @@ function assignedOnce(command, name) {
 const NEW_ITEM = '/tmp/new-temporary-item';
 const inNewItem = path => path === NEW_ITEM || path.startsWith(NEW_ITEM + '/');
 function temporaryName(value) {
-  if (/^\$\(mktemp(?:\s+-d)?(?:\s+-t\s+[\w.-]+)?\)$/.test(value)) return NEW_ITEM;
-  return /^\$\(mktemp\s+(?:-d\s+)?((?:\/private)?\/tmp\/[\w./-]+)\)$/.exec(value)?.[1] ?? null;
+  const call = /^(?:\$\(([^]*)\)|`([^]*)`)$/.exec(value), text = call && (call[1] ?? call[2]);
+  if (!text) return null;
+  if (/^mktemp(?:\s+-[dq]+)*(?:\s+-t\s+[\w.-]+)?$/.test(text)) return NEW_ITEM;
+  return /^mktemp\s+(?:-[dq]+\s+)*(["']?)((?:\/private)?\/tmp\/[\w./-]+)\1$/.exec(text)?.[2] ?? null;
 }
 const OPENERS = new Set(['if', 'for', 'while', 'until', 'case', 'select', '{', 'function']);
 const CLOSERS = new Set(['fi', 'done', 'esac', '}']);
@@ -663,7 +792,8 @@ function analyze(command, cwd, depth, home, nearby, present) {
   const add = (action, word, path = false, base = directory) => {
     if (action === 'file.write') { result.actions.push(...locate(word, base).map(place => ({ action, ...place }))); return; }
     if (path && base && base === directory && base !== REMOTE && folderMoves()) base = null;
-    const destination = target(word, path, base);
+    // What find hands to a recursive rm can be any folder below: no single place names it.
+    const destination = word?.found ? '*' : target(word, path, base);
     const pathHint = destination !== '*' && action === 'fs.remove' ? hint(word, base) : null;
     result.actions.push({ action, target: destination, ...(pathHint && { pathHint }) });
   };
@@ -675,6 +805,7 @@ function analyze(command, cwd, depth, home, nearby, present) {
     result.folders.push(...inner.folders);
     if (inner.unknown) result.unknown = true;
   };
+  const isSink = word => word.literal === true && DEVICE_SINKS.test(word.value);
   const literalWord = value => ({ type: 'word', value, literal: true });
   const remove = (word, base) => add('fs.remove', word, true, base);
   // A copy, move or link. into: the names the sources get inside the destination.
@@ -685,6 +816,7 @@ function analyze(command, cwd, depth, home, nearby, present) {
     const { paths, folder, has } = copyOperands(args);
     const destination = folder ?? paths.at(-1), sources = folder ? paths : paths.slice(0, -1);
     if (!destination) return;
+    if (!moves && !hard && !symbolic && isSink(destination)) return;
     const written = result.actions.length;
     add('file.write', destination, true, base);
     const extra = {};
@@ -697,7 +829,9 @@ function analyze(command, cwd, depth, home, nearby, present) {
     const places = sources.flatMap(word => locate(word, base)), from = places.filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
     if (places.some(source => source.target === '*')) extra.taken = true;
     if (from.length) extra.from = from;
-    if (!hard && (!sources.length || sources.some(word => !TEMPORARY.test(target(word, true, base))))) extra.moved = true;
+    // Also when an earlier move put them in the temporary folder they now leave.
+    const kept = path => result.actions.some(item => item.moved && item.target !== '*' && ((path + '/').startsWith(item.target + '/') || (item.target + '/').startsWith(path + '/')));
+    if (!hard && (!sources.length || sources.some(word => !TEMPORARY.test(target(word, true, base)) || kept(target(word, true, base))))) extra.moved = true;
     finish();
   };
 
@@ -838,17 +972,26 @@ function analyze(command, cwd, depth, home, nearby, present) {
         if (!['-exec', '-execdir', '-ok', '-okdir'].includes(expression[k].value)) continue;
         const inner = [];
         for (k++; expression[k] && ![';', '+'].includes(expression[k].value); k++) {
-          inner.push(expression[k].value === '{}' ? { ...expression[k], literal: false } : expression[k]);
+          inner.push(expression[k]);
         }
-        if (inner.length) run(inner, childDirectory, level + 1);
+        if (!inner.length) continue;
+        // {} is something below each folder searched; through a link it can be anywhere.
+        const follows = args.slice(0, i).some(word => ['-H', '-L'].includes(word.value)) || expression.some(word => word.value === '-follow');
+        const named = expression.filter((_, at) => /^-i?name$/.test(expression[at - 1]?.value));
+        const item = named.length === 1 && named[0].literal && !expression.some(word => ['-o', '-or', '!', '-not'].includes(word.value)) ? named[0].value : '*';
+        const below = root => ({ ...root, value: root.value.replace(/\/+$/, '') + '/' + item, literal: false, glob: true, found: true });
+        for (const root of roots.length ? roots : [literalWord('.')])
+          run(inner.map(word => word.value !== '{}' ? word : follows ? UNREAD_ITEM : below(root)), childDirectory, level + 1);
       }
       return;
     }
     if (name === 'xargs') {
       result.unknown = true;
-      const inner = args.slice(skipOptions(args, 0, XARGS_VALUE));
+      const start = skipOptions(args, 0, XARGS_VALUE), inner = args.slice(start);
+      // With -I each item replaces its placeholder and none is added at the end.
+      const placed = args.slice(0, start).some(word => /^(?:-[0rtpx]*[Ii]|--replace(?:=|$))/.test(word.value));
       // The piped operands are unknown: stand in one non-literal operand for them.
-      if (inner.length) run([...inner, { type: 'word', value: '{}', literal: false }], childDirectory, level + 1);
+      if (inner.length) run(placed ? inner : [...inner, { type: 'word', value: '{}', literal: false }], childDirectory, level + 1);
       return;
     }
     if (SHELLS.has(name)) {
@@ -935,7 +1078,7 @@ function analyze(command, cwd, depth, home, nearby, present) {
       return;
     }
     if (['tee', 'touch'].includes(name)) {
-      for (const word of operands(args, name === 'touch' ? ['-r', '--reference', '-d', '--date', '-t', '--time'] : [])) add('file.write', word, true, childDirectory);
+      for (const word of operands(args, name === 'touch' ? ['-r', '--reference', '-d', '--date', '-t', '--time'] : [])) if (!isSink(word)) add('file.write', word, true, childDirectory);
       return;
     }
     if (name === 'truncate') {
@@ -944,7 +1087,7 @@ function analyze(command, cwd, depth, home, nearby, present) {
     }
     if (name === 'dd') {
       for (const word of args) {
-        if (word.value.startsWith('of=')) add('file.write', afterOption(word, 3), true, childDirectory);
+        if (word.value.startsWith('of=') && !isSink(afterOption(word, 3))) add('file.write', afterOption(word, 3), true, childDirectory);
       }
       return;
     }
