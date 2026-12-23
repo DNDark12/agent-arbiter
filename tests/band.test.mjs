@@ -417,6 +417,8 @@ test('a strip too narrow for its counts puts them on a second line',()=>{
   const wide=draw([agent('a')],900,4);
   assert.equal(box(wide,'strip-figures:a'),undefined);
   assert.deepEqual(texts(box(wide,'strip-track:a')),['security-integrity-reviewer · opus-4-6 · 12 call(s) · 92/100 · 2 violation(s)']);
+  // One free row: the only agent takes it, rather than a line saying there is one more.
+  assert.deepEqual(find(draw([agent('a')],255,1),'Button').map(node=>node.props.key),['strip:a']);
   // However many agents share the rows, each strip shown keeps all of its counts, and
   // what is left out is counted.
   const list=n=>Array.from({length:n},(_,index)=>agent('a'+index)),short=n=>list(n).map(item=>({...item,quality:null,violations:[]}));

@@ -237,7 +237,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
       lines: crowded && labelRoom - textWidth(figures) < MIN_NAME_PX ? 2 : 1 };
   });
   const allFit = listed.length === agents.length && listed.reduce((sum, words) => sum + words.lines, 0) <= room;
-  const limit = allFit || room === 1 && listed[0]?.agent.status === 'running' ? room : room - 1;
+  const limit = allFit || room === 1 && (agents.length === 1 || listed[0]?.agent.status === 'running') ? room : room - 1;
   const shown = [];
   let used = 0;
   for (const words of listed) {
