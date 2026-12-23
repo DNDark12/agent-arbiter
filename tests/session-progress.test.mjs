@@ -59,6 +59,19 @@ test('the judge recognises a check inside a compound or container command', () =
   assert.equal(checkKind(undefined), null);
 });
 
+test('a check in a line joined by && passed when the whole line succeeded', () => {
+  const { chainedCheck } = history;
+  for (const [command, kind] of [['cd /repo && npm test', 'test'], ['cd /repo && npm test 2>&1', 'test'], ['npm run lint && npm test > out.log', 'test'],
+    ['npm test && claude plugin validate .', 'test'], ['claude plugin test plugins/a && git status', 'test'], ['git status && claude plugin validate .', 'lint'],
+    ['A=1 npm test 2>&1\n', 'test']])
+    assert.equal(chainedCheck(command), kind, command);
+  for (const command of ['npm test | tail -5', 'npm test; echo done', 'npm test || true', 'npm test &', 'npm test & true && true', '! npm test && true', '(npm test) && true',
+    'if npm test; then true; fi', 'exit 0 && npm test', 'exec true && npm test', 'command exit 0 && npm test', 'hash -p /bin/true npm && npm test', 'set -n && npm test', '"$X" && npm test', 'eval "exit 0" && npm test', 'npm test --help && true',
+    'grep "a && npm test" notes.txt && true', "echo 'x' && echo npm test", 'cat <<EOF && true\nnpm test\nEOF', 'true\nnpm test', 'npm(){ :; } && npm test', '', undefined])
+    assert.equal(chainedCheck(command), null, command);
+  assert.equal(chainedCheck('cd app && npm test "$TEST_FLAGS"'), null, 'unresolved arguments can change what the test command does');
+});
+
 test('a failed check is only resolved by a reported pass of the same check', async () => {
   const { verificationCheck, verificationHistory } = history;
   const first = await verificationCheck('npm test -- tests/a.test.mjs', 'checkout');

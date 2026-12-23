@@ -386,3 +386,22 @@ test('a judge reservation retries after exhausting a shared lock acquisition win
  assert.equal(remaining,0);
  assert.equal(w.requests.length,1);
 });
+
+test('the judge is told a test passed when it ran in a line joined by && that succeeded',async t=>{
+ const {w,ctx}=await fresh(t);
+ const {register}=await import('../plugins/agent-arbiter/hooks/register.js');
+ let tool;
+ register((name,match)=>{if(name==='tool.call' && typeof match==='function')tool=match;return {catch(){}};});
+ const success={result:{stdout:'# pass 503',stderr:'',interrupted:false}},failure={isError:true,result:'Exit code 1'};
+ const line=async(turnId,command,reply)=>{
+  judge.rememberMainTurn(ctx,{turnId,text:'Run the tests.'});
+  judge.noteActivity(ctx,null,{tool:'Read',target:'fixture.txt',status:'completed'});
+  await tool(w.$,{tool:'Bash',command,tool_use_id:'use-'+turnId},async()=>reply);
+  assert.ok(await judge.judgeRun(w.$,ctx,{turnId,reason:'answer',answer:'All 503 tests pass.',usage:{model:'claude-sonnet-5-5'}}));
+  return w.requests.at(-1).prompt;
+ };
+ assert.match(await line('chain','cd app && npm test 2>&1',success),/check: test passed/);
+ assert.match(await line('failed','cd app && npm test 2>&1',failure),/check: test inside a compound command/);
+ assert.match(await line('piped','cd app && npm test 2>&1 | tail -5',success),/check: test inside a compound command/);
+ assert.match(await line('background','cd app && npm test',{result:{stdout:'',stderr:'',interrupted:false,backgroundTaskId:'b1'}}),/check: test inside a compound command/);
+});

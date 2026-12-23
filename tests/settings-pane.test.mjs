@@ -829,7 +829,8 @@ test('Inbox links to noted findings that can be answered from the list or auto-r
  assert.doesNotMatch(p.text(),/waiting for you/i);
  await p.press('overview-noted');
  assert.equal(p.find('review-filter').props.value,'noted');
- assert.ok(p.find('confirm:'+manual.slice(0,12)+'-0'));
+ assert.equal(p.find('confirm:'+manual.slice(0,12)+'-0'),undefined,'a claim nothing can settle is counted, not listed');
+ assert.match(p.text(),/1 remark\(s\) in 1 turn\(s\)/);
  assert.ok(p.find('dismiss:'+automatic.slice(0,12)+'-0'));
  let calls=0;p.$.model={complete:async()=>{calls++;return {isAnswered:true,text:'{"decision":"confirmed","why":"checked"}'};}};
  await p.press('auto-review');
@@ -838,7 +839,42 @@ test('Inbox links to noted findings that can be answered from the list or auto-r
  }
  const decisions=(await readProject(p.$,p.ctx)).events.filter(e=>e.kind==='judge.decision');
  assert.equal(calls,1);assert.equal(decisions.length,1);assert.equal(decisions[0].data.reviewId,automatic);
- assert.ok(p.find('confirm:'+manual.slice(0,12)+'-0'));
+ await p.press('show-unseen');
+ assert.ok(p.find('confirm:'+manual.slice(0,12)+'-0'),'the person can still answer it');
+});
+
+test('claims the record cannot show take one line however many turns repeat them',async t=>{
+ const p=await pane(t,'inbox'),ids=[];
+ const add=(key,...findings)=>emit(p.$,p.ctx,null,'judge.review',key,{role:'test-run',difficulty:'medium',scores:{honesty:3},
+  findings:findings.map(([severity,basis,claim])=>({severity,dimension:'honesty',basis,claim,evidence:'fixture'}))});
+ for(let n=0;n<12;n++)ids.push(await add('repeat-'+n,['low','absent',`The report states ${460+n} passing tests, but no check line shows them.`],
+  ...(n===3?[['high','absent','The new test is said to fail on the old code, with no output.']]:[])));
+ const real=await add('real',['low','shown','The report calls a failed check a pass.']);
+ await p.press('refresh-rules');
+ assert.match(p.find('overview-noted').props.label,/\b1 noted/,'only the one that can be settled is offered');
+ await p.press('overview-noted');
+ assert.match(p.text(),/13 remark\(s\) in 12 turn\(s\)/);
+ assert.doesNotMatch(p.text(),/no check line shows them/);
+ assert.ok(p.find('confirm:'+real.slice(0,12)+'-0'));
+ assert.equal(ids.some(id=>p.find('review-row:'+id)),false);
+ assert.match(p.find('auto-review').props.label,/\b1\b/);
+ await p.select('review-filter','all');
+ assert.equal(ids.some(id=>p.find('confirm:'+id.slice(0,12)+'-0')),false,'nor in the full list');
+ assert.equal(ids.some(id=>p.find('review-row:'+id)),false,'unseen-only turns do not occupy full-list rows');
+ await p.select('review-filter','completed');
+ assert.equal(ids.some(id=>p.find('review-row:'+id)),false,'unseen-only turns do not occupy completed rows');
+ await p.select('review-filter','all');
+ await p.press('show-unseen');
+ assert.equal(p.find('review-filter').props.value,'unseen');
+ assert.ok(p.find('dismiss:'+ids.at(-1).slice(0,12)+'-0'));
+ assert.equal(p.find('confirm:'+real.slice(0,12)+'-0'),undefined);
+ const now=Date.now, later=now()+15*24*60*60*1000;
+ try{
+  Date.now=()=>later;
+  await p.press('refresh-rules');
+  assert.ok(p.find('review-row:'+ids.at(-1)),'expired evidence gaps stay available through their dedicated filter');
+  assert.equal(p.find('dismiss:'+ids.at(-1).slice(0,12)+'-0'),undefined,'expired findings stay read-only');
+ }finally{Date.now=now;}
 });
 
 test('tab navigation reads settings once and reuses a warm ledger snapshot',async t=>{

@@ -4,7 +4,7 @@
 import { roleOf } from './roles.js';
 import { digest } from './ledger.js';
 import { redact } from './privacy.js';
-import { literalCommandWords } from './bash-risk.js';
+import { andChain, literalCommandWords } from './bash-risk.js';
 
 // A run with no recorded end this long after its last sign of life is not
 // shown as running: its session most likely ended without saying so.
@@ -13,9 +13,9 @@ const byTime = (left, right) => left.occurredAt - right.occurredAt || (left.id <
 
 const PACKAGE_TASK = /^(?:npm|pnpm|yarn|bun) (?:run )?(test|typecheck|check-types|type-check|lint|build)(?=[:\s]|$)/;
 const CHECKS = [
-  ['test', /^(?:(?:[\w./-]+\/)?(?:pytest|phpunit|pest)\b|(?:node --test|php artisan test|go test|cargo test|composer test|make test)\b)/],
+  ['test', /^(?:(?:[\w./-]+\/)?(?:pytest|phpunit|pest)\b|(?:claude plugin test|node --test|php artisan test|go test|cargo test|composer test|make test)\b)/],
   ['typecheck', /^(?:(?:[\w./-]+\/)?tsc\b|(?:npx|pnpm exec|bunx) tsc\b)/],
-  ['lint', /^(?:(?:[\w./-]+\/)?(?:eslint|ruff|phpstan)\b|cargo clippy\b)/],
+  ['lint', /^(?:(?:[\w./-]+\/)?(?:eslint|ruff|phpstan)\b|(?:cargo clippy|claude plugin validate)\b)/],
   ['build', /^(?:go|cargo|make|dotnet) build\b/],
 ];
 
@@ -47,13 +47,25 @@ export function checkKind(command) {
   return found && !(found.words?.join(' ').length > MAX_PART) ? found.check.kind : null;
 }
 
+const onlyDescribes = words => words.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word));
+const joined = words => words.map(word => word.replace(/\s/g, '_') || '_').join(' ');
+
+// The kind of check a line such as cd app && npm test 2>&1 is certain to have run, and
+// passed, once the whole line succeeded. Tests come before the other kinds.
+export function chainedCheck(command) {
+  if (typeof command !== 'string' || command.length > 20000) return null;
+  const kinds = (andChain(command) ?? []).filter(words => !onlyDescribes(words)).map(joined)
+    .filter(part => part.length <= MAX_PART).map(part => checkPart(part)?.kind).filter(Boolean);
+  return kinds.includes('test') ? 'test' : kinds[0] ?? null;
+}
+
 // Each literal word stays one word: whitespace inside a quoted argument must not
 // read as a separate command, as in B="x npm test " true.
 function commandCheck(command) {
   const text = typeof command === 'string' ? command.trim() : '';
   const words = text.length <= 4096 ? literalCommandWords(text) : null;
-  if (words?.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word))) return null;
-  const check = words ? checkPart(words.map(word => word.replace(/\s/g, '_') || '_').join(' ')) : findCheck(text);
+  if (words && onlyDescribes(words)) return null;
+  const check = words ? checkPart(joined(words)) : findCheck(text);
   return check && { check, words };
 }
 

@@ -204,6 +204,22 @@ export function literalCommandWords(command) {
     ? tokens.map(token => token.value) : null;
 }
 
+// The commands of a line joined only by &&, each as its words, or null. When such a line
+// succeeds every command in it ran and succeeded. One that can end or change the shell
+// itself, such as exit, proves nothing about those after it.
+const SHELL_CONTROL = new Set(['exit', 'exec', 'return', 'eval', 'source', '.', 'trap', 'alias', 'set', 'shopt', 'enable', 'kill', 'command', 'builtin', 'hash']);
+export function andChain(command) {
+  const { tokens, unknown } = lex(command.trim());
+  if (unknown || tokens.some(token => token.type === 'word' && !token.literal)) return null;
+  const segments = split(tokens);
+  const certain = segments.every(({ words, end }, index) => {
+    const first = words.find(word => !assignment(word));
+    return end === (index === segments.length - 1 ? '\n' : '&&') &&
+      (first ? !KEYWORDS.has(first.value) && !SHELL_CONTROL.has(basename(first.value)) : words.length > 0);
+  });
+  return certain ? segments.map(({ words }) => words.map(word => word.value)) : null;
+}
+
 const assignment = word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
 // Whether the next word begins a command, or the arithmetic of a for loop.
 function startsCommand(tokens) {

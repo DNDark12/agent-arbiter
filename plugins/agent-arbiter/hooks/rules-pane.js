@@ -14,7 +14,7 @@ import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
 import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
 import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,saveReadyRules} from './rule-batches.js';
 import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
-import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
+import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
 import {masterIsEnabled} from './control-state.js';
@@ -566,20 +566,23 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
 function reviewsView($,h,ctx,state,settings,data,inbox=false){
   const pending=review=>review.findings.some(finding=>finding.state==='open');
   const suggested=review=>!pending(review) && review.exemplar.state==='candidate';
-  const hasNotes=review=>review.findings.some(finding=>finding.state==='noted');
+  const isNote=finding=>finding.state==='noted' && !isUnseen(finding);
+  const hasNotes=review=>review.findings.some(isNote),hasUnseen=review=>review.findings.some(isUnseen);
+  const onlyUnseen=review=>review.findings.length>0 && review.findings.every(isUnseen);
   const filter=inbox?'pending':state.reviewFilter;
-  const match={pending:review=>pending(review) || inbox && suggested(review),noted:hasNotes,suggested,
-    completed:review=>!pending(review) && !suggested(review) && !hasNotes(review),all:()=>true};
+  const match={pending:review=>pending(review) || inbox && suggested(review),noted:hasNotes,unseen:hasUnseen,suggested,
+    completed:review=>!pending(review) && !suggested(review) && !hasNotes(review) && !onlyUnseen(review),all:review=>!onlyUnseen(review)};
   const rows=[...data.reviews].reverse().filter(match[filter]);
-  const noted=data.reviews.reduce((sum,review)=>sum+review.findings.filter(finding=>finding.state==='noted').length,0);
+  const noted=data.reviews.reduce((sum,review)=>sum+review.findings.filter(isNote).length,0);
+  const unseen=data.reviews.filter(hasUnseen),unseenCount=unseen.reduce((sum,review)=>sum+review.findings.filter(isUnseen).length,0);
   const reviewState=filter==='noted'?'noted':'open';
-  const waiting=data.reviews.flatMap(review=>review.findings.filter(finding=>finding.state===reviewState));
+  const waiting=filter==='unseen'?[]:data.reviews.flatMap(review=>review.findings.filter(finding=>finding.state===reviewState && !isUnseen(finding)));
   const eligible=waiting.filter(finding=>canAutoReview(state,finding));
   const manualCount=waiting.filter(finding=>state.autoNotes.get(finding.ref)?.decision==='unsure').length;
   const retry=eligible.length>0 && eligible.every(finding=>state.autoNotes.get(finding.ref)?.decision==='failed');
   const answer=(key,label,ref,run)=>h.Button({key,label:state.busy.has(ref)?t('settings.working'):label,onPress:()=>state.busy.has(ref) || state.autoRun?undefined:run()});
   const {visible,controls}=paged($,h,state,inbox?'inbox-reviews':'reviews',rows),usage=judgeUsage(data.projectEvents,ctx.projectId);
-  const visibleFindings=review=>review.findings.filter(finding=>finding.state===reviewState || filter==='all' && finding.state==='noted');
+  const visibleFindings=review=>review.findings.filter(finding=>filter==='unseen'?isUnseen(finding):finding.state===reviewState && !isUnseen(finding) || filter==='all' && isNote(finding));
   const detail=state.detail?.kind==='review'?data.reviews.find(review=>review.id===state.detail.id):null;
   if(detail)return h.Box({flexDirection:'column',gap:1,children:[
     iconButton(h,'back-reviews','←',()=>change($,state,{detail:null})),
@@ -633,7 +636,12 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       children:t('pane.autoDone',state.autoResult)+(state.autoResult.failed?' '+t('pane.autoFailed',state.autoResult):'')})]:[]),
     ...(manualCount?[h.Text({key:'review-manual-count',children:t('pane.autoManual',{count:manualCount})})]:[]),
     ...(!inbox && eligible.length && !state.autoRun?[h.Text({dimColor:true,children:t('pane.autoHint',{model:settings.judgeModel ?? JUDGE_MODEL})})]:[]),
-    ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:state.reviewFilter,options:['pending','noted','suggested','completed','all'].map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
+    ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:state.reviewFilter,options:['pending','noted','unseen','suggested','completed','all'].map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
+    ...(!inbox && unseen.length && ['noted','completed','all'].includes(filter)?[h.Box({key:'unseen-findings',flexDirection:'column',children:[
+      h.Text({children:t('pane.unseen',{count:unseenCount,turns:unseen.length,time:localTime(unseen.at(-1).at)})}),
+      h.Text({dimColor:true,children:t('pane.unseenHint')}),
+      h.Button({key:'show-unseen',label:t('pane.unseenShow'),onPress:()=>{state.pages.reviews=0;change($,state,{reviewFilter:'unseen',detail:null});}}),
+    ]})]:[]),
     ...(visible.length?visible.map(review=>h.Box({key:'review-row:'+review.id,flexDirection:'column',gap:1,children:[
       h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
         roleIcon(h,state.surface,review.citizen?.kind==='main'?'main':review.role,24,{animate:true},t('role.'+review.role)),
@@ -650,10 +658,10 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
         h.Text({children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
         ...(state.autoNotes.has(finding.ref)?[h.Text({dimColor:true,children:t('pane.autoNote',{why:shown(state.autoNotes.get(finding.ref).why)
           || t(state.autoNotes.get(finding.ref).decision==='unsure'?'pane.autoUnsure':'pane.autoModelFailed')})})]:[]),
-        h.Box({flexDirection:'row',gap:1,children:[
+        ...(['open','noted'].includes(finding.state)?[h.Box({flexDirection:'row',gap:1,children:[
           answer('confirm:'+finding.ref,t('pane.confirmFinding'),finding.ref,()=>decide($,ctx,'finding',finding.ref,'confirmed')),
           answer('dismiss:'+finding.ref,t('pane.dismissFinding'),finding.ref,()=>decide($,ctx,'finding',finding.ref,'dismissed')),
-        ]}),
+        ]})]:[]),
       ]})),
       ...(suggested(review)?[h.Box({flexDirection:'column',gap:1,children:[
         h.Text({children:shown(review.exemplar.why)}),
@@ -883,7 +891,7 @@ async function inboxView($,h,ctx,state,settings){
   const ruleLines=(await pendingRuleLines($,ctx).catch(()=>null))?.lines.length ?? 0;
   const detained=docket(data.discipline,Number.MAX_SAFE_INTEGER).filter(record=>record.sanction==='detain' && record.status==='active');
   const needsReview=data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
-  const noted=data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted').length,0);
+  const noted=data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted' && !isUnseen(finding)).length,0);
   const waits=pendingWaits(ctx);
   const section=(role,label,options={})=>h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
     roleIcon(h,state.surface,role,18,options,label),h.Text({bold:true,children:label}),

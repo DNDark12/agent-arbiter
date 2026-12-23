@@ -21,7 +21,7 @@ import { rememberBrief, rememberMainTurn, mainTurnId, noteActivity, judgeRun } f
 import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
 import { beginActivity, beginWait, endActorActivity, recordOutputRate } from './notes.js';
-import { checkKind, verificationCheck, verificationResult } from './history.js';
+import { chainedCheck, checkKind, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
 import { reportRuleWarnings, rulesForPrompt } from './rule-files.js';
@@ -294,8 +294,10 @@ export const register = (on, options = {}) => {
         void refreshStatus($, ctx);
       }
     }
+    // A line joined by && that succeeded ran its check to the end, though it is no single command.
+    const chained=judgedCheck && !check?.key && !result.deny && verificationResult({key:true},result).outcome==='passed'?chainedCheck(e.command):null;
     if(ctx)noteActivity(ctx,actor,{tool:e.tool,target:data.file?.path ?? data.command,status:result.deny?'denied':result.isError?'error':'completed',
-      ...(judgedCheck?{check:check?.key?{kind:check.kind,outcome:outcome ?? 'unknown'}:{kind:judgedCheck,outcome:'unattributed'}}:{})},data.turnId);
+      ...(judgedCheck?{check:check?.key?{kind:check.kind,outcome:outcome ?? 'unknown'}:chained?{kind:chained,outcome:'passed'}:{kind:judgedCheck,outcome:'unattributed'}}:{})},data.turnId);
     // A spawn the Arbiter moved to another model: say so to whoever started it.
     const spawnNote=e.tool_use_id && !result.deny?takeSpawnNote(e.tool_use_id):null;
     if(spawnNote)result={...result,context:[...(Array.isArray(result.context)?result.context:[]),spawnNote]};

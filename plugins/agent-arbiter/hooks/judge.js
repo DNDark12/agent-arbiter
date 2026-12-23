@@ -49,6 +49,10 @@ export const BASES = ['shown', 'absent'];
 export const needsDecision = (finding, difficulty) => finding.basis !== 'absent' && (finding.severity === 'high' ||
   (finding.severity === 'medium' && (difficulty !== 'easy' || WEIGHTY_DIMENSIONS.has(finding.dimension))));
 
+// Such a finding repeats turn after turn and no answer can settle it, so the panel counts
+// these in one place instead of listing each with its buttons.
+export const isUnseen = finding => finding.basis === 'absent' && ['noted', 'expired'].includes(finding.state);
+
 const briefs = new Map();
 const activity = new Map();
 // Per run, when it last wrote each file: kept apart from the activity window,
