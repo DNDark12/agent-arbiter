@@ -368,8 +368,9 @@ test('a link or a move does not hide where a write lands',async t=>{
  for(const command of [`ln -s ${FAKE} lnk && echo x > lnk/f`,`ln -s ${FAKE} src && echo x > src/arbiter-trust-test/f`,'ln -s .claude c && echo x > c/settings.json','ln -s .claude c; ln -s c d; echo x > d/settings.json',
   `ln -s "$X" lnk && echo x > lnk/f`,'ln .claude/settings.json s.json',`ln ${FAKE}/x x`,'cp -as .claude d && echo x > d/settings.json',`cp --symb ${FAKE} o && echo x > o/f`,'cp --lin .claude/settings.json s.json',
   `ln -sfn ${FAKE} old && echo x > old/f`,`rm -rf dist && ln -s ${FAKE} dist && echo x > dist/f`,`ln -s ${FAKE}/* . && echo x > y`,
-  Array.from({length:20},(_,n)=>`ln -s l${n+1} l${n}`).join(';')+`; ln -s ${FAKE} l20; echo x > l0`,`mv ${FAKE}/x a.txt`,'mv "$X" a.txt',`mv ${FAKE}/other/* src/`])
+  `ln -s ${FAKE} lnk; mv lnk m; echo x > m/f`,`ln -s ${FAKE} lnk; echo x > LNK/f`,`function f { echo x > lnk/f; }; ln -s ${FAKE} lnk; f`,'ln -Ssx .claude/settings.json s','ln -- .claude/settings.json -s',
+  `ln -s ${project}/src /tmp/zz/l; rm -rf /tmp/zz/l/a`,`ln -s ${project}/src /tmp/zz/l; rm -rf /tmp/zz/k/../l/a`,`ln -s ${project}/src /tmp/zz/l; mv /tmp/zz/l /tmp/zz/m; rm -rf /tmp/zz/m/a`,`mv ${FAKE}/x a.txt`,'mv "$X" a.txt',`mv ${FAKE}/other/* src/`])
   assert.equal((await bash(w,ctx,command)).asked,true,command);
- for(const command of [`ln -s ${FAKE} lnk`,`ln -s ${FAKE} dist && echo x > dist/f`,'ln -s src b && echo x > b/f',`ln -s ${FAKE} lnk && echo x > src/f`,'ln a.txt b.txt','mv src/* old/','mv * old/','mv "src/$X" old/','mv /tmp/q/x a.txt','f=$(mktemp); sed s/a/b/ a.txt > $f && mv $f a.txt'])
+ for(const command of [`ln -s ${FAKE} lnk`,'ln -s src b && echo x > b/f','ln -s ../dist src/d && echo x > log','for d in . a; do ln -s $PWD/$d/node_modules /tmp/zz/$d/node_modules; done; echo x > log','ln -s $PWD/node_modules /tmp/zz/w/node_modules; echo x > /tmp/zz/w/a; rm -rf /tmp/zz/w','ln a.txt b.txt','mv src/* old/','mv * old/','mv "src/$X" old/','mv /tmp/q/x a.txt','f=$(mktemp); sed s/a/b/ a.txt > $f && mv $f a.txt'])
   {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
 });

@@ -308,11 +308,11 @@ function operands(words, takesValue = []) {
   return result;
 }
 
-// The operands of cp, mv or ln and the folder its -t names, read as getopt does: letters
+// The operands of cp, mv or ln, the folder its -t names and its other options, read as getopt does: letters
 // can be joined, a value can follow in the same word, and a long name can be shortened.
 function copyOperands(args) {
-  const paths = [];
-  let folder = null;
+  const paths = [], names = [];
+  let folder = null, letters = '';
   for (let i = 0; i < args.length; i++) {
     const word = args[i], arg = word.value;
     if (arg === '--') { paths.push(...args.slice(i + 1)); break; }
@@ -320,11 +320,14 @@ function copyOperands(args) {
     const long = /^--([a-z-]+)(=?)/.exec(arg);
     const cut = long ? long[0].length : arg.search(/[tS]/) + 1;
     const name = long ? ['target-directory', 'suffix'].find(item => item.startsWith(long[1])) : { t: 'target-directory', S: 'suffix' }[arg[cut - 1]];
+    if (long) names.push(long[0]); else letters += arg.slice(1, name ? cut - 1 : arg.length);
     if (!name) continue;
     const value = (long ? long[2] : arg.length > cut) ? afterOption(word, cut) : args[++i];
     if (name === 'target-directory' && value) folder = value;
   }
-  return { paths, folder };
+  // Whether an option is given: by one of its letters, or by a long name, whole or shortened.
+  const has = (short, ...longs) => [...short].some(letter => letters.includes(letter)) || names.some(name => longs.some(item => item.startsWith(name)));
+  return { paths, folder, has };
 }
 const afterOption = (word, length) => ({ ...word, value: word.value.slice(length),
   ...(word.refs && { refs: word.refs.map(ref => ({ ...ref, start: ref.start - length, end: ref.end - length })) }) });
@@ -679,16 +682,16 @@ function analyze(command, cwd, depth, home, nearby, present) {
   // copy of something now lies there, so removing that place is no longer routine.
   // links: what the new links point at. A hard link shares the file, so it counts as taken.
   const place = (args, base, { tree = false, moves = false, contents = false, symbolic = false, hard = false } = {}) => {
-    const values = args.map(word => word.value), { paths, folder } = copyOperands(args);
+    const { paths, folder, has } = copyOperands(args);
     const destination = folder ?? paths.at(-1), sources = folder ? paths : paths.slice(0, -1);
     if (!destination) return;
     const written = result.actions.length;
     add('file.write', destination, true, base);
     const extra = {};
-    const whole = values.some(value => /^(?:-[A-Za-z]*T|--no-target-directory$)/.test(value));
+    const whole = has('T', '--no-target-directory');
     if (sources.length) extra.into = sources.map(word => whole || contents && word.value.endsWith('/') ? '*' : copiedName(word));
     if (tree) extra.tree = true;
-    if (symbolic && base !== REMOTE) extra.links = sources.map(word => { const [found, ...more] = fill(word); return more.length || found.first >= 0 ? null : found.value; });
+    if (symbolic && base !== REMOTE) extra.links = [...new Set(sources.flatMap(word => fill(word).map(({ value, first, wild }) => first >= 0 || wild ? null : value)))];
     const finish = () => { for (const item of result.actions.slice(written)) Object.assign(item, extra); };
     if (!moves && !hard || base === REMOTE) return finish();
     const places = sources.flatMap(word => locate(word, base)), from = places.filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
@@ -908,15 +911,14 @@ function analyze(command, cwd, depth, home, nearby, present) {
       return;
     }
     if (name === 'cp') {
-      const flag = (letters, ...names) => values.some(value => new RegExp(`^-[A-Za-z]*[${letters}]`).test(value) || /^--[a-z]/.test(value) && names.some(item => item.startsWith(value)));
-      const recursive = flag('aRr', '--recursive', '--archive');
-      place(args, childDirectory, { tree: recursive, contents: recursive, symbolic: flag('s', '--symbolic-link'), hard: flag('l', '--link') });
+      const { has } = copyOperands(args), recursive = has('aRr', '--recursive', '--archive');
+      place(args, childDirectory, { tree: recursive, contents: recursive, symbolic: has('s', '--symbolic-link'), hard: has('l', '--link') });
       return;
     }
     if (name === 'mv') { place(args, childDirectory, { tree: true, moves: true }); return; }
     if (name === 'ln') {
       // One operand: the link gets the same name in the current folder.
-      const { paths, folder } = copyOperands(args), symbolic = values.some(value => /^(?:-[A-Za-z]*s|--sy)/.test(value));
+      const { paths, folder, has } = copyOperands(args), symbolic = has('s', '--symbolic');
       place(paths.length === 1 && !folder ? [...args, literalWord('.')] : args, childDirectory, { tree: true, symbolic, hard: !symbolic });
       return;
     }
@@ -1080,7 +1082,8 @@ function analyze(command, cwd, depth, home, nearby, present) {
       const earlier = values.get(name), replaces = runs && steady && !compound && !functions;
       values.set(name, replaces || earlier === undefined ? found : earlier && found && [...new Set([...earlier, ...found])]);
       if (!found) sure.delete(name);
-      else if (runs) { if (!steady && !sure.has(name)) hoped.push(name); sure.add(name); }
+      // The body of a loop runs only with its variable set, whatever came before the loop.
+      else if (runs) { if (!steady && !items && !sure.has(name)) hoped.push(name); sure.add(name); }
     }
     if (words.some(word => word.value === 'cd') && (conditional || after === '|' || after === '&')) doubt();
     else if (words[0]?.value === 'cd' && !(steady && arrived)) moved = true;

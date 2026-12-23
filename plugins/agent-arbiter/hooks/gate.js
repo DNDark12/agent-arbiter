@@ -295,34 +295,23 @@ const CLAUDE_REST=new RegExp('(?:^|/)(?:\\.claude/(?:settings(?:\\.local)?\\.jso
 const claudeRest=(rest,names,tree)=>[rest,...names.map(name=>rest+'/'+name)].some(path=>CLAUDE_REST.test(path) || tree && /(?:^|\/)\.claude$/i.test(path));
 // True when a move earlier in the command, or any move in a loop, left files in the
 // folder being removed: they may be the only copy.
-// Where a write really lands when its path goes through a link the same command makes.
-// '*' when the command does not show it.
-async function throughLinks($,links,index,looped,target){
-  const found=new Set(),queue=[target];
-  for(const path of queue)for(const {at,folder,standing,names,sources} of links){
-    if(at===index || !looped && at>index)continue;
-    for(const [n,source] of sources.entries()){
-      let link=folder+'/'+names[n];
-      if(!standing && within(path,folder))link=folder;
-      else if(PATTERN.test(names[n]) && within(path,folder) && path!==folder){
-        // Any name in the folder, except one that a folder already has.
-        const taken=folder+'/'+path.slice(folder.length+1).split('/')[0];
-        if(!await isFolder($,taken))found.add('*');
-        continue;
-      }
-      if(!within(path,link))continue;
-      const real=source===null?'*':absolutePath(source+path.slice(link.length),link.slice(0,link.lastIndexOf('/')) || '/');
-      if(found.has(real))continue;
-      found.add(real);
-      if(found.size>16)return new Set(['*']);
-      if(real!=='*')queue.push(real);
+// What the links a command makes lead to, when that is not plainly this project or a
+// temporary folder. A write in the same command could go through one under many names, so
+// the link itself is judged and its path is not followed.
+async function linkedPlaces($,ctx,item,trees){
+  const found=[],input=item.pathHint ?? item.target,from=[input.slice(0,input.lastIndexOf('/')) || '/'];
+  // A relative link counts from the folder it is put in: the parent, or what stands there.
+  if(await $.fs.exists(input))from.push(input);
+  for(const source of item.links){
+    for(const path of source===null?[null]:source.startsWith('/')?[source]:from.map(folder=>folder+'/'+source)){
+      const {resolved,kind,base}=path===null?{resolved:null,kind:null,base:null}:await placeOf($,ctx,path,{subtree:true,trees});
+      // Only a link into Arbiter's own data is refused; one to a folder that holds it asks.
+      const court=kind==='court' && (await placeOf($,ctx,path,{trees})).kind==='court';
+      if(kind)found.push({action:court?'file.arbiter':'file.protected',target:resolved ?? '*'});
+      else if(!base && !TEMP_ROOTS.some(root=>(resolved ?? '').startsWith(root+'/')))found.push({action:'file.external',target:resolved ?? '*'});
     }
   }
   return found;
-}
-async function isFolder($,path){
-  try{const info=await $.fs.stat(path,{resolve:true});return info.kind==='dir' && !info.isLink;}
-  catch{return false;}
 }
 const LOOPS=/(?:^|[\s;&|(])(?:for|while|until)\s|\)\s*\{/;
 function receivedFiles(landings,index,looped,removed){
@@ -347,15 +336,10 @@ async function defaultActions($,ctx,event){
   const landings=[];
   if(actions.some(item=>item.action==='fs.remove'))for(const [at,item] of actions.entries())
     if(item.moved)landings.push({at,path:item.target==='*'?null:await resolvedPath($,item.pathHint ?? item.target,ctx.root),names:item.into ?? ['*']});
-  const links=[];
-  for(const [at,item] of actions.entries())if(item.links?.length && item.target!=='*'){
-    // The link goes inside a folder that stands there, unless the command may have taken it away.
-    const gone=actions.some((other,n)=>n!==at && (looped || n<at) && (other.action==='fs.remove' && (other.target==='*' || within(item.target,other.target) || PATTERN.test(other.target)) ||
-      other.taken || other.moved && other.from?.some(path=>within(item.target,path) || PATTERN.test(path))));
-    links.push({at,folder:item.target,names:item.into,sources:item.links,standing:!gone && await isFolder($,item.target)});
-  }
-  if(links.length)for(const [index,item] of [...actions.entries()])if(item.action==='file.write' && item.target!=='*')
-    for(const target of await throughLinks($,links,index,looped,item.target))actions.push({action:'file.write',target,...(item.into && {into:item.into}),...(item.tree && {tree:true})});
+  const linking=actions.filter(item=>item.links?.length && item.target!=='*');
+  for(const item of linking)if(actions.some(other=>other!==item && other.action==='file.write'))result.push(...await linkedPlaces($,ctx,item,trees));
+  // Removing a path below a new link empties the folder it leads to.
+  const throughLink=path=>linking.length>0 && (path.split('/').includes('..') || actions.some(item=>item.from?.length) || linking.some(item=>fold(path).startsWith(fold(item.target)+'/')));
   for(const [index,{pathHint,into:names=[],tree,from=[],moved,links:_,taken,open,rest='',remote,...item}] of actions.entries()){
     if(item.action!=='file.write' && item.action!=='fs.remove'){result.push(item);continue;}
     const removal=item.action==='fs.remove';
@@ -399,7 +383,7 @@ async function defaultActions($,ctx,event){
     // The contents of a temporary folder are as disposable as the folder; those of /tmp itself are not.
     const disposable=temporary && (!PATTERN.test(name) || !PATTERN.test(folder) && TEMP_ROOTS.some(root=>folder.startsWith(root+'/')));
     const routine=!kind && removal && (disposable || inside && resolved!==base && REGENERABLE.has(name)) &&
-      !receivedFiles(landings,index,looped,resolved);
+      !receivedFiles(landings,index,looped,resolved) && !throughLink(input);
     result.push({...item,...(routine?{safe:true}:{})});
     if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved});
     else if(!inside && !temporary)result.push({action:'file.external',target:resolved});

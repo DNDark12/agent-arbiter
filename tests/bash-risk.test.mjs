@@ -188,7 +188,7 @@ test('a write is followed to where the command shows it going', () => {
     ['mut(){ cp "$1" /tmp/s/m.bak; }; mut a', ['/tmp/s/m.bak']], ['S=$(make-dir); echo x > $S/a', ['* rest:a']], ['S=$(make-dir); echo x > $S/.claude/settings.json', ['* rest:.claude/settings.json']],
     ['echo x > src/$name.txt', ['/project/src/*.txt open']], ['echo x > src/$dir/a.txt', ['/project/src/* open rest:a.txt']], ['echo x > ../out/$n', ['/out/* open']], ['touch app/[id]/page.tsx', ['/project/app/* open rest:page.tsx']],
     ['for f in a.js b.js; do cp $f /tmp/s/$f; done', ['/tmp/s/a.js', '/tmp/s/b.js']], ['for f in /etc/hosts src/a; do sed -i s/a/b/ $f; done', ['/etc/hosts', '/project/src/a']], ['for f in src/*.ts; do echo x > $f; done', ['/project/src/*.ts']],
-    ['for f in $(ls); do echo x > $f; done', ['*']], ['while read f; do echo x > $f; done', ['*']], ['S=/tmp/a; read S; echo x > $S/b', ['* rest:b']], ['echo x > "$OUT"', ['*']], ['cd "$W"; echo x > a', ['*']], ['echo x > $TMPDIR/a', ['/tmp/a']],
+    ['c && for f in a b; do echo x > /srv/$f; done; echo x > /srv/$f', ['/srv/a', '/srv/b', '/srv/* open']], ['for f in $(ls); do echo x > $f; done', ['*']], ['while read f; do echo x > $f; done', ['*']], ['S=/tmp/a; read S; echo x > $S/b', ['* rest:b']], ['echo x > "$OUT"', ['*']], ['cd "$W"; echo x > a', ['*']], ['echo x > $TMPDIR/a', ['/tmp/a']],
     ['echo x >& /srv/a', ['/srv/a']], ['echo x >&2', []], ['echo x 2>&1', []], ['exec 3>&-', []],
     ['dd if=a of=$PWD/b', ['/project/b']], ['cp --target-directory=$PWD/b a', ['/project/b']], ['docker exec app touch /x/a', ['* remote']], ['docker exec app cat a > b', ['/project/b']],
   ]) assert.deepEqual(writes(command), expected, command);
