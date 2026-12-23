@@ -16,7 +16,7 @@ import { redact, maskText, SECRET_FILE } from './privacy.js';
 import { loadProjectSettings } from './project-rules.js';
 import { citizenSummary, disciplineState, runRecord } from './discipline.js';
 import { roleOf, effectiveRole, briefProfile } from './roles.js';
-import { autoApproveRules, canClassifyReview, classifyReview } from './rule-batches.js';
+import { canClassifyReview, classifyReview, saveReadyRules } from './rule-batches.js';
 import { mainCitizen } from './citizens.js';
 
 // The default; a project may choose another in its settings (judgeModel).
@@ -395,8 +395,9 @@ export async function decideFinding($, ctx, reviews, ref, decision, source) {
       reviewId:finding.review.id,finding:finding.item.index,decision,source,sequence:latest.decisionSequence+1,
     });
   });
-  if (id && needsClassification) void classifyReview($,ctx,finding.review.id).catch(() => {});
-  else if (id && decision === 'confirmed') void autoApproveRules($,ctx).catch(() => {});
+  // Rules that are ready do not wait for another finding's classification, which can be off or
+  // fail. A dismissal counts too: it can take away what kept a confirmed rule waiting.
+  if (id) void saveReadyRules($,ctx).catch(() => 0).then(() => needsClassification?classifyReview($,ctx,finding.review.id):null).catch(() => {});
   return id;
 }
 

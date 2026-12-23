@@ -170,7 +170,11 @@ export function safeRuleText(value, scope) {
 }
 
 const sameText = (a, b) => a.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ') === b.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ');
-const ruleLine = rule => '- ' + rule.text;
+// A line Arbiter adds without a press carries its rule's key, so the same words written by
+// hand are never mistaken for it, wherever they stand. Agents are not sent the marker.
+const plainLine = rule => '- ' + rule.text;
+const ruleLine = rule => plainLine(rule) + (rule.marked ? ` <!-- arbiter:${rule.id} -->` : '');
+const withoutMarker = line => line.replace(/ <!-- arbiter:[a-z0-9-]+ -->$/, '');
 const fullDocument = rules => HEADING + '\n\n' + rules.map(ruleLine).join('\n') + '\n';
 const linkText = 'Read and follow the [Agent Arbiter rules]';
 const hasGlobalImport = (text, ctx) => markdownLines(text).some(line =>
@@ -237,6 +241,9 @@ async function prepareScope($, ctx, scope, additions, catalog) {
   } else {
     const memory = await resolveMemory($, ctx);
     const file = await inspectFile($, `${memory}/${RULE_FILE}`);
+    // Words that already stand there are the person's: the rule uses that line, unmarked.
+    const standing = new Set(markdownLines(file.text));
+    additions = additions.map(rule => rule.auto && !standing.has(plainLine(rule)) ? { ...rule, marked: true } : rule);
     const entry = await inspectFile($, `${memory}/MEMORY.md`);
     const local = prepare(file, publish(file.text));
     const index = prepare(entry, appendLines(entry.text, ['- [Agent Arbiter project rules](ARBITER.md)']));
@@ -312,19 +319,22 @@ function withoutLines(text, remove) {
   return text.split(/(?<=\n)/).filter((_, index) => !removed.has(index)).join('');
 }
 
-// Take back a rule that was saved automatically. The catalog remembers it, so only the
-// person can approve it again.
+// Take back a rule that was saved automatically. Only the marked line goes. Without a marker,
+// or with several copies of the marked line, nothing shows which text is Arbiter's: all of it
+// stays, unapproved. The catalog remembers the rule, so only the person can approve it again.
 export function removeAutoRule($, ctx, id) {
   return withRuleLock($, ctx, async () => {
     const catalog = await getCatalog($, ctx, 'project'), rule = catalog.rules.find(item => item.id === id && item.auto);
     if (!rule) return false;
-    const memory = await declaredMemory($, ctx), line = new Set([ruleLine(rule)]);
-    const files = [await inspectFile($, repoFile(ctx))];
+    const memory = await declaredMemory($, ctx), files = [await inspectFile($, repoFile(ctx))], updates = [];
     if (memory) files.push(await inspectFile($, `${await verifyMemoryPath($, ctx, memory, true)}/${RULE_FILE}`));
-    const updates = files.filter(file => file.exists).map(file => prepare(file, withoutLines(file.text, line)));
+    if (rule.marked) for (const file of files.filter(file => file.exists)) {
+      const copies = markdownLines(file.text, (line, index) => line === ruleLine(rule) ? index : -1).filter(index => index >= 0);
+      if (copies.length === 1) updates.push(prepare(file, file.text.split(/(?<=\n)/).toSpliced(copies[0], 1).join('')));
+    }
     for (const update of updates) await writeFile($, update);
     await saveJson($, scopePath(ctx, 'project'), { ...catalog, rules: catalog.rules.filter(item => item !== rule),
-      removed: [...(catalog.removed ?? []).filter(item => item.id !== id), { id, at: Date.now() }] });
+      removed: [...(catalog.removed ?? []).filter(item => item.id !== id), { id, at: Date.now(), scope: rule.scope, text: rule.text, role: rule.role }] });
     return true;
   });
 }
@@ -516,6 +526,6 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     ...project.rules.filter(rule => localLines.has(ruleLine(rule))).map(rule => ['project',rule.id,rule.revision]),
     ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
   ]);
-  return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.join('\n') : '',
+  return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.map(withoutMarker).join('\n') : '',
     lines, available, managedRules, receipts, unapproved, warnings: docs.warnings };
 }

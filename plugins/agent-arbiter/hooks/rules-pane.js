@@ -12,7 +12,7 @@ import { progressGraph, progressItems, progressTitle } from './progress-view.js'
 import { readProjectShared, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
 import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
-import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,autoApproveRules} from './rule-batches.js';
+import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,saveReadyRules} from './rule-batches.js';
 import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
@@ -796,7 +796,7 @@ async function settingsView($,h,ctx,state,settings){
       toggle('toggle-auto-rules',t('settings.autoRules'),settings.autoRules===true,()=>runAction($,ctx,async()=>{
         const saved=await updateProjectSettings($,ctx,latest=>({...latest,autoRules:latest.autoRules!==true}));
         if(!saved.autoRules)return;
-        const count=await autoApproveRules($,ctx);
+        const count=await saveReadyRules($,ctx);
         if(count)return t('pane.ruleBatchSaved',{count});
       })),
       h.Text({dimColor:true,children:t('settings.autoRulesHint')}),

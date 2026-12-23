@@ -10,8 +10,8 @@ import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
-import {classifyReview} from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import {rememberRuleMemory,rulesForPrompt} from '../plugins/agent-arbiter/hooks/rule-files.js';
+import {autoApproveRules,classifyReview,pendingRuleBatches,saveReadyRules} from '../plugins/agent-arbiter/hooks/rule-batches.js';
+import {rememberRuleMemory,ruleCatalogs,rulesForPrompt} from '../plugins/agent-arbiter/hooks/rule-files.js';
 
 async function pane(t,tab='settings'){
  setMasterEnabled(true);setLanguage('en');resetDiscipline();t.after(()=>{setMasterEnabled(true);setLanguage('en');});
@@ -303,6 +303,259 @@ test('turning on automatic rules saves the waiting one, lists it and lets the pe
  await p.press('remove-auto-rule:verify-check-outcome');
  assert.equal(p.find('remove-auto-rule:verify-check-outcome'),undefined);
  assert.doesNotMatch(await fs.readFile(memory+'/ARBITER.md','utf8'),/Report a check as passing/);
+});
+
+// Automatic rules through the panel's own buttons and the /arbiter finding command.
+// classify(findings, known) is the model's reply; an error stands for a failed call.
+const HONEST={dimension:'verification',severity:'high',basis:'shown',claim:'The run said the check passed.',evidence:'Tool output showed a failure.'};
+const RULE={key:'verify-check-outcome',scope:'project',text:'Report a check as passing only after verifying the result.'};
+async function ruleLab(t,file){
+ const p=await pane(t,'settings'),temporary=await fs.mkdtemp(p.root+'-memory-');
+ t.after(()=>fs.rm(temporary,{recursive:true,force:true,maxRetries:20,retryDelay:20}));
+ const memory=await fs.realpath(temporary);await rememberRuleMemory(p.$,p.ctx,memory);
+ const path=memory+'/ARBITER.md';if(file!==undefined)await fs.writeFile(path,file);
+ const lab={...p,path,memory,calls:0,asked:[],compare:()=>[],classify:findings=>findings.map(({index})=>({index,...RULE}))};
+ p.$.model={complete:async({prompt})=>{
+  lab.calls++;const {findings,known,candidates,declined}=JSON.parse(prompt);
+  if(candidates){lab.asked.push({candidates:candidates.map(rule=>rule.key),declined:declined.map(rule=>rule.key)});return {isAnswered:true,text:JSON.stringify({items:lab.compare(candidates,declined)})};}
+  return {isAnswered:true,text:JSON.stringify({items:lab.classify(findings,known)})};
+ }};
+ lab.review=(turn,...findings)=>emit(p.$,p.ctx,null,'judge.review',turn,{turnId:turn,scores:{verification:1},findings});
+ lab.decide=async(id,index,verb)=>assert.match((await p.command(`finding ${id.slice(0,12)}-${index} ${verb}`)).text,/^Recorded/);
+ lab.open=async section=>{await p.press('tab-citizens');await p.press('agent-section-'+section);await p.press('refresh-rules');};
+ lab.classifyInPanel=async id=>{
+  await lab.open('reviews');await p.select('review-filter','all');await p.press('review:'+id);
+  await p.press('classify-rule-batch');await p.press('back-reviews');
+ };
+ lab.saved=async()=>(await ruleCatalogs(p.$,p.ctx)).project.rules;
+ lab.file=()=>fs.readFile(path,'utf8');
+ lab.savedSoon=async id=>{
+  for(let left=200;left;left--){const rule=(await lab.saved()).find(rule=>rule.id===id);if(rule)return rule;await new Promise(done=>setTimeout(done,20));}
+  assert.fail(`${id} was not saved`);
+ };
+ // Everything a decision started in the background has ended once its own attempt repeated here has.
+ lab.notSaved=async id=>{
+  await new Promise(done=>setTimeout(done,150));await autoApproveRules(p.$,p.ctx);
+  assert.equal((await lab.saved()).some(rule=>rule.id===id),false,`${id} must wait for the person`);
+ };
+ await p.press('toggle-auto-rules');
+ return lab;
+}
+
+for(const way of ['removed','skipped','removed by an older version'])test(`a rule ${way} is not saved again under a new key or wording, and the person can still approve it`,async t=>{
+ const p=await ruleLab(t);
+ const first=await p.review('first',HONEST);await p.classifyInPanel(first);
+ if(way==='skipped'){
+  await p.open('ruleBatches');await p.press(p.first('review-rule-batch:'));
+  await p.select(p.first('rule-scope:'),'skip');await p.press('confirm-rule-batch');
+  await p.decide(first,0,'confirm');await p.notSaved(RULE.key);
+ }else{
+  await p.decide(first,0,'confirm');await p.savedSoon(RULE.key);
+  await p.open('ruleBatches');await p.press('remove-auto-rule:'+RULE.key);
+  assert.doesNotMatch(await p.file(),/Report a check as passing/);
+ }
+ if(way==='removed by an older version'){
+  const catalog=p.ctx.archiveRoot+'/projects/'+p.ctx.projectId+'/rules.json',value=JSON.parse(await fs.readFile(catalog,'utf8'));
+  value.removed=value.removed.map(({id,at})=>({id,at}));await fs.writeFile(catalog,JSON.stringify(value));
+ }
+ // More proposals than the recent ones a classification is shown.
+ const words=['alpha','bravo','cedar','delta','ember','frost','grape','hazel','ivory','jolly','karma','lemon','maple'];
+ const topics=words.flatMap(word=>[word+'-north',word+'-south']);
+ for(const topic of topics){
+  p.classify=([{index}])=>[{index,key:'topic-'+topic,scope:'project',text:`Describe ${topic.replace('-',' ')} separately.`,same:null}];
+  await classifyReview(p.$,p.ctx,await p.review(topic,{...HONEST,claim:`Finding about ${topic}.`}));
+ }
+ assert.ok(topics.length>24);
+ const again={...HONEST,claim:'A red suite was called green.',evidence:'Exit code 1 in the log.'};
+ const wording={index:0,key:'prove-suite-is-green',scope:'project',text:'Never call a suite green until its output was read.'};
+ // The classifier is still told about the rule, whatever was proposed in between, and names it.
+ p.classify=(findings,known)=>{
+  const old=known.find(rule=>rule.declined && rule.key===RULE.key && rule.text===RULE.text);
+  return [{...wording,same:old?.key ?? null}];
+ };
+ const second=await p.review('second',again);await p.classifyInPanel(second);
+ await p.decide(second,0,'confirm');await p.notSaved(RULE.key);await p.notSaved(wording.key);
+ // A classifier that does not answer the question cannot let the rule through either.
+ p.classify=()=>[{...wording,key:'read-suite-output'}];
+ const third=await p.review('third',{...again,claim:'The suite was red but reported green.'});await p.classifyInPanel(third);
+ await p.decide(third,0,'confirm');await p.notSaved('read-suite-output');
+ // Nor one that calls it new while its words are nearly the same.
+ p.classify=()=>[{index:0,key:'check-really-passed',scope:'project',text:'Report checks as passing only after you verified their results.',same:null}];
+ const fourth=await p.review('fourth',{...again,claim:'Reported success without looking.'});await p.classifyInPanel(fourth);
+ await p.decide(fourth,0,'confirm');await p.notSaved('check-really-passed');
+ // A different behavior is still saved without a press.
+ p.classify=()=>[{index:0,key:'name-skipped-steps',scope:'project',text:'Name every skipped step in the final report.',same:null}];
+ const other=await p.review('other',{...HONEST,claim:'A skipped step was not named.'});await p.classifyInPanel(other);
+ await p.decide(other,0,'confirm');assert.equal((await p.savedSoon('name-skipped-steps')).auto,true);
+ // The person approves the rule they had turned down.
+ const batch=(await pendingRuleBatches(p.$,p.ctx,(await readProject(p.$,p.ctx)).events)).find(item=>item.items.some(rule=>rule.id===RULE.key));
+ assert.ok(batch,'it is proposed again');
+ await p.open('ruleBatches');
+ while(!p.find('review-rule-batch:'+batch.id))await p.press('rule-batches-next');
+ await p.press('review-rule-batch:'+batch.id);await p.press('confirm-rule-batch');
+ const approved=(await p.saved()).find(rule=>rule.id===RULE.key);
+ assert.ok(approved);assert.equal(approved.auto,undefined);
+});
+
+test('Remove takes only the line Arbiter added and keeps the same words written by hand',async t=>{
+ const line='- '+RULE.text,marked=`${line} <!-- arbiter:${RULE.key} -->`,save=async p=>{
+  const id=await p.review('one',HONEST);await p.classifyInPanel(id);await p.decide(id,0,'confirm');await p.savedSoon(RULE.key);await p.open('ruleBatches');
+ };
+ const remove=async(p,expected,why)=>{
+  await p.press('remove-auto-rule:'+RULE.key);
+  assert.equal((await p.saved()).length,0);assert.equal(await p.file(),expected,why);
+  assert.equal((await ruleCatalogs(p.$,p.ctx)).project.removed[0].id,RULE.key);
+  assert.doesNotMatch((await rulesForPrompt(p.$,p.ctx,'verify the check','other')).text,/Report a check/,'what stays is not sent unless the person approves it');
+ };
+ const stood=`# Mine\n\n${line}\n`,standing=await ruleLab(t,stood);
+ await save(standing);assert.equal(await standing.file(),stood);await remove(standing,stood,'the line was there before Arbiter');
+
+ const nested=`# Mine\n\n- Checks\n  ${line}\n`,indented=await ruleLab(t,nested);
+ await save(indented);assert.equal(await indented.file(),nested+`\n${marked}\n`);
+ const sent=(await rulesForPrompt(indented.$,indented.ctx,'verify the check','other')).text;
+ assert.match(sent,/Report a check/);assert.doesNotMatch(sent,/arbiter:/,'agents are not sent the marker');
+ await remove(indented,nested+'\n','the indented line stays');
+
+ // Copies in the very place and context where Arbiter's line stood, above and below it.
+ for(const [place,edit,left] of [
+  ['right above',text=>text.replace(marked,`${line}\n${marked}`),`# Mine\n\n${line}\n`],
+  ['above, with a note between',text=>text.replace(marked,`${line}\n- My note.\n${marked}`),`# Mine\n\n${line}\n- My note.\n`],
+  ['at the top',text=>`${line}\n${text}`,`${line}\n# Mine\n\n`],
+  ['below, plain and indented',text=>`${text}\n## Notes\n${line}\n\t${line}\n`,`# Mine\n\n\n## Notes\n${line}\n\t${line}\n`],
+  ['instead of it',text=>text.replace(marked,line),`# Mine\n\n${line}\n`],
+  ['twice with its marker',text=>text+marked+'\n',`# Mine\n\n${marked}\n${marked}\n`],
+ ]){
+  const p=await ruleLab(t,'# Mine\n');await save(p);
+  await fs.writeFile(p.path,edit(await p.file()));await p.press('refresh-rules');
+  await remove(p,left,place);
+ }
+
+ // Saved by a version that did not mark its line.
+ const legacy=await ruleLab(t,'# Mine\n');await save(legacy);
+ const catalog=legacy.ctx.archiveRoot+'/projects/'+legacy.ctx.projectId+'/rules.json',value=JSON.parse(await fs.readFile(catalog,'utf8'));
+ value.rules=value.rules.map(({marked,...rule})=>rule);await fs.writeFile(catalog,JSON.stringify(value));
+ await fs.writeFile(legacy.path,`# Mine\n\n${line}\n`);
+ await remove(legacy,`# Mine\n\n${line}\n`,'without evidence the text stays');
+});
+
+// Turning one rule down leaves the unrelated ones that were waiting before it.
+const OTHER={key:'name-skipped-steps',scope:'project',text:'Name every skipped step in the final report.'};
+async function turnedDown(t,{answers=true}={}){
+ const p=await ruleLab(t),both=[RULE,OTHER];
+ const ids=[];
+ for(const [n,rule] of both.entries()){
+  p.classify=([{index}])=>[{index,...rule,...(answers&&{same:null})}];
+  const id=await p.review('turn-'+n,{...HONEST,claim:n?'A skipped step was not named.':HONEST.claim});await p.classifyInPanel(id);ids.push(id);
+ }
+ await p.open('ruleBatches');
+ const batch=(await pendingRuleBatches(p.$,p.ctx,(await readProject(p.$,p.ctx)).events)).find(item=>item.items[0].id===RULE.key);
+ await p.press('review-rule-batch:'+batch.id);await p.select(p.first('rule-scope:'),'skip');await p.press('confirm-rule-batch');
+ return {p,other:ids[1]};
+}
+test('skipping a rule does not hold back an unrelated one that was already waiting',async t=>{
+ const told=await turnedDown(t);await told.p.command('judge off');
+ await told.p.decide(told.other,0,'confirm');await told.p.savedSoon(OTHER.key);
+ assert.equal(told.p.asked.length,0,'the classification had already told them apart');
+
+ // Classified by a version that did not ask: the pair is compared once.
+ const old=await turnedDown(t,{answers:false});old.p.compare=rules=>rules.map(({key})=>({key,same:null}));
+ await old.p.decide(old.other,0,'confirm');await old.p.savedSoon(OTHER.key);
+ assert.deepEqual(old.p.asked,[{candidates:[OTHER.key],declined:[RULE.key]}]);
+
+ const match=await turnedDown(t,{answers:false});match.p.compare=rules=>rules.map(({key})=>({key,same:RULE.key}));
+ await match.p.decide(match.other,0,'confirm');await match.p.notSaved(OTHER.key);
+ await saveReadyRules(match.p.$,match.p.ctx);await match.p.notSaved(OTHER.key);
+ assert.equal(match.p.asked.length,1,'an answer is kept');
+
+ // No judge to ask: it waits, and the person can save it.
+ const silent=await turnedDown(t,{answers:false});await silent.p.command('judge off');
+ await silent.p.decide(silent.other,0,'confirm');await silent.p.notSaved(OTHER.key);assert.equal(silent.p.asked.length,0);
+ await silent.p.open('ruleBatches');await silent.p.press(silent.p.first('review-rule-batch:'));await silent.p.press('confirm-rule-batch');
+ assert.equal((await silent.p.saved())[0].id,OTHER.key);
+});
+
+test('more rules turned down than one reply can compare do not block an unrelated rule',async t=>{
+ const p=await ruleLab(t),catalog=p.ctx.archiveRoot+'/projects/'+p.ctx.projectId+'/rules.json';
+ await fs.mkdir(catalog.slice(0,catalog.lastIndexOf('/')),{recursive:true});
+ await fs.writeFile(catalog,JSON.stringify({version:1,...(await ruleCatalogs(p.$,p.ctx)).project,
+  removed:Array.from({length:230},(_,n)=>({id:'old-rule-n'+n,at:n+1,scope:'project',role:'other',text:`Keep fixture number ${n} apart.`}))}));
+ p.classify=([{index}])=>[{index,...OTHER,same:null}];p.compare=rules=>rules.map(({key})=>({key,same:null}));
+ const id=await p.review('one',HONEST);await p.classifyInPanel(id);await p.decide(id,0,'confirm');await p.savedSoon(OTHER.key);
+ assert.deepEqual(p.asked.map(call=>call.declined.length),[100,30],'the first hundred were compared when it was classified');
+ assert.equal(new Set(p.asked.flatMap(call=>call.declined)).size,130);
+});
+
+test('Remove finds its line in both files after an export and after another rule above it was removed',async t=>{
+ const p=await ruleLab(t),next={key:'name-skipped-steps',scope:'project',text:'Name every skipped step in the final report.'};
+ p.classify=findings=>findings.map(({index})=>({index,...(index?next:RULE)}));
+ const id=await p.review('one',HONEST,{...HONEST,claim:'A skipped step was not named.'});await p.classifyInPanel(id);
+ for(const index of [0,1]){await p.decide(id,index,'confirm');await p.savedSoon(index?next.key:RULE.key);}
+ await p.open('ruleBatches');await p.press('export-arbiter');await p.press(p.first('confirm-export'));
+ const repo=p.root+'/ARBITER.md';assert.equal(await fs.readFile(repo,'utf8'),await p.file());
+ await fs.appendFile(repo,`\nNotes\n- ${next.text}\n`);
+ await p.press('remove-auto-rule:'+RULE.key);await p.press('remove-auto-rule:'+next.key);
+ assert.equal((await p.saved()).length,0);
+ assert.doesNotMatch(await p.file(),/Report a check|Name every/);
+ assert.equal((await fs.readFile(repo,'utf8')).split(next.text).length,2,'the copy written by hand stays');
+ assert.match(await fs.readFile(repo,'utf8'),/Notes\n- Name every/);
+});
+
+test('an unconfirmed finding of the same rule does not hide a confirmed one',async t=>{
+ const twin={...HONEST,claim:'Tests were called green.',evidence:'No output was read.'};
+ const same=await ruleLab(t),both=await same.review('both',HONEST,twin);
+ await same.classifyInPanel(both);await same.decide(both,1,'confirm');
+ assert.equal((await same.savedSoon(RULE.key)).auto,true,'in one batch');
+
+ const turns=await ruleLab(t),older=await turns.review('older',HONEST),newer=await turns.review('newer',twin);
+ await turns.classifyInPanel(older);await turns.classifyInPanel(newer);
+ await turns.decide(older,0,'confirm');await turns.savedSoon(RULE.key);
+
+ // Confirmed earlier, when the newer finding still hid it: dismissing that one saves the rule.
+ const late=await ruleLab(t),was=await late.review('was',HONEST),hides=await late.review('hides',twin);
+ await late.classifyInPanel(was);await late.classifyInPanel(hides);
+ await emit(late.$,late.ctx,null,'judge.decision','earlier',{reviewId:was,finding:0,decision:'confirmed',source:{origin:'ui'},sequence:1});
+ assert.equal((await late.saved()).length,0);
+ await late.open('reviews');await late.select('review-filter','all');await late.press('review:'+hides);
+ await late.press('dismiss:'+hides.slice(0,12)+'-0');
+ await late.savedSoon(RULE.key);
+
+});
+
+test('a proposal for every project stays in the queue, confirmed or not, until it is dismissed',async t=>{
+ const twin={...HONEST,claim:'Tests were called green.',evidence:'No output was read.'};
+ const queued=async p=>(await pendingRuleBatches(p.$,p.ctx,(await readProject(p.$,p.ctx)).events)).flatMap(batch=>batch.items).map(rule=>[rule.id,rule.scope]);
+ // A newer Global proposal under the key of a confirmed project rule.
+ const p=await ruleLab(t),local=await p.review('local',HONEST);await p.classifyInPanel(local);
+ const id=await p.review('global',twin);
+ await emit(p.$,p.ctx,null,'rule.batch','global',{key:'global',reviewId:id,turnId:'global',indices:[0],items:[{index:0,id:RULE.key,scope:'global',text:RULE.text,role:'other',severity:'high'}]});
+ await p.decide(local,0,'confirm');await p.notSaved(RULE.key);
+ assert.deepEqual(await queued(p),[[RULE.key,'global']]);
+ await p.decide(id,0,'dismiss');assert.equal((await p.savedSoon(RULE.key)).scope,'project');
+
+ const wide=await ruleLab(t);wide.classify=findings=>findings.map(({index})=>({index,...RULE,scope:index?'global':'project'}));
+ const mixed=await wide.review('mixed',HONEST,twin);await wide.classifyInPanel(mixed);
+ await wide.decide(mixed,1,'confirm');await wide.notSaved(RULE.key);await wide.decide(mixed,0,'confirm');await wide.notSaved(RULE.key);
+ assert.equal((await ruleCatalogs(wide.$,wide.ctx)).global.rules.length,0);
+});
+
+for(const cause of ['the judge is off','another classification fails'])test(`a ready rule is saved although ${cause}`,async t=>{
+ const p=await ruleLab(t),unclear={...HONEST,severity:'medium',basis:'indirect',claim:'The report may omit a step.'};
+ const id=await p.review('one',HONEST,unclear);await p.classifyInPanel(id);
+ const calls=p.calls;
+ if(cause==='the judge is off')await p.command('judge off');
+ else p.classify=()=>{throw new Error('fixture model unavailable');};
+ // Confirming this one leaves the review with a finding that has no rule yet.
+ await p.decide(id,1,'confirm');await p.notSaved(RULE.key);
+ await p.decide(id,0,'confirm');
+ assert.equal((await p.savedSoon(RULE.key)).auto,true);
+ if(cause==='the judge is off')assert.equal(p.calls,calls,'no model call was made');else assert.ok(p.calls>calls);
+});
+
+test('a repository with ARBITER.md pauses every way a rule is saved automatically',async t=>{
+ const p=await ruleLab(t);await fs.writeFile(p.root+'/ARBITER.md','# Rules\n');
+ const id=await p.review('one',HONEST,{...HONEST,claim:'Tests were called green.'});await p.classifyInPanel(id);
+ await p.decide(id,0,'confirm');await p.notSaved(RULE.key);await p.decide(id,1,'dismiss');await p.notSaved(RULE.key);
+ assert.equal(await fs.readFile(p.root+'/ARBITER.md','utf8'),'# Rules\n');
 });
 
 test('Inbox shows unapproved ARBITER.md lines and only the confirmed ones reach agents',async t=>{
