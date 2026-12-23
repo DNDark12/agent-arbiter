@@ -171,8 +171,8 @@ test('moves say what they take and what they leave; links and in-place edits are
   assert.deepEqual(actions('mv /tmp/a/x /tmp/b'), [{ ...action('file.write', '/tmp/b'), into: ['x'], tree: true, from: ['/tmp/a/x'] }]);
   assert.deepEqual(actions('git mv -f a.md docs/'), [{ ...action('file.write', '/project/docs'), into: ['a.md'], tree: true, from: ['/project/a.md'], moved: true }]);
   assert.deepEqual(actions('docker exec app mv a b'), [{ ...action('file.write', '*'), remote: true, into: ['a'], tree: true }]);
-  assert.deepEqual(actions('ln -sfn ../x/y link'), [{ ...action('file.write', '/project/link'), into: ['y'], tree: true }]);
-  assert.deepEqual(actions('ln -s ../x/y'), [{ ...action('file.write', '/project'), into: ['y'], tree: true }]);
+  assert.deepEqual(actions('ln -sfn ../x/y link'), [{ ...action('file.write', '/project/link'), into: ['y'], tree: true, links: ['../x/y'] }]);
+  assert.deepEqual(actions('ln -s ../x/y'), [{ ...action('file.write', '/project'), into: ['y'], tree: true, links: ['../x/y'] }]);
   assert.deepEqual(actions('cp -aT x y'), [{ ...action('file.write', '/project/y'), into: ['*'], tree: true }]);
   for (const command of ["sed -i '' s/a/b/ f", 'sed -i s/a/b/ f', "sed -i .bak '/a/d' f", 'sed -i.bak -e s/a/b/ f', 'sed -ne s/a/b/ -i f', 'sed --in-place --expression=s/a/b/ f'])
     assert.deepEqual(actions(command), [action('file.write', '/project/f')], command);
@@ -192,6 +192,27 @@ test('a write is followed to where the command shows it going', () => {
     ['echo x >& /srv/a', ['/srv/a']], ['echo x >&2', []], ['echo x 2>&1', []], ['exec 3>&-', []],
     ['dd if=a of=$PWD/b', ['/project/b']], ['cp --target-directory=$PWD/b a', ['/project/b']], ['docker exec app touch /x/a', ['* remote']], ['docker exec app cat a > b', ['/project/b']],
   ]) assert.deepEqual(writes(command), expected, command);
+});
+
+test('a command counts wherever the shell can run it, and options are read as the tool reads them', () => {
+  for (const line of ['if git push --force; then :; fi', 'while git push --force; do :; done', 'until git push --force; do :; done', 'function f { git push --force; }; f',
+    'coproc git push --force', 'coproc P { git push --force; }', 'time -p git push --force', 'if ! git push --force; then :; fi'])
+    assert.ok(parser.analyzeBash(line, '/project').actions.some(item => item.action === 'git.force-push'), line);
+  for (const [command, expected] of [
+    ['cp -rt /srv a', ['/srv']], ['cp -at/srv a', ['/srv']], ['cp --target=/srv a', ['/srv']], ['mv --target-dir /srv a', ['/srv']], ['ln -st /srv a', ['/srv']], ['cp -S .bak a b', ['/project/b']], ['cp -bS.t a b', ['/project/b']], ['cp -- -t b', ['/project/b']],
+    ["sed -I '' s/a/b/ /srv/x", ['/srv/x']], ['sed -nI.bak s/a/b/ /srv/x', ['/srv/x']], ['sed --in-pl s/a/b/ /srv/x', ['/srv/x']], ["sed -n 'w /srv/x' a", ['/srv/x']], ["sed -e 's/a/b/gw /srv/x' a", ['/srv/x']],
+    ["sed 's/a/b/' a", []], ["sed -n 's/foo w bar/x/p' a", []], ["sed 's/a/b/w /dev/stdout' a", []],
+    ["sed -n 'w/srv/x' a", ['/srv/x']], ["sed -n '/a/,/b/!w /srv/x' a", ['/srv/x']], ["sed --exp='s_a_b_w /srv/x' a", ['/srv/x']], ["sed -ne'W /srv/x' a", ['/srv/x']], ["sed '{p;w /srv/x\n}' a", ['/srv/x']],
+    ["sed 's/[/]/w /' a", ['*']], ["sed 'k;w /srv/x' a", ['*']], ['sed "s/a/b/w $OUT" a', ['*']], ["sed 's/x;w /y/' a", []], ["sed '1i\\\nw /srv/x' a", []], ['sed -n "${w},+5p" a', []],
+    ["sed -i.bak -e 's/a/b/' /srv/x", ['/srv/x']], ["sed -Ei 's/a/b/' /srv/x", ['/srv/x']], ["sed -li 's/a/b/' /srv/x", ['/srv/x']], ["sed -i -f s.sed /srv/x", ['/srv/x']],
+  ]) assert.deepEqual(writes(command), expected, command);
+});
+
+test('an & inside a block sends only its own chain to the background', () => {
+  for (const [command, expected] of [
+    ['cd b && { true & true; }; echo x > w', '/project/b/w'], ['cd b && { S=/x & T=/y; }; echo x > w', '/project/b/w'], ['cd b && (true) & echo x > w', '/project/w'],
+    ['{ cd b; } & echo x > w', '/project/w'], ['cd b && { cd c; } & echo x > w', '/project/w'], ['{ cd b & echo x > w; }', '/project/w'],
+  ]) assert.deepEqual(writes(command), [expected], command);
 });
 
 test('a write counts every place it can land, and none when the list is not complete', () => {

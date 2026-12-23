@@ -295,6 +295,35 @@ const CLAUDE_REST=new RegExp('(?:^|/)(?:\\.claude/(?:settings(?:\\.local)?\\.jso
 const claudeRest=(rest,names,tree)=>[rest,...names.map(name=>rest+'/'+name)].some(path=>CLAUDE_REST.test(path) || tree && /(?:^|\/)\.claude$/i.test(path));
 // True when a move earlier in the command, or any move in a loop, left files in the
 // folder being removed: they may be the only copy.
+// Where a write really lands when its path goes through a link the same command makes.
+// '*' when the command does not show it.
+async function throughLinks($,links,index,looped,target){
+  const found=new Set(),queue=[target];
+  for(const path of queue)for(const {at,folder,standing,names,sources} of links){
+    if(at===index || !looped && at>index)continue;
+    for(const [n,source] of sources.entries()){
+      let link=folder+'/'+names[n];
+      if(!standing && within(path,folder))link=folder;
+      else if(PATTERN.test(names[n]) && within(path,folder) && path!==folder){
+        // Any name in the folder, except one that a folder already has.
+        const taken=folder+'/'+path.slice(folder.length+1).split('/')[0];
+        if(!await isFolder($,taken))found.add('*');
+        continue;
+      }
+      if(!within(path,link))continue;
+      const real=source===null?'*':absolutePath(source+path.slice(link.length),link.slice(0,link.lastIndexOf('/')) || '/');
+      if(found.has(real))continue;
+      found.add(real);
+      if(found.size>16)return new Set(['*']);
+      if(real!=='*')queue.push(real);
+    }
+  }
+  return found;
+}
+async function isFolder($,path){
+  try{const info=await $.fs.stat(path,{resolve:true});return info.kind==='dir' && !info.isLink;}
+  catch{return false;}
+}
 const LOOPS=/(?:^|[\s;&|(])(?:for|while|until)\s|\)\s*\{/;
 function receivedFiles(landings,index,looped,removed){
   const cut=removed.lastIndexOf('/'),wild=PATTERN.test(removed.slice(cut+1)),area=wild?removed.slice(0,cut):removed;
@@ -318,12 +347,28 @@ async function defaultActions($,ctx,event){
   const landings=[];
   if(actions.some(item=>item.action==='fs.remove'))for(const [at,item] of actions.entries())
     if(item.moved)landings.push({at,path:item.target==='*'?null:await resolvedPath($,item.pathHint ?? item.target,ctx.root),names:item.into ?? ['*']});
-  for(const [index,{pathHint,into:names=[],tree,from=[],moved,open,rest='',remote,...item}] of actions.entries()){
+  const links=[];
+  for(const [at,item] of actions.entries())if(item.links?.length && item.target!=='*'){
+    // The link goes inside a folder that stands there, unless the command may have taken it away.
+    const gone=actions.some((other,n)=>n!==at && (looped || n<at) && (other.action==='fs.remove' && (other.target==='*' || within(item.target,other.target) || PATTERN.test(other.target)) ||
+      other.taken || other.moved && other.from?.some(path=>within(item.target,path) || PATTERN.test(path))));
+    links.push({at,folder:item.target,names:item.into,sources:item.links,standing:!gone && await isFolder($,item.target)});
+  }
+  if(links.length)for(const [index,item] of [...actions.entries()])if(item.action==='file.write' && item.target!=='*')
+    for(const target of await throughLinks($,links,index,looped,item.target))actions.push({action:'file.write',target,...(item.into && {into:item.into}),...(item.tree && {tree:true})});
+  for(const [index,{pathHint,into:names=[],tree,from=[],moved,links:_,taken,open,rest='',remote,...item}] of actions.entries()){
     if(item.action!=='file.write' && item.action!=='fs.remove'){result.push(item);continue;}
     const removal=item.action==='fs.remove';
-    for(const source of from)for(const path of await takenAway($,ctx,source)){
-      const {resolved,kind}=await placeOf($,ctx,path,{subtree:true,trees});
-      if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved ?? path});
+    // A move takes its source away and a hard link shares it: outside, both are writes there.
+    if(taken)result.push({action:'file.external',target:'*'});
+    for(const source of from){
+      const taking=await takenAway($,ctx,source);
+      for(const path of new Set([...taking,source])){
+        const {resolved,kind,base}=await placeOf($,ctx,path,{subtree:true,trees});
+        // A wildcard that takes none of the protected files is judged by its place alone.
+        if(kind && taking.includes(path))result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved ?? path});
+        else if(!base && !TEMP_ROOTS.some(root=>(resolved ?? '').startsWith(root+'/')))result.push({action:'file.external',target:resolved ?? '*'});
+      }
     }
     // Nothing in the command says where this goes. In a container or on another host it is
     // not this machine's file; here the person decides, as for an outside write.

@@ -240,7 +240,15 @@ const TEMPORARY = /^\/(?:private\/)?(?:tmp|var\/(?:tmp|folders))\/./;
 
 function unwrap(words, directory) {
   let index = 0, elevated = false;
-  while (words[index]?.literal && /^(?:do|then|else|elif|!|time|\{)$/.test(words[index].value)) index++;
+  // What stands before a command without being one, also as its condition.
+  while (words[index]?.literal) {
+    const word = words[index].value;
+    if (word === 'function' || word === 'coproc' && words[index + 2]?.value === '{') index += 2;
+    else if (/^(?:if|while|until|do|then|else|elif|coproc|!|time|\{)$/.test(word)) {
+      index++;
+      while (word === 'time' && ['-p', '--'].includes(words[index]?.value)) index++;
+    } else break;
+  }
   while (assignment(words[index] ?? { value: '' })) index++;
   while (words[index]) {
     const name = basename(words[index].value);
@@ -298,6 +306,116 @@ function operands(words, takesValue = []) {
     result.push(word);
   }
   return result;
+}
+
+// The operands of cp, mv or ln and the folder its -t names, read as getopt does: letters
+// can be joined, a value can follow in the same word, and a long name can be shortened.
+function copyOperands(args) {
+  const paths = [];
+  let folder = null;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i], arg = word.value;
+    if (arg === '--') { paths.push(...args.slice(i + 1)); break; }
+    if (!/^-./.test(arg)) { paths.push(word); continue; }
+    const long = /^--([a-z-]+)(=?)/.exec(arg);
+    const cut = long ? long[0].length : arg.search(/[tS]/) + 1;
+    const name = long ? ['target-directory', 'suffix'].find(item => item.startsWith(long[1])) : { t: 'target-directory', S: 'suffix' }[arg[cut - 1]];
+    if (!name) continue;
+    const value = (long ? long[2] : arg.length > cut) ? afterOption(word, cut) : args[++i];
+    if (name === 'target-directory' && value) folder = value;
+  }
+  return { paths, folder };
+}
+const afterOption = (word, length) => ({ ...word, value: word.value.slice(length),
+  ...(word.refs && { refs: word.refs.map(ref => ({ ...ref, start: ref.start - length, end: ref.end - length })) }) });
+// The options of sed: its scripts, the files it reads and whether it changes them in place.
+function sedArguments(args) {
+  const scripts = [], files = [];
+  let inPlace = false, scripted = false;
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i], arg = word.value;
+    if (arg === '--') { files.push(...args.slice(i + 1)); break; }
+    if (!/^-./.test(arg)) { files.push(word); continue; }
+    const long = /^--([a-z-]+)(=?)/.exec(arg);
+    if (long) {
+      const name = ['expression', 'file', 'in-place', 'line-length'].find(item => item.startsWith(long[1]));
+      if (name === 'in-place') inPlace = true;
+      else if (name) {
+        const value = long[2] ? afterOption(word, long[0].length) : args[++i];
+        if (name === 'expression' && value) scripts.push(value);
+        if (name !== 'line-length') scripted = true;
+      }
+      continue;
+    }
+    const at = arg.search(/[efiIl]/);
+    if (at < 0) continue;
+    const joined = arg.length > at + 1, letter = arg[at];
+    // BSD sed takes the backup suffix as the next word: -i '' or -i .bak
+    if (/[iI]/.test(letter)) { inPlace = true; if (!joined && /^(?:\.\w+)?$/.test(args[i + 1]?.value ?? 'x')) i++; }
+    else if (letter === 'l') {
+      if (!joined) { if (/^\d+$/.test(args[i + 1]?.value ?? '')) i++; }
+      // A line length, or for BSD sed one more plain letter.
+      else if (!/^\d+$/.test(arg.slice(at + 1))) args = args.toSpliced(i + 1, 0, { ...afterOption(word, at), value: '-' + arg.slice(at + 1), refs: undefined });
+    } else {
+      const value = joined ? afterOption(word, at + 1) : args[++i];
+      if (letter === 'e' && value) scripts.push(value);
+      scripted = true;
+    }
+  }
+  if (!scripted && files.length) scripts.push(files.shift());
+  return { scripts, files, inPlace };
+}
+// The files a sed script writes with its w and W commands or the w flag of s. null when
+// the script cannot be followed to its end and could still hold one.
+function sedWrites(script) {
+  const found = [];
+  let rest = script;
+  const take = pattern => { const match = pattern.exec(rest); if (match) rest = rest.slice(match[0].length); return match; };
+  // One part of s, y or an address, up to its delimiter. Tools disagree on a delimiter in brackets.
+  const part = delimiter => {
+    for (let i = 0, bracket = false; i < rest.length; i++) {
+      if (rest[i] === '\\') { i++; continue; }
+      if (rest[i] === '[') bracket = true;
+      if (rest[i] === ']') bracket = false;
+      if (rest[i] !== delimiter) continue;
+      if (bracket && rest.slice(i).includes(']')) return false;
+      rest = rest.slice(i + 1);
+      return true;
+    }
+    return false;
+  };
+  const address = () => {
+    if (take(/^(?:[+~]?\d+(?:~\d+)?|\$)/)) return true;
+    const start = take(/^(?:\/|\\([^\n]))/);
+    return start ? part(start[1] ?? '/') && Boolean(take(/^[IM]*/)) : null;
+  };
+  const unread = () => /[wW]/.test(rest) ? null : found;
+  for (;;) {
+    take(/^[\s;}]+/);
+    if (!rest) return found;
+    const first = address();
+    if (first === false) return unread();
+    if (first && take(/^\s*,\s*/) && !address()) return unread();
+    take(/^[\s!]+/);
+    const verb = take(/^[^]/)?.[0];
+    if (verb === undefined) return found;
+    if (verb === '{' || '=dDgGhHnNpPxzF'.includes(verb)) continue;
+    if (verb === 's' || verb === 'y') {
+      const delimiter = take(/^[^\\\n]/)?.[0];
+      if (!delimiter || !part(delimiter) || !part(delimiter)) return unread();
+      if (verb === 's') {
+        take(/^[gpiIeMm\d]*/);
+        const file = take(/^w[^\S\n]*([^\n]*)/);
+        if (file?.[1]) found.push(file[1]);
+      }
+      if (!/^\s*(?:[;}#\n]|$)/.test(rest)) return unread();
+    } else if (verb === 'w' || verb === 'W') { const file = take(/^[^\S\n]*([^\n]*)/)[1]; if (file) found.push(file); }
+    else if ('aic'.includes(verb)) take(/^(?:[^\\\n]|\\[^])*/);
+    else if ('rR#'.includes(verb)) take(/^[^\n]*/);
+    else if ('btT:'.includes(verb)) take(/^[^\n;}]*/);
+    else if ('qQlL'.includes(verb)) take(/^\s*\d*/);
+    else return unread();
+  }
 }
 
 function skipOptions(words, index, valued, grouped = false) {
@@ -555,17 +673,13 @@ function analyze(command, cwd, depth, home, nearby, present) {
     if (inner.unknown) result.unknown = true;
   };
   const literalWord = value => ({ type: 'word', value, literal: true });
-  const afterOption = (word, length) => ({ ...word, value: word.value.slice(length),
-    ...(word.refs && { refs: word.refs.map(ref => ({ ...ref, start: ref.start - length, end: ref.end - length })) }) });
   const remove = (word, base) => add('fs.remove', word, true, base);
   // A copy, move or link. into: the names the sources get inside the destination.
   // tree: a folder may arrive whole. from: what a move takes away. moved: the only
   // copy of something now lies there, so removing that place is no longer routine.
-  const place = (args, base, { tree = false, moves = false, contents = false } = {}) => {
-    const values = args.map(word => word.value), paths = operands(args, ['-t', '--target-directory', '-S', '--suffix']);
-    const option = values.findIndex(value => ['-t', '--target-directory'].includes(value));
-    const inline = args.find(word => word.value.startsWith('--target-directory='));
-    const folder = option >= 0 ? args[option + 1] : inline && afterOption(inline, '--target-directory='.length);
+  // links: what the new links point at. A hard link shares the file, so it counts as taken.
+  const place = (args, base, { tree = false, moves = false, contents = false, symbolic = false, hard = false } = {}) => {
+    const values = args.map(word => word.value), { paths, folder } = copyOperands(args);
     const destination = folder ?? paths.at(-1), sources = folder ? paths : paths.slice(0, -1);
     if (!destination) return;
     const written = result.actions.length;
@@ -574,11 +688,13 @@ function analyze(command, cwd, depth, home, nearby, present) {
     const whole = values.some(value => /^(?:-[A-Za-z]*T|--no-target-directory$)/.test(value));
     if (sources.length) extra.into = sources.map(word => whole || contents && word.value.endsWith('/') ? '*' : copiedName(word));
     if (tree) extra.tree = true;
+    if (symbolic && base !== REMOTE) extra.links = sources.map(word => { const [found, ...more] = fill(word); return more.length || found.first >= 0 ? null : found.value; });
     const finish = () => { for (const item of result.actions.slice(written)) Object.assign(item, extra); };
-    if (!moves || base === REMOTE) return finish();
-    const from = sources.flatMap(word => locate(word, base)).filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
+    if (!moves && !hard || base === REMOTE) return finish();
+    const places = sources.flatMap(word => locate(word, base)), from = places.filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
+    if (places.some(source => source.target === '*')) extra.taken = true;
     if (from.length) extra.from = from;
-    if (!sources.length || sources.some(word => !TEMPORARY.test(target(word, true, base)))) extra.moved = true;
+    if (!hard && (!sources.length || sources.some(word => !TEMPORARY.test(target(word, true, base))))) extra.moved = true;
     finish();
   };
 
@@ -792,26 +908,28 @@ function analyze(command, cwd, depth, home, nearby, present) {
       return;
     }
     if (name === 'cp') {
-      const recursive = values.some(value => value === '--recursive' || value === '--archive' || /^-[^-]*[aRr]/.test(value));
-      place(args, childDirectory, { tree: recursive, contents: recursive });
+      const flag = (letters, ...names) => values.some(value => new RegExp(`^-[A-Za-z]*[${letters}]`).test(value) || /^--[a-z]/.test(value) && names.some(item => item.startsWith(value)));
+      const recursive = flag('aRr', '--recursive', '--archive');
+      place(args, childDirectory, { tree: recursive, contents: recursive, symbolic: flag('s', '--symbolic-link'), hard: flag('l', '--link') });
       return;
     }
     if (name === 'mv') { place(args, childDirectory, { tree: true, moves: true }); return; }
     if (name === 'ln') {
       // One operand: the link gets the same name in the current folder.
-      place(operands(args, ['-t', '--target-directory', '-S', '--suffix']).length === 1 && !values.some(value => /^(?:-t$|--target-directory)/.test(value))
-        ? [...args, literalWord('.')] : args, childDirectory, { tree: true });
+      const { paths, folder } = copyOperands(args), symbolic = values.some(value => /^(?:-[A-Za-z]*s|--sy)/.test(value));
+      place(paths.length === 1 && !folder ? [...args, literalWord('.')] : args, childDirectory, { tree: true, symbolic, hard: !symbolic });
       return;
     }
     if (name === 'sed') {
-      const inPlace = args.findIndex(word => /^(?:-[EnrsuzlaH]*i|--in-place(?:=|$))/.test(word.value));
-      if (inPlace < 0) return;
-      // BSD sed takes the backup suffix as the next word: -i '' or -i .bak
-      const suffix = args[inPlace].value.endsWith('i') && /^(?:\.\w+)?$/.test(args[inPlace + 1]?.value ?? 'x') ? inPlace + 1 : -1;
-      const rest = args.filter((_, index) => index !== suffix);
-      const script = /^(?:-[EnrsuzlaH]*[ef]|--(?:expression|file)(?:=|$))/;
-      const files = operands(rest, ['-l', '--line-length', '--expression', '--file', ...rest.map(word => word.value).filter(value => /^-[EnrsuzlaH]*[ef]$/.test(value))]);
-      for (const word of rest.some(item => script.test(item.value)) ? files : files.slice(1)) add('file.write', word, true, childDirectory);
+      const { scripts, files, inPlace } = sedArguments(args);
+      for (const word of scripts) {
+        // What only the shell can fill in stands as a number, which fits an address and a text.
+        let script = word.value;
+        for (const { start, end } of [...word.refs ?? []].reverse()) script = script.slice(0, start) + '1' + script.slice(end);
+        for (const path of sedWrites(script) ?? [''])
+          if (!DEVICE_SINKS.test(path) && !/^\/dev\/std(?:out|err)$/.test(path)) add('file.write', literalWord(word.literal ? path : ''), true, childDirectory);
+      }
+      if (inPlace) for (const word of files) add('file.write', word, true, childDirectory);
       return;
     }
     if (['tee', 'touch'].includes(name)) {
@@ -976,16 +1094,17 @@ function analyze(command, cwd, depth, home, nearby, present) {
       if (!steady) chained.push(name);
     }
   };
-  // What one branch or loop sets is sure only until that branch or loop ends.
+  // What one branch or loop sets is sure only until that branch or loop ends. An & inside
+  // it sends only the chain it ends there to the background: start is where that one began.
+  let start = snapshot();
   const scope = words => {
     for (const word of words) {
       if (!KEYWORDS.has(word.value) || word.literal === false) break;
-      if (OPENERS.has(word.value)) { nesting++; scopes.push({ sure: new Set(sure), kind: word.value }); }
-      else if (CLOSERS.has(word.value) && nesting > 0) { nesting--; sure = scopes.pop().sure; }
+      if (OPENERS.has(word.value)) { nesting++; scopes.push({ sure: new Set(sure), kind: word.value, start }); start = snapshot(); }
+      else if (CLOSERS.has(word.value) && nesting > 0) { nesting--; const closed = scopes.pop(); sure = closed.sure; start = closed.start; }
       else if (['else', 'elif'].includes(word.value) && scopes.length) sure = new Set(scopes.at(-1).sure);
     }
   };
-  let start = snapshot();
   for (const { segment, words, end } of segments) {
     scope(words);
     arrived = false;
@@ -1003,10 +1122,11 @@ function analyze(command, cwd, depth, home, nearby, present) {
     // steady: nothing in the chain so far can have failed, so the next part surely runs.
     steady = steady && (words.length === 0 || words[0].value === 'cd' && arrived || segment.length === words.length && words.every(word => assignment(word) && !word.opaque));
     if (end === ';;' && scopes.length) sure = new Set(scopes.at(-1).sure);
-    if (end === '(') outer.push({ ...snapshot(), depth: scopes.length });
+    if (end === '(') outer.push({ ...snapshot(), depth: scopes.length, start });
     // The ) after a case pattern closes no subshell.
     const pattern = scopes.at(-1)?.kind === 'case' && scopes.length > (outer.at(-1)?.depth ?? 0);
-    if (end === ')' && outer.length && !pattern) { restore(outer.pop()); steady = false; }
+    if (end === ')' && outer.length && !pattern) { const opened = outer.pop(); restore(opened); start = opened.start; steady = false; }
+    else if (end === ')' || end === '(') start = snapshot();
     if (end === '||') {
       escape = snapshot();
       for (const name of chained) vars.delete(name);
@@ -1021,7 +1141,7 @@ function analyze(command, cwd, depth, home, nearby, present) {
       if (moved) doubt();
       moved = false; steady = true; passed = [];
     }
-    if (!['&&', '||', '|'].includes(end)) start = snapshot();
+    if (!['&&', '||', '|', '(', ')'].includes(end)) start = snapshot();
     before = end; at++;
   }
   return result;
