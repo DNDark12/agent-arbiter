@@ -485,6 +485,33 @@ test('more rules turned down than one reply can compare do not block an unrelate
  assert.equal(new Set(p.asked.flatMap(call=>call.declined)).size,130);
 });
 
+for(const [reply,answer] of [['leaves the first rules out',()=>[]],['fails for the first rules',()=>{throw new Error('fixture reply cut short');}]])
+test(`a comparison that ${reply} does not hold back the rule behind them`,async t=>{
+ const p=await ruleLab(t),ids=[];await p.press('toggle-auto-rules');
+ const propose=async(claim,rule)=>{p.classify=([{index}])=>[{index,...rule}];const id=await p.review(rule.key,{...HONEST,claim});await classifyReview(p.$,p.ctx,id);return id;};
+ // An old backlog, classified before the question about declined rules was asked.
+ for(const topic of ['alpha','bravo','cedar','delta','ember','frost','grape','hazel','ivory','jolly','karma','lemon'])
+  ids.push(await propose(`Finding about ${topic}.`,{key:'topic-'+topic,scope:'project',text:`Describe ${topic} separately.`}));
+ ids.push(await propose('A skipped step was not named.',OTHER));await propose(HONEST.claim,RULE);
+ await p.open('ruleBatches');await p.press(p.first('review-rule-batch:'));await p.select(p.first('rule-scope:'),'skip');await p.press('confirm-rule-batch');
+ for(const id of ids)await p.decide(id,0,'confirm');
+ p.compare=rules=>rules.some(rule=>rule.key.startsWith('topic-'))?answer():rules.map(({key})=>({key,same:null}));
+ await p.press('tab-settings');await p.press('toggle-auto-rules');await saveReadyRules(p.$,p.ctx);
+ for(let left=100;left && !(await p.saved()).length;left--){await new Promise(done=>setTimeout(done,20));if(left%10===0)await saveReadyRules(p.$,p.ctx);}
+ assert.deepEqual((await p.saved()).map(rule=>rule.id),[OTHER.key],'the unanswered ones still wait');
+});
+
+test('deleting Arbiter data keeps a line written by hand that an automatic rule was using',async t=>{
+ const line='- '+RULE.text;
+ for(const [file,left] of [[`# Mine\n\n${line}\n`,`# Mine\n\n${line}\n`],['# Mine\n','# Mine\n\n']]){
+  const p=await ruleLab(t,file),id=await p.review('one',HONEST);
+  await p.classifyInPanel(id);await p.decide(id,0,'confirm');await p.savedSoon(RULE.key);
+  p.$.ui.ask=async(_,options)=>options[1];
+  assert.match((await p.command('purge all')).text,/Deleted Agent Arbiter data/);
+  assert.equal(await p.file(),left);
+ }
+});
+
 test('Remove finds its line in both files after an export and after another rule above it was removed',async t=>{
  const p=await ruleLab(t),next={key:'name-skipped-steps',scope:'project',text:'Name every skipped step in the final report.'};
  p.classify=findings=>findings.map(({index})=>({index,...(index?next:RULE)}));
@@ -549,6 +576,19 @@ for(const cause of ['the judge is off','another classification fails'])test(`a r
  await p.decide(id,0,'confirm');
  assert.equal((await p.savedSoon(RULE.key)).auto,true);
  if(cause==='the judge is off')assert.equal(p.calls,calls,'no model call was made');else assert.ok(p.calls>calls);
+});
+
+test('a classification saves what is ready when it ends, whether it succeeds or fails',async t=>{
+ // Confirmed before it had a rule: the classification that follows proposes and saves it.
+ const first=await ruleLab(t),id=await first.review('one',HONEST);
+ await first.decide(id,0,'confirm');assert.equal((await first.savedSoon(RULE.key)).auto,true);
+
+ // Ready while saving was paused; the next turn's classification fails.
+ const p=await ruleLab(t),repo=p.root+'/ARBITER.md';await fs.writeFile(repo,'# Rules\n');
+ const waiting=await p.review('one',HONEST);await p.classifyInPanel(waiting);await p.decide(waiting,0,'confirm');await p.notSaved(RULE.key);
+ await fs.unlink(repo);p.classify=()=>{throw new Error('fixture model unavailable');};
+ await assert.rejects(classifyReview(p.$,p.ctx,await p.review('two',{...HONEST,claim:'Another claim.'})),/unavailable/);
+ assert.equal((await p.saved())[0]?.id,RULE.key);
 });
 
 test('a repository with ARBITER.md pauses every way a rule is saved automatically',async t=>{

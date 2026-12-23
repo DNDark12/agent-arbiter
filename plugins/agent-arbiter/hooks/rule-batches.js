@@ -340,6 +340,9 @@ export async function autoApproveRules($, ctx) {
 // that a long list left out: ask about the missing pairs and keep the answers. Without the
 // judge, or without an answer, such a rule waits for the person.
 const comparing = new Map();
+// Rules the model left out of a reply, or gave no usable reply for. They go behind the
+// others, so they cannot hold back the rest, and are asked again once each had its turn.
+const unanswered = new Map();
 async function compareDeclined($, ctx) {
   if (comparing.has(ctx.projectId)) { comparing.set(ctx.projectId, true); return; }
   comparing.set(ctx.projectId, true);
@@ -348,19 +351,23 @@ async function compareDeclined($, ctx) {
       comparing.set(ctx.projectId, false);
       const { settings, unproven = [] } = await automaticRules($, ctx) ?? {};
       if (!unproven.length || !settings.judge) continue;
-      const rules = unproven.slice(0, 12), declined = rules[0].missing.slice(0, DECLINED_SHOWN);
+      const passed = unanswered.get(ctx.projectId) ?? new Set(), waiting = unproven.filter(rule => !passed.has(rule.id));
+      if (!waiting.length) { unanswered.delete(ctx.projectId); continue; }
+      const rules = waiting.slice(0, 12), declined = rules[0].missing.slice(0, DECLINED_SHOWN), ids = declined.map(rule => rule.id);
+      for (const rule of rules) passed.add(rule.id);
+      unanswered.set(ctx.projectId, passed);
       const brief = ({ id, text, claim }) => ({ key: id, text, claim: redact(claim ?? '').slice(0, 220) });
       const rows = rowsOf(await $.model.complete({ model: settings.judgeModel, system: COMPARE, maxTokens: CLASSIFICATION_TOKENS, timeoutMs: 40000,
         prompt: JSON.stringify({ candidates: rules.map(rule => brief({ ...rule, text: rule.item.text })), declined: declined.map(brief) }) }));
-      const ids = declined.map(rule => rule.id);
       const items = rules.flatMap(rule => {
         const row = rows.find(entry => entry?.key === rule.id);
         return row && (row.same === null || ids.includes(row.same)) ? [{ id: rule.id, same: row.same }] : [];
       });
+      for (const item of items) passed.delete(item.id);
+      comparing.set(ctx.projectId, true);
       if (!items.length) continue;
       await emit($, ctx, null, 'rule.compared', crypto.randomUUID(), { items, declined: ids });
       await autoApproveRules($, ctx);
-      comparing.set(ctx.projectId, true);
     }
   } finally { comparing.delete(ctx.projectId); }
 }

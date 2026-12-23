@@ -363,7 +363,8 @@ export function purgeManagedRuleFiles($, ctx, all) {
           await verifyMemoryPath($, ctx, directory);
         }
         const file = await inspectFile($, filePath);
-        const next = withoutLines(file.text, new Set(catalog.rules.map(ruleLine)));
+        // An automatic rule without a marker uses a line the person wrote: it stays.
+        const next = withoutLines(file.text, new Set(catalog.rules.filter(rule => !rule.auto || rule.marked).map(ruleLine)));
         if (file.exists) await writeFile($, prepare(file, next));
         return !markdownLines(next).some(line => line.trim() && line.trim() !== HEADING);
       });
