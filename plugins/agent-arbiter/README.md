@@ -26,16 +26,16 @@ claude plugin install agent-arbiter@agent-arbiter
 ```
 
 - Asks before destructive or irreversible actions, including commands wrapped in Docker, Sail, `bash -c`, `ssh`, `xargs` or `find -exec`.
-- `/arbiter` opens one control panel: Settings, Rules, Violations and Agents. Change enable/language, mode, judge and lessons; manage rules, release violations, set agent roles, share lessons and decide review findings without typing commands or IDs.
-- System rules only switch on/off; custom rules have full create/read/update/delete, with ask, deny, or deny and detain.
+- `/arbiter` opens one control panel: Inbox, Settings, Safety rules, Violations and Agents. Change enable/language, mode, judge and lessons; manage rules, clear violations, set agent roles, share lessons and decide review findings without typing commands or IDs.
+- Built-in rules only switch on/off; custom rules have full create/read/update/delete, with ask, block, or block and lock the agent.
 - Maintenance and deletion show their scope and require confirmation; ordinary changes persist immediately.
-- Records violations: a warning for the main agent; a fine, then detention, for a subagent. A detained agent type restarts on another model.
+- Records violations: a warning for the main agent; a point penalty, then a lock, for a subagent. A locked agent type restarts on another model.
 - Reports main agent turns and subagent runs by model, with usage, duration, and quality grouped by role and difficulty. Totals can include all local projects.
-- Reviews eligible main turns and subagent runs with work evidence. The judge is advisory: a finding counts only when you confirm it. A criterion criticised only for evidence the record does not hold stays undetermined and is left out of the quality score.
+- Reviews eligible main turns and subagent runs with work evidence. The judge is advisory: a finding counts only once it is confirmed. By default the judge model checks each finding again and settles it, so nothing waits for you; you can change any result, or turn this off in Settings to answer findings yourself. A rule Arbiter saved on its own goes when its last confirmed finding is marked wrong; a rule you approved stays until you remove it. A criterion criticised only for evidence the record does not hold stays undetermined and is left out of the quality score.
 - The band above the prompt shows when a session needs your decision or has work in progress. Select **≡** when several rows are available to see them together. On Claude Desktop, Arbiter's progress bars line up and fill the right edge at 100%. [Progress band guide](https://github.com/DNDark12/agent-arbiter#progress-band)
-- Select the checklist row in the band to see its tasks. Select **↗** from the checklist to open the full list in Session History.
+- Select the **Session tasks** row in the band to see its tasks. Select **↗** from the list to open it in full in Session history.
 
-Prompts, code and tool output are not stored. This mod catches agent mistakes; it is not a security boundary.
+Prompts, code and tool output are not stored, apart from the pass and fail counts a test runner prints. This mod catches agent mistakes; it is not a security boundary.
 
 Update from a terminal:
 

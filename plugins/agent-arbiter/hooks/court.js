@@ -1,8 +1,9 @@
-import { canonical, digest, publish, replay } from './ledger.js';
+import { canonical, digest, publish, replay, storeKept } from './ledger.js';
 import { emit } from './events.js';
 import { caseId, caseReason, normalizeJudgment, reduceCases, lawAppliesToRequest } from './cases.js';
 import { builtinHistory, normalizeRule } from './statutes.js';
 import { redact } from './privacy.js';
+import { t } from './i18n.js';
 
 const HUMAN = new Set(['composer','bridge']);
 const ID = /^[a-f0-9]{64}$/;
@@ -52,7 +53,7 @@ async function publishJudgment($, ctx, judgment, source) {
   const month=new Date(judgment.anchorAt).toISOString().slice(0,7);
   const directory=`${ctx.dataRoot}/events/${ctx.projectId}/${month}`;
   const path=`${directory}/${event.id}.json`;
-  const result=await $.fs.exists(path)?'conflict':await publish($,directory,event,ctx.signer);
+  const result=await $.fs.exists(path)?'conflict':await publish($,directory,event,ctx.signer,()=>storeKept($,ctx));
   if (result==='published') return {caseId:judgment.caseId,evidenceId:event.id,duplicate:false,projectionOnly:true};
   const info=await $.fs.stat(path);
   if (info.kind!=='file' || info.isLink) throw new Error('Case evidence is not a regular file');
@@ -75,7 +76,7 @@ export async function recordHardLaw($,ctx,input,events){
 export async function handleCaseCommand($, e, ctx, read, command, body) {
   if (!['verdict','docket','record','appeal','pardon'].includes(command)) return null;
   const human=HUMAN.has(e.origin?.kind);
-  if (['verdict','pardon'].includes(command) && !human) return reply('Human composer/bridge authority required for judgments and pardons.');
+  if (['verdict','pardon'].includes(command) && !human) return reply(t('case.human'));
   const state=reduceCases(read.events,ctx.projectId);
   const ledgerConflicts=replay(read.events).conflicts;
   const integrity={invalidCount:read.invalid.length,ledgerConflictCount:ledgerConflicts.length,caseConflictCount:state.conflicts.length};
@@ -86,14 +87,14 @@ export async function handleCaseCommand($, e, ctx, read, command, body) {
     return reply({cases:recent,integrity,projectionOnly:true,enforced:false});
   }
   if (command==='record') {
-    if (!ID.test(body)) return reply('Expected citizen ID (64 lowercase hex).');
+    if (!ID.test(body)) return reply(t('case.agentId'));
     return reply({citizen:state.citizens.find(c=>c.citizenId===body) || null,cases:state.cases.filter(c=>c.citizenId===body),integrity,projectionOnly:true,enforced:false});
   }
   if (command==='verdict') {
-    if (read.invalid.length || ledgerConflicts.length) return reply('Ledger integrity unavailable; cannot record judgment.');
+    if (read.invalid.length || ledgerConflicts.length) return reply(t('case.verdictUnavailable'));
     let judgment;
     try { judgment=await prepareJudgment(JSON.parse(body),ctx,read.events); }
-    catch { return reply('Judgment rejected: evidence, citizen, law/version or effects could not be verified.'); }
+    catch { return reply(t('case.rejected')); }
     try { return reply(await publishJudgment($,ctx,judgment,{kind:'command',origin:e.origin.kind,id:crypto.randomUUID()})); }
     catch {
       // A link may already exist even if cleanup/acknowledgment failed.
@@ -105,27 +106,27 @@ export async function handleCaseCommand($, e, ctx, read, command, body) {
   const split=body.indexOf(' ');
   const id=split<0?body:body.slice(0,split);
   const tail=split<0?'':body.slice(split+1).trim();
-  if (!ID.test(id)) return reply('Expected case ID (64 lowercase hex).');
+  if (!ID.test(id)) return reply(t('case.id'));
   const existing=state.cases.find(c=>c.caseId===id);
-  if (!existing) return reply('Case not found in this project.');
-  if (read.invalid.length || ledgerConflicts.length) return reply('Ledger integrity unavailable; only case diagnostics are available.');
+  if (!existing) return reply(t('case.none'));
+  if (read.invalid.length || ledgerConflicts.length) return reply(t('case.readOnly'));
   const source={kind:'command',origin:e.origin?.kind || 'unclassified',id:crypto.randomUUID()};
   if (command==='pardon') {
     const reason=caseReason(redact(tail || 'Human pardon').trim());
-    if (reason===null) return reply('Pardon reason must contain valid text without NUL.');
+    if (reason===null) return reply(t('case.pardonReason'));
     const evidenceId=await emit($,ctx,null,'case.pardoned',source.id,{caseId:id,source,reason});
     return reply({caseId:id,pardoned:true,evidenceId,projectionOnly:true});
   }
   let input={reason:tail || 'Review requested'};
   if (tail.startsWith('{')) {
-    try {input=JSON.parse(tail);} catch {return reply('Invalid appeal JSON.');}
+    try {input=JSON.parse(tail);} catch {return reply(t('case.appealJson'));}
   }
   const rawReason=input.reason===undefined?(Object.hasOwn(input,'decision')?'Human appeal decision':'Review requested'):input.reason;
   const reason=typeof rawReason==='string'?caseReason(redact(rawReason).trim()):null;
-  if (reason===null) return reply('Appeal reason must contain non-whitespace text without NUL.');
+  if (reason===null) return reply(t('case.appealReason'));
   if (Object.hasOwn(input,'decision')) {
-    if (!human) return reply('Human composer/bridge authority required to decide an appeal.');
-    if (!['uphold','overturn','unknown'].includes(input.decision)) return reply('Appeal decision must be uphold, overturn or unknown.');
+    if (!human) return reply(t('case.appealHuman'));
+    if (!['uphold','overturn','unknown'].includes(input.decision)) return reply(t('case.appealDecision'));
     const evidenceId=await emit($,ctx,null,'appeal.decided',source.id,{caseId:id,decision:input.decision,reason,source});
     return reply({caseId:id,decision:input.decision,evidenceId,projectionOnly:true});
   }

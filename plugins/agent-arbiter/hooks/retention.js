@@ -3,14 +3,53 @@
 // kept: violations, releases, reviews, the person's decisions, and which agent
 // ran as which citizen. A routine record a kept one cites as evidence stays too.
 // The hardened (signed) ledger is never pruned: its cases must stay provable.
-import { readProject } from './events.js';
+import { damagedRecords, noteUpkeep, readProject } from './events.js';
 
 export const RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BATCH = 100;
 // Only these kinds are ever removed; a kind not listed here is kept.
 const ROUTINE = new Set(['tool.request', 'tool.result', 'turn.complete', 'session.start', 'spawn.request',
-  'judge.reservation', 'judge.reservation.released', 'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
+  'judge.reservation', 'judge.reservation.released', 'judge.check', 'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
+
+// The losses that may have changed what the ledger says about findings, practices and rules: a
+// finding marked wrong reads as confirmed again once that answer is damaged. Routine records
+// never hold an answer. key names one loss, wherever the damaged record lies by now.
+export async function lostRecords($, ctx, invalid) {
+  return (await damagedRecords($, ctx, invalid)).filter(record => !ROUTINE.has(record.kind))
+    .map(({ id, at }) => ({ key: `${id.slice(0, 16)}@${Number.isFinite(at) ? Math.floor(at) : ''}`, at }));
+}
+
+// Stands for losses that cannot be listed: no answer is certain then.
+export const UNREAD = Object.freeze([Object.freeze({ key: '', at: Infinity })]);
+export async function lostOrUnread($, ctx, invalid) {
+  try { return await lostRecords($, ctx, invalid); } catch { return UNREAD; }
+}
+
+// What a review, a proposal and an answer keep beside them: the losses known when they were
+// written. None is known while they cannot be listed, so that any found later still counts.
+export async function knownLosses($, ctx, invalid) {
+  return { knownLost: (await lostOrUnread($, ctx, invalid)).filter(loss => loss.key).map(loss => loss.key) };
+}
+
+// Whether something written then came after every loss, so that nothing lost can have replaced
+// it. A clock can be set back or run ahead, so its time decides only when it names no losses, as
+// in records from before version 1.7.13.
+export function outlasts(losses, knownLost, at) {
+  return losses.every(loss => Array.isArray(knownLost) ? knownLost.includes(loss.key) : at > loss.at);
+}
+
+// The same for the answer recorded under an id. The person may have answered between a review and
+// Arbiter's own answer to it, whenever the model was asked: that answer is as certain as the
+// review is, and never stands in for one of the person that may be lost.
+export function answeredSince(events, losses) {
+  if (!losses.length) return () => true;
+  const kept = new Map(events.filter(event => ['judge.decision', 'judge.exemplar', 'judge.review'].includes(event.kind)).map(event => [event.id, event]));
+  return id => {
+    const answer = kept.get(id), basis = answer?.data.source?.auto === true ? kept.get(answer.data.reviewId) : answer;
+    return Boolean(basis) && outlasts(losses, basis.data.knownLost, basis.occurredAt);
+  };
+}
 
 function citedIds(events) {
   const cited = new Set();
@@ -78,7 +117,7 @@ export async function maintain($, ctx, now = Date.now()) {
       if (Number.isFinite(last) && now - last < DAY_MS) return null;
     }
     // Mark first, so two sessions starting together do not both prune.
-    await $.fs.write(marker, String(now));
+    if (!await noteUpkeep($, ctx, marker, String(now))) return null;
     return await pruneProject($, ctx, now);
   } catch { return null; }
 }

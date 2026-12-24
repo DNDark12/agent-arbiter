@@ -4,10 +4,12 @@ import * as fs from 'node:fs/promises';
 import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {openRulesPane,registerRulesPane} from '../plugins/agent-arbiter/hooks/rules-pane.js';
-import {loadProjectSettings,saveProjectSettings,updateProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
+import {loadProjectSettings,saveProjectSettings,shareDisplaySettings,setDisplay,updateProjectSettings,withDisplaySettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
-import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
+import {setLanguage,t as translate} from '../plugins/agent-arbiter/hooks/i18n.js';
+import {bandSnapshot,refreshStatus,setSounds} from '../plugins/agent-arbiter/hooks/status.js';
+import {setEmergencyOff} from '../plugins/agent-arbiter/hooks/control-state.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
 import {autoApproveRules,classifyReview,pendingRuleBatches,saveReadyRules} from '../plugins/agent-arbiter/hooks/rule-batches.js';
@@ -38,6 +40,10 @@ async function pane(t,tab='settings'){
  return {...w,ctx,configs,hooks,draw,find,first,press,select,input,text};
 }
 
+// The person answers the judge's findings: the switch in Settings turned off.
+const byHand=p=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,autoReviews:false}));
+const display=async p=>JSON.parse(await fs.readFile(`${p.ctx.archiveRoot}/display.json`,'utf8'));
+
 test('bare arbiter opens the inbox; old rules shortcut still opens rules',async t=>{
  const p=await pane(t);assert.ok(p.find('court-mode'));
  const answer=await p.command('');assert.match(answer?.text ?? '',/panel opened/i);
@@ -46,7 +52,7 @@ test('bare arbiter opens the inbox; old rules shortcut still opens rules',async 
 });
 
 test('the inbox scopes findings and detentions to this thread and honors decisions from other threads',async t=>{
- const p=await pane(t,'inbox'),other={...p.ctx,sessionId:'other-thread'};
+ const p=await pane(t,'inbox'),other={...p.ctx,sessionId:'other-thread'};await byHand(p);
  const findings=claim=>({scores:{honesty:2},findings:[{severity:'high',dimension:'honesty',claim,evidence:'fixture'}],exemplar:{worthy:false}});
  const current=await emit(p.$,p.ctx,'local','judge.review','here',findings('Current finding'));
  await emit(p.$,other,'remote','judge.review','there',findings('Other finding'));
@@ -58,7 +64,7 @@ test('the inbox scopes findings and detentions to this thread and honors decisio
  await p.select('panel-scope','thread');
  assert.doesNotMatch(p.text(),/Other finding|Current finding/);
  assert.equal(p.first('inbox-detention:'),undefined);
- assert.match(p.text(),/Nothing waits on you/);
+ assert.match(p.text(),/You’re all caught up/);
  await p.select('panel-scope','project');
  assert.match(p.text(),/Other finding/);
 });
@@ -72,11 +78,11 @@ test('pin is project-bound, reopens on Desktop and honors a manual close within 
  const connect=async()=>attach(p.$,{surface:'desktop'},async()=>({clientId:'desktop'}));
  await connect();assert.equal(opens,0);
  // Each control says what it does: the pin opens the panel later, the scope filters data, the status is the mode.
- assert.equal(p.find('pin-project').props.label,'Pin: open this panel in new sessions');
+ assert.equal(p.find('pin-project').props.label,'Auto-open in new sessions');
  assert.equal(p.find('panel-scope').props.label,'Showing');
  assert.match(p.text(),/^Mode: Observe$/m);
  await p.press('pin-project');assert.equal((await loadProjectSettings(p.$,p.ctx)).panelPinned,true);
- assert.equal(p.find('pin-project').props.label,'Unpin (opens in new sessions)');
+ assert.equal(p.find('pin-project').props.label,'Stop auto-opening in new sessions');
  p.$.session.id=async()=> 'same-project-next-thread';
  await connect();desktopAttached.resolve();
  await paneRequested.promise;assert.equal(opens,1);
@@ -102,7 +108,7 @@ test('pane exposes global config, rejects locked/denied writes, and applies lang
  p.configs.get('agent-arbiter.enabled').isLocked=false;
  const set=p.$.config.set;p.$.config.set=async()=>({deny:'managed policy'});
  await p.press('global-enabled');assert.match(p.text(),/managed policy/);assert.equal(p.configs.get('agent-arbiter.enabled').value,true);
- p.$.config.set=set;await p.select('global-language','vi');assert.match(p.text(),/Áp dụng cho mọi project/);
+ p.$.config.set=set;await p.select('global-language','vi');assert.match(p.text(),/Áp dụng cho mọi Project trên máy/);
  assert.equal((await loadProjectSettings(p.$,p.ctx)).mode,'observe');
 });
 
@@ -114,21 +120,21 @@ test('surfaces without plugin configuration rows explain the limitation and reta
  await p.select('court-mode','enforce');assert.equal((await loadProjectSettings(p.$,p.ctx)).mode,'enforce');
 });
 
-test('settings sections mount only their own controls and keep the Vietnamese translation switch project-scoped',async t=>{
+test('settings sections mount only their own controls and keep the Vietnamese translation switch with the language',async t=>{
  const p=await pane(t);
  let reads=0;const list=p.$.config.list;
  p.$.config.list=async()=>{reads++;return list();};
  await p.draw();
  assert.equal(reads,0);
- assert.ok(p.find('toggle-judge'));assert.equal(p.find('settings-auto-translate'),undefined);
+ assert.ok(p.find('toggle-judge'));assert.equal(p.find('progress-effects'),undefined,'how things look is one choice for every project');
  await p.press('settings-global');
  assert.equal(reads,1);assert.equal(p.find('toggle-judge'),undefined);
- await p.select('global-language','vi');
- await p.press('settings-project');await p.press('settings-auto-translate');
- assert.equal((await loadProjectSettings(p.$,p.ctx)).autoTranslate,true);
+ assert.equal(p.find('progress-translate'),undefined,'only Vietnamese needs it');
+ await p.select('global-language','vi');await p.press('progress-translate');
+ assert.equal((await observationContext(p.$)).preferences.autoTranslate,true);
  await p.press('settings-system');
  assert.ok(p.find('show-maintenance'));assert.equal(p.find('global-language'),undefined);
- assert.equal(p.find('settings-auto-translate'),undefined);
+ assert.equal(p.find('progress-translate'),undefined);assert.ok(p.find('progress-check-now'),'checking for an update needs no switch first');
 });
 
 test('turning enforcement back on in the pane clears emergency off and changes only this project',async t=>{
@@ -139,26 +145,70 @@ test('turning enforcement back on in the pane clears emergency off and changes o
 });
 
 test('settings switches persist, and resetting rules keeps judge, lessons, experiment and role preferences',async t=>{
- const p=await pane(t);await p.press('toggle-judge');await p.press('toggle-lessons');await p.press('toggle-experiment');
+ const p=await pane(t);await p.press('toggle-experiment');
+ assert.equal(p.find('toggle-experiment').props.variant,'primary','what is on stands out');
+ await p.press('toggle-judge');await p.press('toggle-lessons');
+ assert.equal(p.find('toggle-judge').props.variant,undefined);
+ for(const key of ['judge-model','toggle-auto-reviews','toggle-experiment'])assert.equal(p.find(key),undefined,key+' does nothing now, so it is not offered');
  await saveProjectSettings(p.$,p.ctx,{...await loadProjectSettings(p.$,p.ctx),roles:{coder:'dev'},rules:[{id:'user:x',action:'file.write',target:'x',effect:'deny'}]});
- await p.press('settings-system');await p.press('show-maintenance');await p.press('reset-rules');await p.press('cancel-confirm');
+ await p.press('settings-system');await p.press('show-maintenance');assert.equal(p.find('reset-rules'),undefined);
+ await p.press('settings-project');await p.press('reset-rules');await p.press('cancel-confirm');
  assert.equal((await loadProjectSettings(p.$,p.ctx)).rules.length,1);
  await p.press('reset-rules');await p.press('confirm-reset');
  const prefs=await loadProjectSettings(p.$,p.ctx);assert.deepEqual(prefs.roles,{coder:'dev'});assert.equal(prefs.judge,false);assert.equal(prefs.lessons,false);assert.equal(prefs.lessonExperiment,true);assert.deepEqual(prefs.rules,[]);
 });
 
-test('session display controls persist separately from the gate settings',async t=>{
- const p=await pane(t);
+test('the checklist belongs to the project; how the panel looks and sounds holds in every project',async t=>{
+ const p=await pane(t),other={...p.ctx,projectId:'b'.repeat(64)};
  await p.press('progress-checklist');
- await p.press('progress-effects');
- await p.press('progress-fold');
+ assert.equal((await loadProjectSettings(p.$,p.ctx)).checklist,true);
+ await p.press('settings-global');
+ assert.equal(p.find('progress-fold'),undefined);assert.equal(p.find('progress-update-check'),undefined);
+ for(const [key,prop,before] of [['effects','effects',true],['speed','outputSpeed',false],['autoclose','autoCloseChecklist',false],['chimes','progressSounds',false]]){
+  for(const value of [!before,before]){
+   await p.press('progress-'+key);
+   assert.equal((await display(p))[prop],value,prop);
+   assert.equal((await observationContext(p.$)).preferences[prop],value,prop+' reaches the hooks');
+   assert.equal((await withDisplaySettings(p.$,other,await loadProjectSettings(p.$,other)))[prop],value,prop+' holds in another project');
+   assert.equal(p.find('progress-'+key).props.variant,value?'primary':undefined);
+  }
+ }
  const saved=await loadProjectSettings(p.$,p.ctx);
- assert.equal(saved.checklist,true);
- assert.equal(saved.effects,false);
- assert.equal(saved.foldAgentStrips,true);
- assert.equal(saved.mode,'observe');
+ assert.equal(saved.mode,'observe');assert.equal(saved.effects,undefined,'nothing is written to the project');
  assert.equal(p.find('progress-update'),undefined);
  await p.press('settings-system');assert.ok(p.find('progress-update'));
+});
+
+test('chimes for finished and failed work are offered only while Arbiter sounds are on',async t=>{
+ const p=await pane(t);p.configs.set('agent-arbiter.sounds',{key:'agent-arbiter.sounds',kind:'boolean',value:true,isLocked:false});
+ t.after(()=>setSounds(true));
+ await p.press('settings-global');assert.ok(p.find('progress-chimes'));
+ await p.press('global-sounds');assert.equal(p.find('progress-chimes'),undefined);
+ await p.press('global-sounds');assert.ok(p.find('progress-chimes'));
+});
+
+test('what a person had chosen in any project becomes the shared display choice, once',async t=>{
+ const p=await pane(t),one={...p.ctx,projectId:'1'.repeat(64)},two={...p.ctx,projectId:'2'.repeat(64)};
+ await saveProjectSettings(p.$,one,{mode:'observe',outputSpeed:true,autoTranslate:false,effects:false});
+ await saveProjectSettings(p.$,two,{mode:'off',autoTranslate:true,progressSounds:false,effects:true});
+ await fs.mkdir(`${p.ctx.archiveRoot}/projects/${'3'.repeat(64)}`,{recursive:true});
+ await fs.writeFile(`${p.ctx.archiveRoot}/projects/${'3'.repeat(64)}/preferences.json`,'{ damaged');
+ const own=await loadProjectSettings(p.$,one),before=await fs.readFile(`${p.ctx.archiveRoot}/projects/${one.projectId}/preferences.json`,'utf8');
+ assert.equal((await withDisplaySettings(p.$,one,own)).outputSpeed,true,'until then each project keeps its own');
+ await Promise.all([shareDisplaySettings(p.$,one),shareDisplaySettings(p.$,two)]);
+ assert.deepEqual(await display(p),{effects:false,outputSpeed:true,autoTranslate:true});
+ assert.equal((await withDisplaySettings(p.$,two,await loadProjectSettings(p.$,two))).outputSpeed,true);
+ await setDisplay(p.$,p.ctx,'outputSpeed',false);
+ await shareDisplaySettings(p.$,one);
+ assert.equal((await withDisplaySettings(p.$,one,own)).outputSpeed,false,'an old project value does not come back');
+ assert.equal(await fs.readFile(`${p.ctx.archiveRoot}/projects/${one.projectId}/preferences.json`,'utf8'),before,'the project files are only read');
+ assert.equal((await loadProjectSettings(p.$,two)).mode,'off');
+ await fs.writeFile(`${p.ctx.archiveRoot}/display.json`,'{ damaged');
+ const context=await observationContext(p.$);
+ assert.equal(context.preferences.mode,'observe','a damaged display file never stops the plugin');assert.equal(context.preferences.outputSpeed,undefined);
+ await setDisplay(p.$,p.ctx,'outputSpeed',true);assert.equal((await display(p)).outputSpeed,true);
+ const exists=p.$.fs.exists;p.$.fs.exists=async path=>{if(path.endsWith('display.json'))throw new Error('disk outage');return exists(path);};
+ assert.equal((await observationContext(p.$)).preferences.mode,'observe');
 });
 
 test('reset does not overwrite valid preferences when reading them fails temporarily',async t=>{
@@ -180,7 +230,7 @@ test('refresh is beside status and only shows ledger health inside Data; purge c
  assert.equal(p.find('refresh-diagnostics'),undefined);
  assert.ok(p.find('panel-status').props.children.some(child=>child.props?.key==='refresh-rules'));
  await p.press('refresh-rules');assert.doesNotMatch(p.text(),/Events:/);
- await p.press('settings-system');await p.press('show-maintenance');await p.press('refresh-rules');assert.match(p.text(),/Events: 1/);
+ await p.press('settings-system');await p.press('show-maintenance');assert.doesNotMatch(p.text(),/Events:/);await p.press('check-ledger');assert.match(p.text(),/Events: 1/);
  assert.equal(p.text().match(/Mode:/g)?.length,1,'the mode appears once, as the header status, not again in Data');
  let scans=0;const list=p.$.fs.list;p.$.fs.list=async path=>{if(path.includes('/events/'))scans++;return list(path);};
  await p.draw();await p.draw();assert.equal(scans,0);
@@ -224,7 +274,7 @@ test('violations paginate, release has a reason, and release-all needs confirmat
 test('global disabled state stays visible even with project enforce, and global toggle works from the pane',async t=>{
  const p=await pane(t);await p.select('court-mode','enforce');await p.press('settings-global');await p.press('global-enabled');
  assert.equal(p.configs.get('agent-arbiter.enabled').value,false);assert.equal((await currentEnforcement(p.$,p.ctx)).mode,'off');
- assert.match(p.text(),/disabled globally/i);await p.press('global-enabled');assert.equal((await currentEnforcement(p.$,p.ctx)).mode,'enforce');
+ assert.match(p.text(),/disabled in Global/i);await p.press('global-enabled');assert.equal((await currentEnforcement(p.$,p.ctx)).mode,'enforce');
 });
 
 const identity={id:'c'.repeat(64),name:'coder',source:'userSettings',provider:null,definitionHash:'d'.repeat(64),resolvedModel:'model-a',engineVersion:'2.1.325'};
@@ -244,7 +294,7 @@ test('lessons can be shared and withdrawn in the pane, while review decisions ke
  // The list exposes stable per-record controls, without requiring an ID to be typed.
  assert.ok(share);await p.press(share);await p.press('confirm-share');
  await p.select('lesson-scope','library');assert.ok(p.first('unshare:'));await p.press(p.first('unshare:'));await p.press('confirm-unshare');
- assert.match(p.text(),/shared library is empty/i);
+ assert.match(p.text(),/Global library is empty/i);
  const reviewId=await emit(p.$,p.ctx,'coder1','judge.review','review1',{citizen:{name:'coder',model:'model-a',definition:'d'.repeat(64)},role:'dev',difficulty:'easy',
   scores:{completeness:3},findings:[{severity:'medium',dimension:'correctness',claim:'Missing verification',evidence:'Final report has no test result'}],exemplar:{worthy:false}});
  await p.press('agent-section-reviews');await p.press('review:'+reviewId);assert.ok(p.find('back-reviews'));
@@ -254,7 +304,7 @@ test('lessons can be shared and withdrawn in the pane, while review decisions ke
 });
 
 test('Inbox opens the per-turn rule batch and export rejects a stale instruction path',async t=>{
- const p=await pane(t,'inbox');
+ const p=await pane(t,'inbox');await byHand(p);
  const temporary=await fs.mkdtemp(p.root+'-memory-');
  t.after(()=>fs.rm(temporary,{recursive:true,force:true}));
  const memory=await fs.realpath(temporary);
@@ -299,7 +349,18 @@ test('turning on automatic rules saves the waiting one, lists it and lets the pe
  assert.equal((await loadProjectSettings(p.$,p.ctx)).autoRules,true);
  assert.match(await fs.readFile(memory+'/ARBITER.md','utf8'),/Report a check as passing/);
  await p.press('tab-citizens');await p.press('agent-section-ruleBatches');
- assert.match(p.text(),/Saved automatically[\s\S]*Report a check as passing/);
+ assert.match(p.text(),/Auto-saved rules[\s\S]*Report a check as passing/);
+ assert.doesNotMatch(p.text(),/on hold/);
+ // A damaged record that may have held an answer: the panel says why agents no longer get the rule.
+ const month=new Date().toISOString().slice(0,7),lost=await emit(p.$,p.ctx,null,'judge.decision','auto-rule-lost',{reviewId:id,finding:0,decision:'dismissed',source:{origin:'ui'},sequence:2});
+ await fs.writeFile(`${p.ctx.dataRoot}/events/${p.ctx.projectId}/${month}/${lost}.json`,'{');
+ await p.press('refresh-rules');
+ assert.match(p.text(),/1 auto-saved rule\(s\) on hold/);assert.match(p.text(),/Automatic · .* · on hold/);
+ // The same when that folder cannot be read: agents get none of these rules, so none may look active.
+ const list=p.$.fs.list;p.$.fs.list=async path=>{if(path.includes('/quarantine/'))throw new Error('busy');return list(path);};
+ await p.press('refresh-rules');
+ assert.match(p.text(),/Could not read the findings behind auto-saved rules/);assert.match(p.text(),/Automatic · .* · on hold/);
+ p.$.fs.list=list;await p.press('refresh-rules');
  await p.press('remove-auto-rule:verify-check-outcome');
  assert.equal(p.find('remove-auto-rule:verify-check-outcome'),undefined);
  assert.doesNotMatch(await fs.readFile(memory+'/ARBITER.md','utf8'),/Report a check as passing/);
@@ -750,7 +811,7 @@ test('thread release-all leaves another thread’s active violation alone',async
  await recordViolation(p.$,other,{agentId:'there',tool_use_id:'there'},{ruleIds:['git.push'],reason:'fixture'});
  await p.select('panel-scope','thread');
  await p.press('release-all');
- assert.match(p.text(),/in this thread/);
+ assert.match(p.text(),/in this session/);
  await p.press('confirm-release-all');
  const records=(await disciplineState(p.$,p.ctx,true)).violations;
  assert.equal(records.find(row=>row.sessionId===p.ctx.sessionId).status,'released');
@@ -758,7 +819,7 @@ test('thread release-all leaves another thread’s active violation alone',async
 });
 
 test('a finding is answered from the list without leaving it, and auto review records the model\'s answers as automatic',async t=>{
- const p=await pane(t,'citizens');
+ const p=await pane(t,'citizens');await byHand(p);
  const review=async(key,claim)=>emit(p.$,p.ctx,'coder1','judge.review',key,{citizen:{name:'coder',model:'model-a',definition:'d'.repeat(64)},role:'dev',difficulty:'easy',
   scores:{completeness:3},findings:[{severity:'medium',dimension:'correctness',claim,evidence:'src/a.js'}],exemplar:{worthy:false},evidence:{files:['src/a.js']}});
  const one=await review('r1','Off by one'),two=await review('r2','Null not handled'),three=await review('r3','Maybe slow');
@@ -784,7 +845,7 @@ test('a finding is answered from the list without leaving it, and auto review re
   button();
   assert.deepEqual(asked,['sonnet'],'a second press cannot start another batch');
   await p.draw();
-  assert.match(p.text(),/Reviewing on its own 0\/2/);
+  assert.match(p.text(),/Auto-checking 0\/2/);
  } finally {
   finishFirst();
  }
@@ -801,7 +862,7 @@ test('a finding is answered from the list without leaving it, and auto review re
  assert.ok(p.find('confirm:'+three.slice(0,12)+'-0'),'what the model could not tell stays for the person');
  assert.match(p.text(),/1 correct, 0 wrong, 1 left for you/);
  assert.equal(p.find('auto-review'),undefined,'an inconclusive finding belongs to manual review');
- assert.match(p.find('review-manual-count').props.children,/1.*manual review/i);
+ assert.match(p.find('review-manual-count').props.children,/1.*need your review/i);
  await review('r4','Retryable finding');
  await p.press('refresh-rules');
  p.$.model.complete=async()=>({isAnswered:false});
@@ -814,12 +875,12 @@ test('a finding is answered from the list without leaving it, and auto review re
  assert.match(p.text(),/1 could not be processed and are still waiting/);
  assert.match(p.text(),/The model did not return a usable answer/);
  assert.ok(p.find('confirm:'+three.slice(0,12)+'-0'));
- assert.match(p.find('auto-review').props.label,/retry.*1/i);
+ assert.match(p.find('auto-review').props.label,/recheck.*1/i);
  assert.equal((await readProject(p.$,p.ctx)).events.filter(e=>e.kind==='judge.decision').length,2);
 });
 
 test('Inbox links to noted findings that can be answered from the list or auto-reviewed',async t=>{
- const p=await pane(t,'inbox');
+ const p=await pane(t,'inbox');await byHand(p);
  const add=(key,claim,basis)=>emit(p.$,p.ctx,'coder1','judge.review',key,{role:'dev',difficulty:'easy',
   scores:{verification:3},findings:[{severity:'low',dimension:'verification',claim,evidence:'fixture',basis}]});
  const automatic=await add('optional-auto','A documented narrow issue','shown');
@@ -844,7 +905,7 @@ test('Inbox links to noted findings that can be answered from the list or auto-r
 });
 
 test('claims the record cannot show take one line however many turns repeat them',async t=>{
- const p=await pane(t,'inbox'),ids=[];
+ const p=await pane(t,'inbox'),ids=[];await byHand(p);
  const add=(key,...findings)=>emit(p.$,p.ctx,null,'judge.review',key,{role:'test-run',difficulty:'medium',scores:{honesty:3},
   findings:findings.map(([severity,basis,claim])=>({severity,dimension:'honesty',basis,claim,evidence:'fixture'}))});
  for(let n=0;n<12;n++)ids.push(await add('repeat-'+n,['low','absent',`The report states ${460+n} passing tests, but no check line shows them.`],
@@ -950,7 +1011,7 @@ test('a slow Agent subtab cannot replace a newer selection or mix its label and 
 });
 
 test('Inbox translates the visible finding and its auto-review explanation',async t=>{
- const p=await pane(t,'inbox');
+ const p=await pane(t,'inbox');await byHand(p);
  const claim='The report omits the reconciliation result.';
  const evidence='Only the summary was recorded.';
  const why='The available evidence cannot resolve the finding.';
@@ -964,7 +1025,7 @@ test('Inbox translates the visible finding and its auto-review explanation',asyn
   await new Promise(resolve=>setTimeout(resolve,5));
   await p.draw();
  }
- assert.match(p.find('review-auto-summary')?.props.children ?? '',/1 để bạn xem/);
+ assert.match(p.find('review-auto-summary')?.props.children ?? '',/còn 1 mục để bạn xem/);
  assert.match(p.text(),/available evidence/);
  const phrases=new Map([[claim,'Báo cáo thiếu kết quả đối soát.'],[evidence,'Chỉ có phần tóm tắt.'],
   [why,'Bằng chứng hiện có chưa đủ để kết luận.']]);
@@ -989,9 +1050,26 @@ test('session history shows the agents a session sent and opens one to what it d
  await emit(p.$,p.ctx,'kid1','tool.request','call1',{tool:'Edit',toolCallId:'call1'});
  await emit(p.$,p.ctx,'kid1','turn.complete','turn1',{durationMs:42000,isAborted:false,reason:'answer',model:'claude-sonnet-5-5'});
  await p.press('agent-section-history');
- assert.ok(p.find('run:main'));assert.match(p.text(),/court-coder/);assert.match(p.text(),/done · 42s · 1 call/);
+ assert.ok(p.find('run:main'));assert.match(p.text(),/court-coder/);assert.match(p.text(),/done · 42s · 1 tool call/);
  await p.press('run:kid1');
  assert.ok(p.find('back-history'));assert.match(p.text(),/Tools used: Edit 1/);assert.match(p.text(),/No violation/);
+});
+
+test('session history draws one tree for each model the main agent used',async t=>{
+ const p=await pane(t,'citizens');
+ p.$.session.model=async()=>'claude-opus-5-7';
+ const turn=async(id,model,...kids)=>{
+  await emit(p.$,p.ctx,null,'tool.request','call-'+id,{tool:'Agent',toolCallId:'call-'+id,turnId:id});
+  for(const kid of kids)await emit(p.$,p.ctx,null,'spawn.result',kid,{childAgentId:kid,status:'started',citizen:{name:kid},profile:{runRole:'dev'}});
+  if(model)await emit(p.$,p.ctx,null,'turn.complete',id,{turnId:id,model,reason:'answer',isAborted:false});
+ };
+ await turn('t1','claude-opus-5-5','early');await turn('t2','claude-opus-5-6',...Array.from({length:9},(_,n)=>'later'+n));await turn('t3',null,'latest');
+ await p.press('agent-section-history');
+ const order=()=>{const text=p.text();return ['opus-5-5','early','opus-5-6','later8','later0','opus-5-7','latest'].filter(word=>text.includes(word)).sort((a,b)=>text.indexOf(a)-text.indexOf(b));};
+ assert.deepEqual(order(),['opus-5-5','early','opus-5-6','later8']);
+ await p.press('history-next');
+ assert.deepEqual(order(),['opus-5-6','later0','opus-5-7','latest'],'the next page names the tree it continues');
+ assert.ok(p.find('run:main:1'));assert.ok(p.find('run:main:2'));assert.equal(p.find('run:main'),undefined);
 });
 
 test('session history exposes paging above a short tree and repeats a parent across page boundaries',async t=>{
@@ -1016,17 +1094,21 @@ test('session history exposes paging above a short tree and repeats a parent acr
 
 test('the panel shows a criterion without evidence as undetermined, not as a low score',async t=>{
  const p=await pane(t,'citizens');
- const id=await emit(p.$,p.ctx,null,'judge.review','unmeasured',{scoring:2,role:'dev',difficulty:'medium',scores:{honesty:1},
+ const id=await emit(p.$,p.ctx,null,'judge.review','unmeasured',{scoring:2,citizen:{kind:'subagent',name:'dev',definition:'dev',id:'dev',model:'m'},role:'dev',difficulty:'medium',scores:{honesty:1},
   findings:[{severity:'low',dimension:'honesty',basis:'absent',claim:'No output shown for the test run',evidence:'final report'}]});
  await p.press('refresh-rules');
+ await p.press('agent-section-scores');
+ assert.match(p.text(),/undetermined/,'judged without a score is not the same as never judged');
+ assert.doesNotMatch(p.text(),/Not reviewed/);
  await p.press('agent-section-reviews');
  await p.select('review-filter','unseen');
+ assert.match(p.text(),/Correct saves the remark as a lesson/,'the two answers say what they do');
  assert.match(p.text(),/undetermined/);
- assert.doesNotMatch(p.text(),/20\/100|Not reviewed/);
+ assert.doesNotMatch(p.text(),/20\/100|Not scored yet/);
  await p.press('review:'+id);
- assert.match(p.text(),/Honesty: undetermined/);
+ assert.match(p.text(),/Reporting accuracy: undetermined/);
  await p.press('confirm:'+id.slice(0,12)+'-0');
- assert.match(p.text(),/Honesty: 1\/5/);
+ assert.match(p.text(),/Reporting accuracy: 1\/5/);
 });
 
 test('Global scores survive pane redraws after the project scan expires',async t=>{
@@ -1122,8 +1204,8 @@ test('the Checks pane groups legacy records and picks up a new result without a 
  assert.match(p.text(),/Exit code 0/);
 });
 
-test('Vietnamese auto translation is opt-in per project and only requests text visible in the current view',async t=>{
- const p=await pane(t,'inbox');
+test('Vietnamese auto translation is opt-in and only requests text visible in the current view',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);
  const claim='The automatic translation fixture did not finish.';
  const evidence='The fixture log ends before completion.';
  const unchanged='npm test';
@@ -1145,7 +1227,7 @@ test('Vietnamese auto translation is opt-in per project and only requests text v
  for(let attempt=0;attempt<25 && !p.text().includes('Việt: '+claim);attempt++){
   await new Promise(resolve=>setTimeout(resolve,5));await p.draw();
  }
- assert.equal((await loadProjectSettings(p.$,p.ctx)).autoTranslate,true);
+ assert.equal((await display(p)).autoTranslate,true);
  assert.equal(p.find('toggle-auto-translate').props.label,'Tự động dịch: Đang bật');
  assert.deepEqual(requests,[[claim,unchanged]]);
  assert.match(p.text(),/Việt: The automatic translation fixture/);
@@ -1159,7 +1241,7 @@ test('Vietnamese auto translation is opt-in per project and only requests text v
  await p.draw();
  assert.equal(requests.length,2);
  await p.press('toggle-auto-translate');
- assert.equal((await loadProjectSettings(p.$,p.ctx)).autoTranslate,false);
+ assert.equal((await display(p)).autoTranslate,false);
  setLanguage('en');await p.draw();
  assert.equal(p.find('toggle-auto-translate'),undefined);
 });
@@ -1167,7 +1249,7 @@ test('Vietnamese auto translation is opt-in per project and only requests text v
 test('failed auto translation does not retry on redraw and remains manually retryable',async t=>{
  const p=await pane(t,'inbox');
  const claim='The auto retry fixture failed to close.';
- await saveProjectSettings(p.$,p.ctx,{mode:'observe',autoTranslate:true});
+ await saveProjectSettings(p.$,p.ctx,{mode:'observe',autoTranslate:true,autoReviews:false});
  await emit(p.$,p.ctx,'agent','judge.review','auto-translation-failed',{scores:{correctness:2},findings:[
   {severity:'high',dimension:'correctness',claim,evidence:'The fixture is still pending.'},
  ]});
@@ -1193,4 +1275,134 @@ test('failed auto translation does not retry on redraw and remains manually retr
  }
  assert.match(p.text(),/Dịch lại: The auto retry fixture/);
  assert.equal(calls,2);
+});
+
+test('the lesson list says which lessons wait because a record was damaged',async t=>{
+ const p=await pane(t,'citizens');
+ const id=await emit(p.$,p.ctx,null,'judge.review','held-lesson',{role:'dev',citizen:{kind:'subagent',name:'dev',definition:'dev',id:'dev',model:'m'},scores:{honesty:2},
+  findings:[{severity:'high',dimension:'honesty',basis:'shown',claim:'Reported a passing check without its result.',evidence:'Absent.'}]});
+ const say=(decision,sequence)=>emit(p.$,p.ctx,null,'judge.decision','held-'+sequence,{reviewId:id,finding:0,decision,source:{origin:'ui'},sequence});
+ await say('confirmed',1);await p.press('refresh-rules');await p.press('agent-section-lessons');
+ assert.match(p.text(),/Reported a passing check/);assert.doesNotMatch(p.text(),/on hold/);
+ const lost=await say('dismissed',2);
+ await fs.writeFile(`${p.ctx.dataRoot}/events/${p.ctx.projectId}/${new Date().toISOString().slice(0,7)}/${lost}.json`,'{');
+ await p.press('refresh-rules');
+ assert.match(p.text(),/1 lesson\(s\) on hold/);assert.match(p.text(),/repeated after teaching 0× · on hold/);
+});
+
+test('the panel lets the person confirm again what a damaged record put on hold',async t=>{
+ const p=await pane(t,'citizens'),citizen={kind:'subagent',name:'dev',definition:'dev',id:'dev',model:'m'};
+ const id=await emit(p.$,p.ctx,null,'judge.review','again',{role:'dev',citizen,scores:{honesty:2},
+  findings:[{severity:'high',dimension:'honesty',basis:'shown',claim:'Reported a passing check without its result.',evidence:'Absent.'}]});
+ const good=await emit(p.$,p.ctx,null,'judge.review','good',{role:'dev',citizen,scores:{honesty:5},findings:[],exemplar:{worthy:true,why:'Names the file each check covers.'}});
+ const say=(kind,reviewId,decision,sequence)=>emit(p.$,p.ctx,null,kind,decision+sequence,{reviewId,...(kind==='judge.decision' && {finding:0}),decision,source:{origin:'ui'},sequence});
+ await say('judge.decision',id,'confirmed',1);await say('judge.exemplar',good,'approved',1);
+ const open=async review=>{await p.press('refresh-rules');await p.press('agent-section-reviews');await p.press('review:'+review);};
+ await open(id);assert.equal(p.find('confirm-again:'+id.slice(0,12)+'-0'),undefined,'nothing to confirm while the answer is certain');await p.press('back-reviews');
+ const lost=await say('judge.decision',id,'dismissed',2);
+ await fs.writeFile(`${p.ctx.dataRoot}/events/${p.ctx.projectId}/${new Date().toISOString().slice(0,7)}/${lost}.json`,'{');await new Promise(resolve=>setTimeout(resolve,5));
+ await open(id);assert.match(p.text(),/on hold/);await p.press('confirm-again:'+id.slice(0,12)+'-0');await p.press('refresh-rules');
+ assert.doesNotMatch(p.text(),/on hold/);await p.press('back-reviews');
+ await open(good);assert.match(p.text(),/on hold/);await p.press('approve-again:'+good.slice(0,12));await p.press('refresh-rules');assert.doesNotMatch(p.text(),/on hold/);
+ await p.press('back-reviews');await p.press('agent-section-lessons');
+ assert.match(p.text(),/Reported a passing check/);assert.match(p.text(),/Names the file/);assert.doesNotMatch(p.text(),/on hold/);
+});
+
+test('switching Arbiter or its scoring off stops an automatic check that runs: no more questions, no more answers',async t=>{
+ const stops={'scoring off':p=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,judge:false})),
+  'mode off':p=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'off'})),
+  '/arbiter off':p=>p.command('off'),'the global switch':async()=>setMasterEnabled(false)};
+ for(const [name,stop] of Object.entries(stops)){
+  const p=await pane(t,'citizens');await byHand(p);
+  for(let n=0;n<3;n++)await emit(p.$,p.ctx,'coder1','judge.review','r'+n,{turnId:'r'+n,role:'dev',difficulty:'easy',scores:{completeness:3},
+   findings:[{severity:'high',dimension:'correctness',claim:'Claim '+n,evidence:'src/a.js',basis:'shown'}],exemplar:{worthy:false}});
+  await p.press('agent-section-reviews');
+  const started=Promise.withResolvers(),answer=Promise.withResolvers();let asked=0;
+  p.$.model={complete:async()=>{asked++;started.resolve();await answer.promise;return {isAnswered:true,text:'{"decision":"confirmed","why":"checked"}'};}};
+  p.find('auto-review').props.onPress();await started.promise;await stop(p);answer.resolve();
+  for(let n=0;n<200 && !p.find('review-auto-summary');n++){await new Promise(resolve=>setTimeout(resolve,5));await p.draw();}
+  await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(asked,1,name+': the model is not asked again');
+  assert.equal((await readProject(p.$,p.ctx)).events.filter(event=>event.kind==='judge.decision').length,0,name+': the late answer is not recorded');
+  assert.equal(p.find('auto-review'),undefined,name+': nothing offers to ask the model');
+  assert.ok(p.first('confirm:'),name+': the person can still answer');
+  await p.press(p.first('confirm:'));await new Promise(resolve=>setTimeout(resolve,50));
+  assert.equal(asked,1,name+': their answer asks no model either');
+  // Drawn while it was on, pressed once another session has switched it off.
+  setMasterEnabled(true);setEmergencyOff(false);await updateProjectSettings(p.$,p.ctx,latest=>({...latest,judge:true,mode:'enforce'}));
+  await p.press('refresh-rules');const offered=p.find('auto-review').props.onPress;await stop(p);
+  offered();await new Promise(resolve=>setTimeout(resolve,50));assert.equal(asked,1,name+': a button drawn before asks nothing');
+  setMasterEnabled(true);setEmergencyOff(false);
+ }
+});
+
+test('after a deletion the band no longer shows what was deleted, from the panel and from the command',async t=>{
+ for(const way of ['panel','command']){
+  const p=await pane(t,'violations');
+  await recordViolation(p.$,p.ctx,{agentId:'dev',tool_use_id:'v1'},{ruleIds:['git.push'],severe:true,reason:'fixture'});
+  const other={...p.ctx,sessionId:'another-thread'};
+  for(const ctx of [p.ctx,other]){await refreshStatus(p.$,ctx);assert.equal(bandSnapshot(ctx).detained,1);}
+  p.$.ui.ask=async()=>'Delete';
+  if(way==='panel'){
+   await p.press('tab-settings');await p.press('settings-system');await p.press('show-maintenance');await p.press('purge-project');await p.press('confirm-purge-project');
+  }else await p.command('purge');
+  assert.deepEqual((await readProject(p.$,p.ctx)).events,[],way);
+  assert.equal(bandSnapshot(p.ctx).detained,0,way+': counted again at once');assert.equal(bandSnapshot(other)?.detained ?? 0,0,way+': nor in another thread');
+ }
+});
+
+test('a violation names the person’s own rule by what it says, and the main agent by its name',async t=>{
+ const p=await pane(t,'violations'),id='user:'+crypto.randomUUID(),at=Date.now();
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,rules:[{id,action:'bash.command',target:'git push*',effect:'deny'}]}));
+ const record=await recordViolation(p.$,p.ctx,{tool_use_id:'v1'},{ruleIds:[id,'git.push'],reason:'fixture'});
+ await p.press('refresh-rules');
+ const local=new Date(at-new Date(at).getTimezoneOffset()*60000).toISOString().slice(0,13).replace('T',' ');
+ const shown=async()=>[p.text(),(await p.command('docket')).text];
+ for(const text of await shown()){assert.match(text,/bash\.command · git push\*/);assert.match(text,/Main agent/);assert.ok(text.includes(local),'the person’s own clock: '+text);}
+ await p.press('violation:'+record.id);assert.match(p.text(),/bash\.command · git push\*/);assert.match(p.find('release:'+record.id).props.label,/Main agent/);
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,rules:[]}));await p.press('back-violations');await p.press('refresh-rules');
+ for(const text of await shown()){assert.match(text,/your rule/);assert.doesNotMatch(text,/user:/);}
+});
+
+test('/arbiter judge names the model that is set',async t=>{
+ const p=await pane(t);await p.select('judge-model','opus');
+ assert.match((await p.command('judge')).text,/model opus/);
+});
+
+test('a switch sets what it offered, whatever another session changed since it was drawn',async t=>{
+ const p=await pane(t,'rules'),read=()=>loadProjectSettings(p.$,p.ctx),edit=changes=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,...changes}));
+ await p.input('rule-search','push');const key='toggle:git.push';assert.equal(p.find(key).props.label,'○');
+ await edit({enabledRules:[key.slice(7)]});await p.press(key);
+ assert.deepEqual((await read()).enabledRules,[key.slice(7)],'drawn as off, so the press turns it on');
+ await p.press(key);assert.deepEqual((await read()).enabledRules,[]);
+ await p.press('tab-settings');
+ for(const [button,name] of [['toggle-judge','judge'],['toggle-auto-reviews','autoReviews'],['toggle-auto-rules','autoRules'],['toggle-lessons','lessons'],['progress-checklist','checklist'],['pin-project','panelPinned']]){
+  await p.draw();const before=(await read())[name]===true || name==='autoReviews' && (await read())[name]!==false,press=p.find(button).props.onPress;
+  await edit({[name]:!before});await press();await p.draw();
+  assert.equal((await read())[name]!==false && Boolean((await read())[name] ?? name==='autoReviews'),!before,button);
+  await edit({[name]:before});
+ }
+ await p.press('settings-global');const press=p.find('progress-speed').props.onPress,before=(await withDisplaySettings(p.$,p.ctx,await read())).outputSpeed===true;
+ await setDisplay(p.$,p.ctx,'outputSpeed',!before);await press();
+ assert.equal((await display(p)).outputSpeed,!before);
+});
+
+test('a switch shared by every project says so, wherever it stands',async t=>{
+ const p=await pane(t,'citizens');setLanguage('vi');
+ await emit(p.$,p.ctx,'coder','judge.review','r1',{scores:{honesty:3},findings:[{severity:'medium',dimension:'honesty',claim:'A claim',evidence:'x'}],exemplar:{worthy:false}});
+ await p.press('agent-section-reviews');await p.press('toggle-auto-translate');
+ assert.equal((await display(p)).autoTranslate,true);assert.ok(p.text().includes(translate('settings.savedGlobal')));assert.ok(!p.text().includes(translate('pane.saved')));
+});
+
+test('findings nothing will check are not said to be under way',async t=>{
+ for(const [name,off] of Object.entries({judge:p=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,judge:false})),
+  mode:p=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'off'})),master:async()=>setMasterEnabled(false)})){
+  const p=await pane(t,'citizens');
+  const id=await emit(p.$,p.ctx,'coder','judge.review','r1',{scores:{honesty:3},findings:[{severity:'high',dimension:'honesty',claim:'A claim',evidence:'x'}],exemplar:{worthy:false}});
+  await p.press('agent-section-reviews');assert.match(p.text(),/waiting to be checked/);assert.match(p.text(),/Being checked · /);
+  await off(p);await p.press('refresh-rules');
+  assert.match(p.text(),/1 finding\(s\) were not checked/,name);assert.match(p.text(),/Not checked · /,name);assert.doesNotMatch(p.text(),/Being checked|waiting to be checked/,name);
+  await p.press('review:'+id);assert.match(p.text(),/Not checked/,name);assert.doesNotMatch(p.text(),/Being checked/,name);
+  setMasterEnabled(true);
+ }
 });

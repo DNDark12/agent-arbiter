@@ -56,3 +56,19 @@ test('probation narrows rights by asking even when a reusable grant matches, wit
  assert.equal((await readProject(w.$,w.ctx)).events.filter(e=>e.kind==='verdict.recorded').length,1);
  await w.command('pardon '+result.caseId+' cleared');assert.equal(await gate.enforceTool(w.$,w.ctx,r.e,r.data,r.id),null);
 });
+for(const [language,deny,allow,other] of [['en','Deny','Allow','Cho phép'],['vi','Từ chối','Cho phép','Allow']])
+test(`the unknown-action dialog in ${language}: only the allow button it shows lets the call through`,async t=>{
+ const {setLanguage}=await import('../plugins/agent-arbiter/hooks/i18n.js');t.after(()=>setLanguage('en'));
+ const w=await active(t),data={tool:'Bash'};let seen;
+ setLanguage(language);
+ const answered=(answer,id='unknown-7')=>{const e={tool:'Bash',tool_use_id:id,command:'some-script --flag',agentId:'a'};w.$.ui.ask=async(question,options)=>{seen={question,options};return answer();};return gate.enforceTool(w.$,w.ctx,e,data,null);};
+ for(const answer of [deny,'',null,undefined,other,allow.toLowerCase(),allow+' '])assert.ok((await answered(()=>answer))?.deny,String(answer));
+ assert.ok((await answered(()=>{throw new Error('dismissed');}))?.deny,'dismissed');
+ assert.equal((await readProject(w.$,w.ctx)).events.some(event=>event.kind==='tool.consent'),false);
+ assert.equal(await answered(()=>allow),null);
+ assert.deepEqual(seen.options,[deny,allow]);
+ for(const part of ['Bash','some-script --flag','unknown-7',w.ctx.projectRoot])assert.ok(seen.question.includes(part),part+' in '+seen.question);
+ assert.match(seen.question,/[ :,]a[ ,.].*hash [a-f0-9]{64}/s);assert.doesNotMatch(seen.question,/[{}]|undefined/);
+ // The language can change while the dialog is open: the label it showed still counts.
+ assert.equal(await answered(()=>{setLanguage(language==='en'?'vi':'en');return allow;},'unknown-8'),null);
+});

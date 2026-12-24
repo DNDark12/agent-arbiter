@@ -31,9 +31,9 @@ test('a new detention shows in the band once, flashes, and Open goes to it witho
   expect((await band.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('0 of 1 agents in this session done')
   await band.unmount()
 
-  expect((await $.tool.call({ tool: 'Write', agentId: 'j-child', tool_use_id: 'jw', file_path: '/fixture/secrets/key', content: 'x' })).deny).toContain('detained')
+  expect((await $.tool.call({ tool: 'Write', agentId: 'j-child', tool_use_id: 'jw', file_path: '/fixture/secrets/key', content: 'x' })).deny).toContain('locked')
   await settle(() => toasts.length > 0)
-  expect(toasts.at(-1)).toContain('1 agent(s) detained')
+  expect(toasts.at(-1)).toContain('1 agent(s) locked')
 
   // On the desktop the mark is drawn as tall as the text beside it; the terminal keeps the character.
   const footer = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
@@ -47,13 +47,13 @@ test('a new detention shows in the band once, flashes, and Open goes to it witho
   expect(await terminalFooter.findAll({ type: 'Svg' })).toHaveLength(0)
   await terminalFooter.unmount()
   band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect((await band.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('1 agent(s) detained')
+  expect((await band.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('1 agent(s) locked')
   const flashing = (await band.findAll({ type: 'Svg' })).filter(graphic => graphic.props.isInteractive)
-  expect(flashing.map(graphic => graphic.props.alt)).toEqual(['1 agent(s) detained'])
+  expect(flashing.map(graphic => graphic.props.alt)).toEqual(['1 agent(s) locked'])
   expect(String(flashing[0]?.props.source)).toMatch(/prefers-reduced-motion: no-preference/)
   // The desktop's pointer region leaves the visible artwork underneath.
   expect((await band.find({ key: 'band-hit-jail' }))?.props).toMatchObject({position:'absolute',top:0,right:0,bottom:0,left:0})
-  expect(await band.find({ type: 'Text', text: '1 detained', exact:false })).toBeDefined()
+  expect(await band.find({ type: 'Text', text: '1 locked', exact:false })).toBeDefined()
   expect(await band.find({ key: 'progress-tree-jail' })).toBeUndefined()
   await band.resize({in:'band-toggle-jail',columns:76,rows:1})
   await band.pointer({in:'band-toggle-jail',type:'down',button:'left',x:45,y:0})
@@ -76,7 +76,7 @@ test('a new detention shows in the band once, flashes, and Open goes to it witho
   // Closed by the person, the band stays closed until something new waits.
   band = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect((await band.find({ type: 'Text', text: '⛓' }))?.text).toBe('⛓')
-  expect((await band.find({ key: 'band-toggle-jail' }))?.text).toContain('1 detained')
+  expect((await band.find({ key: 'band-toggle-jail' }))?.text).toContain('1 locked')
   await band.press({ key: 'band-hide' })
   expect(await band.find({ key: 'band-open' })).toBeUndefined()
   await band.unmount()
@@ -91,7 +91,7 @@ test('the rule that stopped a call, and what came of it, shows under its row', a
   const row = (id: string) => ({ plugin: 'agent-arbiter', surface: 'desktop', component: 'ToolUse',
     props: { tool_use_id: id, tool: 'Write', input: {}, isRunning: false, isErrored: true, isInterrupted: false } } as const)
   let ui = await $.ui.mount(row('denied-call'))
-  expect((await ui.find({ type: 'Text', text: /⚖/ }))?.text).toBe('⚖ custom rule · denied by rule')
+  expect((await ui.find({ type: 'Text', text: /⚖/ }))?.text).toBe('⚖ your rule · blocked by rule')
   await ui.unmount()
   ui = await $.ui.mount(row('plain-call'))
   expect(await ui.find({ type: 'Text', text: /⚖/ })).toBeUndefined()
@@ -120,14 +120,14 @@ test('the inbox stays compact when clear and opens a detained agent’s docket',
   await pane.unmount()
   pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await pane.find({ key: 'panel-inbox' })).toBeDefined()
-  expect((await pane.find({ type: 'Text', text: 'Nothing waits on you.' }))?.text).toBe('Nothing waits on you.')
+  expect((await pane.find({ type: 'Text', text: 'You’re all caught up.' }))?.text).toBe('You’re all caught up.')
   await pane.unmount()
 
   await $.tool.call({ tool: 'Write', agentId: 'j-child', tool_use_id: 'jw', file_path: '/fixture/secrets/key', content: 'x' })
   for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
   pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await pane.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('Detained')
-  expect(await pane.find({ type: 'Text', text: 'Nothing waits on you.' })).toBeUndefined()
+  expect((await pane.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('Locked agents')
+  expect(await pane.find({ type: 'Text', text: 'You’re all caught up.' })).toBeUndefined()
   await pane.press({ key: 'overview-jail' })
   expect((await pane.find({ key: 'violation-filter' }))?.props.value).toBe('active')
   await pane.unmount()
@@ -136,7 +136,7 @@ test('the inbox stays compact when clear and opens a detained agent’s docket',
 test('the open list releases a detainee in place, after the person says so once more', async ($, on) => {
   const w = world(on)
   w.files.set(await preferences(), JSON.stringify({ rules: [{ id: 'user:secret', action: 'file.write', target: 'secrets/**', effect: 'jail' }] }))
-  const answers = ['Keep detained', 'Release']
+  const answers = ['Keep locked', 'Unlock']
   on('agent.spawn', () => ({ agentId: 'j-child', model: 'sonnet' }))
   on('tool.call', (_$, e: any) => e.tool === 'AskUserQuestion'
     ? { result: { questions: e.questions, answers: { [e.questions[0].question]: answers.shift() } } }

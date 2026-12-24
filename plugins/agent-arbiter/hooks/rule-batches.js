@@ -1,10 +1,12 @@
 import { canonical } from './ledger.js';
-import { emit, readProject, withProjectEvents } from './events.js';
+import { emit, readProject, withProjectEvents, withRecord } from './events.js';
 import { reduceReviews } from './judge.js';
-import { loadProjectSettings, withProjectLock } from './project-rules.js';
+import { judging } from './control-state.js';
+import { loadProjectSettings } from './project-rules.js';
 import { redact } from './privacy.js';
 import { t } from './i18n.js';
-import { activeRuleCatalogs, publishRuleSelections, ruleCatalogs, ruleLocations, safeRuleText, withRuleLock } from './rule-files.js';
+import { UNREAD, answeredSince, knownLosses, lostOrUnread, lostRecords, outlasts } from './retention.js';
+import { activeRuleCatalogs, dropAutoRules, promptCatalogs, publishRuleSelections, ruleCatalogs, ruleLocations, rulesForPrompt, safeRuleText, withRuleLock } from './rule-files.js';
 
 const THRESHOLD = { high: 1, medium: 2, low: 3 };
 const CLAIM_MS = 55000;
@@ -94,7 +96,7 @@ function parseItems(answer, findings, catalogs, recent, role, declined, compared
 // Claim the turn under the project lock, then release the lock before inference.
 export async function classifyReview($, ctx, reviewId) {
   const settings = await loadProjectSettings($, ctx);
-  if (!settings.judge || settings.mode === 'off' || ctx.authError) return null;
+  if (!judging(settings) || ctx.authError) return null;
   const work = await withProjectEvents($, ctx, async events => {
     const review = reduceReviews(events, ctx.projectId).find(item => item.id === reviewId);
     const findings = review ? unclassifiedFindings(events, review) : [];
@@ -115,7 +117,7 @@ export async function classifyReview($, ctx, reviewId) {
   catch (error) {
     // This failure says nothing about the rules that were already classified.
     await saveReadyRules($, ctx).catch(() => 0);
-    try { await emit($, work.origin, work.review.agentId, 'rule.batch.failed', work.startId, { key: work.key, startId: work.startId }); }
+    try { await withRecord($, ctx, work.startId, () => emit($, work.origin, work.review.agentId, 'rule.batch.failed', work.startId, { key: work.key, startId: work.startId })); }
     catch { /* The failed claim can be retried after its lease expires. */ }
     throw error;
   }
@@ -169,11 +171,12 @@ async function finishClassification($, ctx, work, settings) {
   }
   const receipt = events.find(event => event.kind === 'turn.complete' &&
     turnKey(event.sessionId, event.agentId, event.data.turnId ?? '') === key && event.data.rulesDelivered?.length);
-  return withProjectEvents($, ctx, async current => {
+  return withProjectEvents($, ctx, async (current, invalid) => {
     if (current.findLast(event => event.kind === 'rule.batch.started' && event.data.key === key)?.id !== work.startId) return null;
     const indices = findings.map(finding => finding.index);
     return emit($, work.origin, review.agentId, 'rule.batch', canonical([key, review.id, indices]), {
       key, reviewId: review.id, turnId: review.turnId, startId: work.startId, indices, items, ...(unseen.length ? { compared } : {}), ...(receipt ? { evidenceIds: [receipt.id] } : {}),
+      ...await knownLosses($, ctx, invalid),
     });
   });
 }
@@ -187,12 +190,20 @@ function classifyState(events, projectId) {
   return { reviews, batches, closed, intents, list };
 }
 
+// Without a press, only a confirmation that nothing lost can have replaced counts.
+function confirmedSince({ list }, losses) {
+  const since = answeredSince(list, losses);
+  return finding => finding.state === 'confirmed' && since(finding.decisionId);
+}
+
 // What the person turned down: a rule skipped in a batch, taken back or edited out of its
 // file, newest first. The ledger keeps every proposal and decision, so its wordings and the
 // claims behind it are read from there; an entry saved before that kept only its key.
-function declinedRules({ reviews, batches, closed }, saved, active) {
+// losses: also what may have been turned down, any unanswered proposal from before a loss.
+function declinedRules({ reviews, batches, closed }, saved, active, losses = []) {
   const found = new Map(), byId = new Map(batches.map(batch => [batch.id, batch]));
   const decline = (id, rule) => { const prior = found.get(id); found.delete(id); found.set(id, { ...prior, ...rule, id }); };
+  for (const batch of batches) if (!closed.has(batch.id) && !outlasts(losses, batch.data.knownLost, batch.occurredAt)) for (const item of itemsOf(batch)) decline(item.id, {});
   for (const [batchId, decision] of closed) {
     const approved = new Set((decision.approved ?? []).map(rule => rule.id));
     for (const id of decision.considered ?? itemsOf(byId.get(batchId) ?? { data: {} }).map(item => item.id)) {
@@ -202,7 +213,7 @@ function declinedRules({ reviews, batches, closed }, saved, active) {
   for (const { id, scope, text, role } of saved.project.removed ?? []) decline(id, text ? { scope, text, role } : {});
   const current = [...active.project.rules, ...active.global.rules], live = new Set(current.map(rule => rule.id));
   const accepted = new Set(current.map(rule => comparable(rule.text)));
-  for (const { id, scope, text, role } of [...saved.project.rules, ...saved.global.rules]) if (!live.has(id)) decline(id, { scope, text, role });
+  for (const { id, scope, text, role } of [...saved.project.rules, ...saved.global.rules].filter(rule => !rule.leaving)) if (!live.has(id)) decline(id, { scope, text, role });
   for (const id of live) found.delete(id);
   for (const rule of found.values()) Object.assign(rule, { texts: new Set(rule.text ? [comparable(rule.text)] : []), claims: new Set() });
   for (const batch of batches) for (const item of itemsOf(batch)) {
@@ -238,8 +249,8 @@ function comparisons({ batches, list }) {
 }
 // The project rules a confirmed finding supports, whatever newer or unanswered findings of
 // the same project rule say. Every eligible turn counts towards the number of turns it needs.
-function confirmedRules({ reviews, batches }) {
-  const found = new Map();
+function confirmedRules(state, losses) {
+  const { reviews, batches } = state, found = new Map(), certain = confirmedSince(state, losses);
   for (const batch of batches) for (const item of itemsOf(batch)) {
     const finding = reviews.get(batch.data.reviewId)?.findings[item.index];
     if (!eligible(finding ?? {})) continue;
@@ -249,8 +260,8 @@ function confirmedRules({ reviews, batches }) {
     if (item.text) rule.texts.add(comparable(item.text));
     // Saving the project rule would take a proposal for every project out of the queue.
     if (item.scope !== 'project' || item.upgrade) rule.wide = true;
-    if (finding.state !== 'confirmed') continue;
-    rule.item = item; rule.claim = finding.claim; rule.needed = Math.min(rule.needed, THRESHOLD[item.severity] ?? THRESHOLD.low);
+    if (!certain(finding)) continue;
+    rule.item = item; rule.batchId = batch.id; rule.claim = finding.claim; rule.needed = Math.min(rule.needed, THRESHOLD[item.severity] ?? THRESHOLD.low);
   }
   return [...found.values()].filter(rule => rule.item && !rule.wide && rule.turns.size >= rule.needed && safeRuleText(rule.item.text, 'project'));
 }
@@ -305,41 +316,108 @@ export async function pendingRuleBatches($, ctx, events) {
 // The rules that may be saved without a press, and those nothing yet tells apart from a rule
 // the person turned down. A rule for every project, one turned down under any key or wording,
 // one the person is deciding on, and any rule while the repository has its own file wait.
-async function automaticRules($, ctx) {
+async function automaticRules($, ctx, read) {
   const settings = await loadProjectSettings($, ctx);
   if (ctx.authError || settings.autoRules !== true || settings.mode === 'off' || (await ruleLocations($, ctx)).repo) return null;
-  const { events } = await readProject($, ctx), saved = await ruleCatalogs($, ctx);
-  const state = classifyState(events, ctx.projectId), declined = declinedRules(state, saved, await activeRuleCatalogs($, ctx, saved)), same = comparisons(state);
+  const { events, invalid } = read ?? await readProject($, ctx), losses = await lostRecords($, ctx, invalid);
+  const saved = await ruleCatalogs($, ctx);
+  const state = classifyState(events, ctx.projectId), declined = declinedRules(state, saved, await activeRuleCatalogs($, ctx, saved), losses), same = comparisons(state);
   const kept = [...saved.project.rules, ...saved.global.rules], taken = new Set(kept.map(rule => rule.id)), worded = new Set(kept.map(rule => comparable(rule.text)));
   for (const decision of state.closed.values()) for (const { id } of decision.approved ?? []) taken.add(id);
   for (const [batchId, intent] of state.intents) if (!state.closed.has(batchId)) for (const item of intent.items ?? []) taken.add(item.id);
   const refused = rule => declined.some(other => other.id === rule.id || same(rule.id, other.id) ||
     [...rule.claims].some(claim => other.claims.has(claim)) || [...rule.texts].some(text => [...other.texts].some(old => old === text || alike(old, text))));
   const ready = [], unproven = [];
-  for (const rule of confirmedRules(state)) {
+  for (const rule of confirmedRules(state, losses)) {
     if (taken.has(rule.id) || worded.has(comparable(rule.item.text)) || refused(rule)) continue;
     const missing = declined.filter(other => same(rule.id, other.id) === undefined);
     if (missing.length) unproven.push({ ...rule, missing }); else ready.push(rule.item);
   }
-  return { settings, ready, unproven };
+  return { settings, ready, unproven, knownLost: losses.map(loss => loss.key) };
 }
 
 export async function autoApproveRules($, ctx) {
   if ((await loadProjectSettings($, ctx)).autoRules !== true) return 0;
-  return withRuleLock($, ctx, async () => {
-    const rules = (await automaticRules($, ctx))?.ready ?? [];
-    if (!rules.length) return 0;
-    // Serialize publication with preference changes, after the ledger scan.
-    const count = await withProjectLock($, ctx, async () => {
-      const settings = await loadProjectSettings($, ctx);
-      if (settings.autoRules !== true || settings.mode === 'off' || (await ruleLocations($, ctx)).repo) return 0;
-      return publishRuleSelections($, ctx, rules.map(item => ({ ...item, auto: true })),
+  return withRuleLock($, ctx, async ctx => {
+    // Mostly there is nothing to save: seen without holding up the project's ledger.
+    if (!(await automaticRules($, ctx))?.ready.length) return 0;
+    // Findings are answered and settings changed under the project lock, so what is saved is
+    // chosen under it too: an answer or a switch from before the lock always counts.
+    const count = await withProjectEvents($, ctx, async (events, invalid) => {
+      const { ready: rules = [], knownLost } = await automaticRules($, ctx, { events, invalid }) ?? {};
+      if (!rules.length) return 0;
+      return publishRuleSelections($, ctx, rules.map(item => ({ ...item, auto: true, knownLost })),
         async () => !(await ruleLocations($, ctx)).repo);
     });
     // Standing guidance changed without a press: say so, and let an open panel redraw.
     if (count) try { $.ui.toast(t('toast.autoRules', { count })); $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
     return count;
   });
+}
+
+// What became of the findings behind the automatic rules among these.
+// gone: a finding confirmed for the rule was marked wrong since, and no other confirmed finding
+// supports it, under its key, its words or a key the model called the same. A basis the ledger
+// no longer holds is not one that was wrong. A removal that began is finished whatever was
+// answered since: its rule can then be saved anew.
+// held: a record lost since the rule was saved may have said so, or may have held another basis
+// of a rule that seems to have none. The rule stays saved, but no agent gets it until a finding
+// is confirmed again or the person removes it.
+function automaticBasis(events, ctx, rules, losses) {
+  const gone = [], held = [], automatic = rules.filter(rule => rule.auto);
+  if (!automatic.length) return { gone, held };
+  const state = classifyState(events, ctx.projectId), same = comparisons(state), certain = confirmedSince(state, losses);
+  const confirmed = new Set(state.list.filter(event => event.kind === 'judge.decision' && event.data.decision === 'confirmed')
+    .map(event => canonical([event.data.reviewId, event.data.finding])));
+  for (const rule of automatic) {
+    let backed = false, sure = outlasts(losses, rule.knownLost, rule.activeAt), wrong = false;
+    const complete = sure;
+    for (const batch of state.batches) for (const item of itemsOf(batch)) {
+      if (item.id !== rule.id && !same(item.id, rule.id) && !(item.text && comparable(item.text) === comparable(rule.text))) continue;
+      const finding = state.reviews.get(batch.data.reviewId)?.findings[item.index];
+      if (finding?.state === 'confirmed') { backed = true; sure ||= certain(finding); }
+      wrong ||= finding?.state === 'dismissed' && confirmed.has(canonical([batch.data.reviewId, item.index]));
+    }
+    if (rule.leaving || wrong && !backed && complete) gone.push(rule.id); else if (!sure) held.push(rule.id);
+  }
+  return { gone, held };
+}
+
+// The automatic rules on hold, for the panel. unread: the damaged records could not be checked,
+// so no agent gets any of these rules (rulesToSupply).
+export async function heldRules($, ctx, { events, invalid }, rules) {
+  const losses = await lostOrUnread($, ctx, invalid);
+  return { ids: automaticBasis(events, ctx, rules, losses).held, unread: losses === UNREAD };
+}
+
+// Take back the rules whose basis is gone, whether or not saving is still switched on. A rule
+// the person approved is never among them. The answer is final under the project lock, as for saving.
+export async function dropUnsupportedRules($, ctx) {
+  if (ctx.authError) return 0;
+  const gone = async ({ events, invalid }) => automaticBasis(events, ctx, (await ruleCatalogs($, ctx)).project.rules, await lostRecords($, ctx, invalid)).gone;
+  if (!(await ruleCatalogs($, ctx)).project.rules.some(rule => rule.auto) || !(await gone(await readProject($, ctx))).length) return 0;
+  const count = await withRuleLock($, ctx, ctx => withProjectEvents($, ctx, async (events, invalid) => {
+    const ids = await gone({ events, invalid });
+    if (ids.length) await dropAutoRules($, ctx, ids);
+    return ids.length;
+  }));
+  if (count) try { $.ui.toast(t('toast.autoRulesDropped', { count })); $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
+  return count;
+}
+
+// The rules for an agent's prompt. Taking a rule out of its files waits for locks and can fail,
+// so one that lost its basis is left out here first, as is one on hold. While the findings
+// cannot be read, nothing shows which automatic rules still have theirs: none is supplied.
+export async function rulesToSupply($, ctx, prompt, role, includeGlobal) {
+  const catalogs = await promptCatalogs($, ctx), automatic = catalogs.project.rules.filter(rule => rule.auto);
+  let gone = [], held = [], unread = false;
+  if (automatic.length) try {
+    if (ctx.authError) throw new Error('Authenticated evidence unavailable');
+    const { events, invalid } = await readProject($, ctx);
+    ({ gone, held } = automaticBasis(events, ctx, automatic, await lostRecords($, ctx, invalid)));
+  } catch { gone = automatic.map(rule => rule.id); unread = true; }
+  const rules = await rulesForPrompt($, ctx, prompt, role, includeGlobal, { catalogs, withheld: new Set([...gone, ...held]) });
+  return { ...rules, held, warnings: unread ? [...rules.warnings, t('pane.autoRulesUnread')] : rules.warnings };
 }
 
 // Turning one rule down must not hold back unrelated ones that were proposed before it, or
@@ -356,7 +434,7 @@ async function compareDeclined($, ctx) {
     for (let round = 0; round < COMPARE_ROUNDS && comparing.get(ctx.projectId); round += 1) {
       comparing.set(ctx.projectId, false);
       const { settings, unproven = [] } = await automaticRules($, ctx) ?? {};
-      if (!unproven.length || !settings.judge) continue;
+      if (!unproven.length || !judging(settings)) continue;
       const passed = unanswered.get(ctx.projectId) ?? new Set(), waiting = unproven.filter(rule => !passed.has(rule.id));
       if (!waiting.length) { unanswered.delete(ctx.projectId); continue; }
       const rules = waiting.slice(0, 12), declined = rules[0].missing.slice(0, DECLINED_SHOWN), ids = declined.map(rule => rule.id);
@@ -378,7 +456,7 @@ async function compareDeclined($, ctx) {
       });
       for (const item of items) passed.delete(item.id);
       if (!items.length) continue;
-      await emit($, ctx, null, 'rule.compared', crypto.randomUUID(), { items, declined: ids });
+      await withRecord($, ctx, rules[0].batchId, () => emit($, ctx, null, 'rule.compared', crypto.randomUUID(), { items, declined: ids }));
       await autoApproveRules($, ctx);
     }
   } finally { comparing.delete(ctx.projectId); }
@@ -386,14 +464,15 @@ async function compareDeclined($, ctx) {
 
 // Save what is ready now; comparing what is not may need the model and goes on behind.
 export async function saveReadyRules($, ctx) {
+  // First finish a removal that failed or that another session left: its rule may be ready again.
+  await dropUnsupportedRules($, ctx).catch(() => 0);
   const count = await autoApproveRules($, ctx);
   void compareDeclined($, ctx).catch(() => {});
   return count;
 }
 
 export function decideRuleBatch($, ctx, preview, selected) {
-  return withRuleLock($, ctx, async () => {
-    const { events } = await readProject($, ctx);
+  return withRuleLock($, ctx, ctx => withProjectEvents($, ctx, async events => {
     if (events.some(event => event.kind === 'rule.batch.decision' && event.data.batchId === preview.id)) return 0;
     const batch = (await pendingRuleBatches($, ctx, events)).find(item => item.id === preview.id);
     if (!batch || canonical(batch.items) !== canonical(preview.items)) throw new Error('The rule batch changed. Open it again.');
@@ -415,14 +494,16 @@ export function decideRuleBatch($, ctx, preview, selected) {
       batchId: preview.id, source: 'ui', approved: selection, considered: batch.items.map(item=>item.id),
     });
     return added;
-  });
+  }));
 }
 
 // Replay verified penalties rather than storing cached balances. Withdrawal of
 // a finding reverses its surcharge with the same evidence and idempotence key.
-export function repeatRulePenalties(events, projectId) {
+// losses: see lostRecords. held: a damaged record may have withdrawn the finding, so nothing is
+// taken off until it is confirmed again.
+export function repeatRulePenalties(events, projectId, losses = []) {
   if (!events.some(event => event.kind === 'rule.batch')) return [];
-  const { reviews, batches, list } = classifyState(events, projectId);
+  const state = classifyState(events, projectId), { reviews, batches, list } = state, certain = confirmedSince(state, losses);
   const turns = new Map();
   for (const event of list) {
     if (event.kind === 'turn.complete' && event.data.turnId && !event.data.isAborted && Array.isArray(event.data.rulesDelivered)) {
@@ -437,7 +518,9 @@ export function repeatRulePenalties(events, projectId) {
       const finding=review.findings[item.index];
       if (!item.revision || finding?.state !== 'confirmed' || finding.automatic ||
           !turn.data.rulesDelivered.some(rule => rule.id === item.id && rule.revision === item.revision)) continue;
-      penalties.set(canonical([batch.data.key, item.id]), { sessionId: turn.sessionId, agentId: turn.agentId,
+      const once = canonical([batch.data.key, item.id]), held = !certain(finding);
+      if (held && penalties.has(once)) continue;
+      penalties.set(once, { held, sessionId: turn.sessionId, agentId: turn.agentId,
         turnId: turn.data.turnId, ruleId: item.id, revision: item.revision, points: REPEAT_RULE_POINTS });
     }
   }

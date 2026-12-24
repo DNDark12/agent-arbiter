@@ -9,6 +9,7 @@ test('native Vietnamese inbox can opt in to translating the visible finding once
  const w=world(on),claim='The native translation fixture is incomplete.'
  const translated='Fixture dịch tự động chưa hoàn thành.'
  const requests: string[][]=[]
+ w.files.set(await pref(),JSON.stringify({autoReviews:false}))
  on('ui.open',()=>({value:{isPlaced:true}}))
  on('agent.spawn',()=>({agentId:'translation-agent',model:'sonnet'}))
  on('tool.call',()=>({result:'fixture'}))
@@ -42,7 +43,7 @@ test('native Vietnamese inbox can opt in to translating the visible finding once
  }
  expect(await ui.find({text:translated,exact:false})).toBeDefined()
  expect(requests).toEqual([[claim]])
- expect(JSON.parse(w.files.get(await pref())!).autoTranslate).toBe(true)
+ expect(JSON.parse(w.files.get('/fixture-home/.claude/plugins/data/agent-arbiter/v1/display.json')!).autoTranslate).toBe(true)
  await ui.unmount()
 })
 
@@ -57,7 +58,8 @@ for(const surface of ['terminal','desktop'] as const){
   await ui.select({key:'court-mode',value:'off'})
   await ui.select({key:'court-mode',value:'enforce'})
   expect(JSON.parse(w.files.get(path)!).mode).toBe('enforce')
-  await ui.press({key:'toggle-judge'});await ui.press({key:'toggle-lessons'});await ui.press({key:'toggle-experiment'})
+  await ui.press({key:'toggle-experiment'});await ui.press({key:'toggle-judge'});await ui.press({key:'toggle-lessons'})
+  expect(await ui.find({key:'toggle-experiment'})).toBeUndefined()
   expect(JSON.parse(w.files.get(path)!)).toMatchObject({judge:false,lessons:false,lessonExperiment:true})
   await ui.press({key:'settings-global'})
   await ui.select({key:'global-language',value:'vi'})
@@ -65,10 +67,13 @@ for(const surface of ['terminal','desktop'] as const){
   expect((await ui.find({key:'settings-global'}))?.text).toBe('Global')
   await ui.select({key:'global-language',value:'en'})
   await ui.press({key:'global-enabled'})
-  expect((await ui.find({text:'Disabled globally',exact:false}))?.text).toContain('Disabled globally')
+  expect((await ui.find({text:'Disabled in Global',exact:false}))?.text).toContain('Disabled in Global')
   await ui.press({key:'global-enabled'})
   await ui.press({key:'settings-system'})
   await ui.press({key:'show-maintenance'})
+  await ui.press({key:'check-ledger'})
+  expect((await ui.find({text:'Events:',exact:false}))?.text).toContain('Events:')
+  await ui.press({key:'settings-project'})
   await ui.press({key:'reset-rules'});await ui.press({key:'cancel-confirm'})
   expect(JSON.parse(w.files.get(path)!).judge).toBe(false)
   await ui.press({key:'reset-rules'});await ui.press({key:'confirm-reset'})

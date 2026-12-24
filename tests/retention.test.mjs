@@ -30,12 +30,13 @@ test('only routine records older than the retention window are removed; decision
  await put(w,ctx,'discipline.violation',90,{sanction:'fine',ruleIds:['x'],requestId:cited});
  await put(w,ctx,'spawn.result',90,{status:'started',childAgentId:'a'});
  await put(w,ctx,'judge.review',90,{scores:{},findings:[]});await put(w,ctx,'judge.decision',90,{});
+ await put(w,ctx,'judge.check',31,{reviewId:'x',finding:0});
  await put(w,ctx,'some.future.kind',400);
  const before=(await readProject(w.$,ctx)).events;
- assert.equal(prunable(before).length,4);
+ assert.equal(prunable(before).length,5);
  assert.equal(prunable(before,Date.now(),1000).length,0);
  const result=await pruneProject(w.$,ctx);
- assert.deepEqual([result.removed,result.kept],[4,8]);
+ assert.deepEqual([result.removed,result.kept],[5,8]);
  assert.deepEqual(await kinds(w,ctx),['discipline.violation','judge.decision','judge.review','session.start','some.future.kind','spawn.result','tool.request','tool.request']);
  assert.ok((await readProject(w.$,ctx)).events.some(event=>event.id===cited),'evidence a violation cites is kept');
  assert.deepEqual((await pruneProject(w.$,ctx)).removed,0,'nothing left to remove');

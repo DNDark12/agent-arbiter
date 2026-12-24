@@ -1,4 +1,4 @@
-import { canonical, digest, publish, readLedger, cleanupParts, replay } from './ledger.js';
+import { canonical, digest, publish, readLedger, cleanupParts, replay, storeKept, STORE_DELETED } from './ledger.js';
 import { PROJECT_LOCK_BUSY, withProjectLock } from './project-rules.js';
 const payloads = new Map();
 const inFlight = new Map();
@@ -46,7 +46,11 @@ export async function emit($, ctx, actor, kind, key, data) {
   data = { ...data, checkoutId: ctx.checkoutId };
   const id = await digest(canonical([ctx.projectId, ctx.sessionId, kind.startsWith('tool.') ? null : actor, kind, key]));
   const previous = inFlight.get(id) || Promise.resolve();
-  const pending = previous.catch(() => {}).then(() => emitOne($, ctx, actor, kind, id, data));
+  const pending = previous.catch(() => {}).then(() => emitOne($, ctx, actor, kind, id, data)).catch(async error => {
+    // Whatever step the deletion of the ledger made fail.
+    if (!await storeKept($, ctx)) { payloads.delete(id); error.code = STORE_DELETED; }
+    throw error;
+  });
   inFlight.set(id, pending);
   try { await pending; return id; }
   finally { if (inFlight.get(id) === pending) inFlight.delete(id); }
@@ -59,8 +63,16 @@ function sameData(prior, current) {
   return canonical(prior) === canonical(candidate);
 }
 
+async function setAside($, ctx, { id, occurredAt }) {
+  const month = new Date(occurredAt).toISOString().slice(0, 7), directory = `${ctx.dataRoot}/quarantine/${ctx.projectId}/${month}`;
+  return !await $.fs.exists(`${ctx.dataRoot}/events/${ctx.projectId}/${month}/${id}.json`) && await $.fs.exists(directory) &&
+    (await $.fs.list(directory)).some(entry => entry.name.startsWith(`${id}-`));
+}
+
 async function emitOne($, ctx, actor, kind, id, data) {
   let event = payloads.get(id);
+  // Once the first record was damaged and set aside, only this process still remembers it.
+  if (event && !sameData(event.data, data) && await setAside($, ctx, event)) event = undefined;
   if (event && (event.agentId !== actor || !sameData(event.data, data))) {
     if (kind === 'ledger.conflict') throw new Error('Conflict evidence differs');
     return recordConflict($, ctx, actor, id, data);
@@ -93,7 +105,13 @@ async function emitOne($, ctx, actor, kind, id, data) {
     if (payloads.size > 4096) payloads.delete(payloads.keys().next().value);
   }
   const month = new Date(event.occurredAt).toISOString().slice(0, 7);
-  const result = await publish($, `${ctx.dataRoot}/events/${ctx.projectId}/${month}`, event, ctx.signer);
+  const directory = `${ctx.dataRoot}/events/${ctx.projectId}/${month}`;
+  let result;
+  try { result = await publish($, directory, event, ctx.signer, () => storeKept($, ctx)); }
+  catch (error) {
+    if (error?.code === STORE_DELETED) await leaveNothing($, directory);
+    throw error;
+  }
   invalidateFinal(ctx, id);
   invalidateProjectScan(ctx);
   written.set(kind, (written.get(kind) ?? 0) + 1);
@@ -116,6 +134,24 @@ async function emitOne($, ctx, actor, kind, id, data) {
     if (kind === 'ledger.conflict') throw new Error('Conflict record could not be published');
     return recordConflict($, ctx, actor, id, data);
   }
+}
+
+// The folders a write to a deleted store made again: a month and its project. Only empty ones go.
+async function leaveNothing($, directory, file) {
+  try {
+    if (file) await $.process.run(['/bin/rm', '-f', file]);
+    for (const path of [directory, directory.slice(0, directory.lastIndexOf('/'))]) await $.process.run(['/bin/rmdir', path]);
+  } catch { /* An empty folder says nothing. */ }
+}
+
+// Marks daily upkeep as done. False when the store was deleted meanwhile.
+export async function noteUpkeep($, ctx, marker, text) {
+  if (!await storeKept($, ctx)) return false;
+  await $.fs.write(marker, text);
+  if (await storeKept($, ctx)) return true;
+  await $.process.run(['/bin/rm', '-f', marker]);
+  try { await $.process.run(['/bin/rmdir', marker.slice(0, marker.lastIndexOf('/'))]); } catch { /* As above. */ }
+  return false;
 }
 
 async function checkedDirectory($, path) {
@@ -143,7 +179,9 @@ async function isolateFinal($, ctx, month, issue) {
   const source = `${ctx.dataRoot}/events/${ctx.projectId}/${month}/${issue.name}`;
   const result = { ...issue, source };
   if (!FINAL.test(issue.name) || !MONTH.test(month)) return result;
+  let directory, report;
   try {
+    if (!await storeKept($, ctx)) return result;
     await checkedDirectory($, ctx.dataRoot);
     await checkedDirectory($, `${ctx.dataRoot}/events`);
     await checkedDirectory($, `${ctx.dataRoot}/events/${ctx.projectId}`);
@@ -152,10 +190,10 @@ async function isolateFinal($, ctx, month, issue) {
     const info = await $.fs.stat(source);
     // Never move/follow a symlink, directory, or unrelated file.
     if (info.kind !== 'file' || info.isLink) return result;
-    const directory = await quarantineDirectory($, ctx, month);
+    directory = await quarantineDirectory($, ctx, month);
     const token = `${issue.name.slice(0, -5)}-${crypto.randomUUID()}`;
     const target = `${directory}/${token}.json`;
-    const report = `${directory}/${token}.report.json`;
+    report = `${directory}/${token}.report.json`;
     await $.fs.write(report, canonical({ source, target, reason: issue.reason, isolatedAt: Date.now() }));
     const moved = await $.process.run(['/bin/mv', '-n', source, target]);
     if (moved.exitCode !== 0 || !await $.fs.exists(target)) throw new Error('Quarantine move unavailable');
@@ -165,6 +203,8 @@ async function isolateFinal($, ctx, month, issue) {
     invalidateProjectScan(ctx);
   } catch (error) {
     result.quarantineError = error.message;
+    // Another session moved it first, or the person deleted the project's data: no report without a record.
+    if (report) await leaveNothing($, directory, report);
   }
   return result;
 }
@@ -177,11 +217,15 @@ async function scanProject($, ctx, cleanup, isolate, maxAge) {
   let removed = 0;
   const cache = projectCache(ctx);
   if (await $.fs.exists(directory)) {
-    await checkedDirectory($, directory);
-    for (const entry of await $.fs.list(directory)) {
+    // A folder that goes between two calls was deleted: there is nothing to read in it.
+    let months = [];
+    try { await checkedDirectory($, directory); months = await $.fs.list(directory); }
+    catch (error) { if (await $.fs.exists(directory)) throw error; }
+    for (const entry of months) {
       if (entry.kind !== 'dir' || entry.isLink || !MONTH.test(entry.name)) continue;
       const month = `${directory}/${entry.name}`;
-      await checkedDirectory($, month);
+      try { await checkedDirectory($, month); }
+      catch (error) { if (await $.fs.exists(month)) throw error; continue; }
       if (cleanup) removed += await cleanupParts($, month, 24 * 60 * 60 * 1000);
       const read = await readLedger($, month, ctx.signer, cache, { cacheLimit: PROJECT_CACHE_LIMIT, maxAge });
       // A valid envelope from another project is still misplaced evidence.
@@ -242,7 +286,7 @@ export function withProjectEvents($, ctx, work) {
       await readProject($, ctx, false, VERIFY_AHEAD_MS);
       turn.verifiedAt = at;
     }
-    return withProjectLock($, ctx, async () => work((await readProject($, ctx)).events));
+    return withProjectLock($, ctx, async () => { const { events, invalid } = await readProject($, ctx); return work(events, invalid); });
   };
   const pending = turn.tail.then(run).catch(error => {
     if (error?.code !== PROJECT_LOCK_BUSY) throw error;
@@ -250,6 +294,51 @@ export function withProjectEvents($, ctx, work) {
   });
   turn.tail = pending.catch(() => {});
   return pending;
+}
+
+// Records what came of an earlier record once the model has answered. When that record is gone, the
+// person deleted the project's data meanwhile (purgeData), and nothing that rests on it may come
+// back. storeKept says so as well, but only where the store was open when the work began. An answer already paid for waits for a busy lock longer than other work does.
+export async function withRecord($, ctx, id, work) {
+  for (let attempt = 0; ; attempt += 1) {
+    try { return await withProjectEvents($, ctx, async (events, invalid) => events.some(event => event.id === id) ? work(events, invalid) : null); }
+    catch (error) { if (error?.code !== PROJECT_LOCK_BUSY || attempt >= 2) throw error; }
+  }
+}
+
+// One damaged record, or null when it is no longer there. What cannot be looked at throws: a
+// loss is named by the time in its file, and a name that changes later would be a second loss.
+async function damagedRecord($, path) {
+  let info, kind = null;
+  try { info = await $.fs.stat(path); }
+  catch (error) { if (await $.fs.exists(path)) throw error; return null; }
+  try { if (info.kind === 'file' && !info.isLink) kind = JSON.parse(JSON.parse(await $.fs.read(path)).body).kind; }
+  catch { /* Its kind is lost as well. */ }
+  return { id: path.split('/').at(-1).slice(0, 64), at: Number.isFinite(info.mtimeMs) ? info.mtimeMs : Infinity, kind: typeof kind === 'string' ? kind : null };
+}
+
+// The records found damaged, set aside or still in place (the invalid ones of a read): the id of
+// each, when it was last written, and its kind while that can be read. What they said is lost to every
+// reader, and once one is set aside the ledger itself no longer shows that it is missing.
+export async function damagedRecords($, ctx, invalid = []) {
+  const found = new Map(), add = record => { if (record) found.set(`${record.id}@${record.at}`, record); };
+  // First those in place: another session can set one aside at any moment, and is then seen below
+  // with the same time. One that is in neither place was deleted.
+  for (const issue of invalid) if (!issue.quarantined) {
+    if (typeof issue.source !== 'string') throw new Error('Damaged records unavailable');
+    add(await damagedRecord($, issue.source));
+  }
+  const directory = `${ctx.dataRoot}/quarantine/${ctx.projectId}`;
+  if (await $.fs.exists(directory)) {
+    await checkedDirectory($, directory);
+    for (const month of await $.fs.list(directory)) {
+      if (month.kind !== 'dir' || month.isLink || !MONTH.test(month.name)) continue;
+      for (const entry of await $.fs.list(`${directory}/${month.name}`)) {
+        if (/^[a-f0-9]{64}-[a-f0-9-]{36}\.json$/.test(entry.name)) add(await damagedRecord($, `${directory}/${month.name}/${entry.name}`));
+      }
+    }
+  }
+  return [...found.values()];
 }
 
 async function priorQuarantines($, ctx) {

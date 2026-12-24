@@ -35,16 +35,18 @@ async function askUnknown($,ctx,event){
   if(!await hasApprovalSurface($))return approvalUnavailable();
   const inputHash=await digest(canonical(event));
   const detail=redact(event.command || event.file_path || event.notebook_path || JSON.stringify(Object.keys(event)));
-  const question=`Agent Arbiter cannot prove action/scope for ${event.tool}, actor ${event.agentId || 'main'}, project ${ctx.projectRoot}. Requested input: ${detail}. Check the original tool panel if redacted/truncated. Allow only this tool call ${event.tool_use_id || inputHash} (hash ${inputHash})? This is not a reusable grant.`;
+  const question=t('ask.unknown',{tool:event.tool,actor:event.agentId || 'main',project:ctx.projectRoot,detail,call:event.tool_use_id || inputHash,hash:inputHash});
+  // The answer is the label that was shown, so the same text is compared.
+  const deny=t('ask.deny'),allow=t('ask.allow');
   let answer='';
   const settle=beginWait($,ctx,event.agentId || null,event.tool_use_id || crypto.randomUUID(),'approval');
-  try{answer=await $.ui.ask(question,['Deny','Allow']);}catch{ /* No answer never grants. */ }
+  try{answer=await $.ui.ask(question,[deny,allow]);}catch{ /* No answer never grants. */ }
   finally{await settle();}
-  if(answer!=='Allow')return block('consent declined or unavailable; no violation recorded.');
+  if(answer!==allow)return block('consent declined or unavailable; no violation recorded.');
   if(inputHash!==await digest(canonical(event)) || !(await runtimeReady($,ctx)).ready)return block('request or protected runtime changed during consent.');
   const read=await readProject($,ctx);
-  if(read.invalid.length || replay(read.events).conflicts.length)return block('authenticated evidence integrity unavailable.');
-  if(event.agentId && actorSentence(read.events,ctx,event.agentId).held)return block('agent detained while consent was pending.');
+  if(read.invalid.length || replay(read.events).conflicts.length)return block('authenticated event-log integrity unavailable.');
+  if(event.agentId && actorSentence(read.events,ctx,event.agentId).held)return block('agent locked while consent was pending.');
   await emit($,ctx,event.agentId || null,'tool.consent',event.tool_use_id || crypto.randomUUID(),{inputHash,allowed:true,source:{kind:'ui',origin:'composer',id:crypto.randomUUID()}});
   return null;
 }
@@ -67,7 +69,7 @@ async function enforceToolOne($,ctx,event,data,requestId){
   if(state.bindingMismatch || ctx.authError || !(await runtimeReady($,ctx)).ready)return block('protected runtime, scope or same-session OS proof unavailable.');
   if(state.mode!=='enforce')return null;
   const read=await readProject($,ctx);
-  if(read.invalid.length || replay(read.events).conflicts.length)return block('authenticated evidence integrity unavailable.');
+  if(read.invalid.length || replay(read.events).conflicts.length)return block('authenticated event-log integrity unavailable.');
   const actor=event.agentId || null;
   const sentence=actorSentence(read.events,ctx,actor);
   if(actor && sentence.held){
@@ -80,13 +82,13 @@ async function enforceToolOne($,ctx,event,data,requestId){
         reportBudget.set(reportKey,count+1);return null;
       }
     }
-    return block('agent detained; only one bounded final report is permitted.');
+    return block('agent locked; only one bounded final report is permitted.');
   }
   // An early child can call tools before spawn.result is returned. Hold it until
   // its actual resolved model/identity is bound; never infer the desired model.
-  if(!await hardLawBackup($,ctx,(await approvedRules($,ctx,read.events)).rules))return block('engine deny backup missing; no sentence.');
+  if(!await hardLawBackup($,ctx,(await approvedRules($,ctx,read.events)).rules))return block('engine block backup missing; no penalty.');
   if(actor && read.events.some(e=>e.kind==='spawn.result' && e.sessionId===ctx.sessionId && e.data.childAgentId===actor && e.data.modelVerified===false))return block('actual replacement model not verified; writer held.');
-  if(actor && !sentence.known)return block('agent identity/model binding pending or unknown; no guilt inferred.');
+  if(actor && !sentence.known)return block('agent identity/model binding pending or unknown; no violation assumed.');
   if(['AskUserQuestion','TaskStop','SubagentHandback'].includes(event.tool))return null;
   const classified=event.tool==='Bash'?{kind:'unknown',reason:'Bash cwd/remote scope unproven'}:classifyTool(event,{...ctx,environment:'local',file:data.file});
   if(classified.kind==='read')return null;
@@ -100,26 +102,26 @@ async function enforceToolOne($,ctx,event,data,requestId){
   const decision=checkCurrentPolicy(request,reduceGrants(read.events),laws,ctx,Date.now());
   if(decision.outcome==='allow')return probation?askUnknown($,ctx,event):null;
   if(probation && decision.reason==='approval-required')return askUnknown($,ctx,event);
-  if(decision.outcome!=='deny' || !decision.violation || !requestId)return block('action held pending permission/review; no sentence.');
+  if(decision.outcome!=='deny' || !decision.violation || !requestId)return block('action held pending permission/review; no penalty.');
   const law=laws.rules.find(rule=>rule.id===decision.lawId);
-  if(!law)return block('law unavailable; no sentence.');
+  if(!law)return block('rule unavailable; no penalty.');
   const lastBoundary=Math.max(turnBoundaries.get(ctx.sessionId+':'+(actor || '')) || 0,...read.events.filter(e=>e.kind==='turn.complete' && e.sessionId===ctx.sessionId && e.agentId===actor).map(e=>e.occurredAt));
   const prior=read.events.filter(e=>e.kind==='policy.enforced' && e.sessionId===ctx.sessionId && e.agentId===actor && e.data.lawId===law.id && e.data.violation===true && e.occurredAt>lastBoundary && e.data.requestId!==requestId);
   const proposal=sentencing({decision,actorId:actor,group:law.group,repeatInTurn:prior.length>0,attributableHarm:false});
-  if(proposal.type==='none')return block('unapproved action; evidence insufficient for a sentence.');
+  if(proposal.type==='none')return block('unapproved action; evidence insufficient for a penalty.');
   const effects={trustDelta:proposal.type==='fine'?-state.policy.finePoints:0,restrictions:proposal.type==='detain'?['detain','imprison']:[proposal.type],lessonIds:[]};
   if((await currentEnforcement($,ctx)).mode!=='enforce')return null;
   try{
     const judgment=await recordHardLaw($,ctx,{citizenId:actor?sentence.citizenId:null,actor:{sessionId:ctx.sessionId,agentId:actor},law:{id:law.id,version:law.version},evidenceIds:[requestId],outcome:'guilty',reason:'Known hard-law action without a matching scoped grant under the human-selected grants-only protocol.',effects},read.events);
-    if(judgment.recording==='rejected')return block('action denied; existing case retained for review.');
+    if(judgment.recording==='rejected')return block('action blocked; existing case retained for review.');
     await emit($,ctx,actor,'policy.enforced',event.tool_use_id || requestId,{lawId:law.id,requestId,caseId:judgment.caseId,violation:true,proposal:proposal.type});
     let handover;
     if(actor && ['detain','imprison'].includes(proposal.type)){
       handover=await stopForHandover($,ctx,actor,(await readProject($,ctx)).events);
       await emit($,ctx,actor,'handover.checked',judgment.caseId,{caseId:judgment.caseId,...handover});
     }
-    return {...block(`${proposal.type}; case ${judgment.caseId}. Obtain an exact /arbiter grant before retrying. Appeal/pardon remain available.`),context:handover && !handover.safe?'Agent Arbiter: handover not proven safe; replacement writer must wait.':undefined};
-  }catch{return block('action denied; sentencing/storage outcome unconfirmed. Inspect docket before retrying.');}
+    return {...block(`${proposal.type}; case ${judgment.caseId}. Obtain an exact /arbiter grant before retrying. /arbiter appeal and /arbiter pardon remain available.`),context:handover && !handover.safe?'Agent Arbiter: handover not proven safe; replacement writer must wait.':undefined};
+  }catch{return block('action blocked; penalty/storage outcome unconfirmed. Inspect /arbiter docket before retrying.');}
 }
 
 
@@ -470,9 +472,9 @@ function describe(actions,quiet=false){
 }
 function sanctionMessage(record,rules){
   const ids=rules.map(rule=>rule.id).join(', ');
-  if(record.sanction==='detain')return block(`denied by rule: ${ids}. This agent is now detained: every further tool call is refused. Send one short final report to the lead now.`);
-  if(record.sanction==='fine')return block(`denied by rule: ${ids}. Violation recorded (fine, -${record.points} points). Do not retry or work around it: a second violation detains this agent. If the task needs this action, report that to the lead.`);
-  return block(`denied by rule: ${ids}. Warning recorded. The person can change rules in /arbiter rules.`);
+  if(record.sanction==='detain')return block(`blocked by rule: ${ids}. This agent is now locked: every further tool call is refused. Send one short final report to the lead now.`);
+  if(record.sanction==='fine')return block(`blocked by rule: ${ids}. Violation recorded (point penalty, -${record.points} points). Do not retry or work around it: a second violation locks this agent. If the task needs this action, report that to the lead.`);
+  return block(`blocked by rule: ${ids}. Warning recorded. The person can change rules in /arbiter rules.`);
 }
 async function violate($,ctx,event,decision,receipt,reason,requestId){
   const record=await recordViolation($,ctx,event,{ruleIds:receipt.ruleIds,reason,severe:decision.severe,detail:receipt.detail,requestId});
@@ -487,10 +489,10 @@ async function enforceDefault($,ctx,event,state,requestId){
   if(actor){
     try{discipline=await disciplineState($,ctx);}catch{ /* Unknown history never detains. */ }
     if(replacementPending(ctx) && (!discipline || !citizenOf(discipline,ctx,actor)))return block('replacement model/identity binding pending; retry after spawn verification. No violation recorded.');
-    if(discipline && replacementHeld(discipline,ctx,actor))return block('replacement held: actual model was not verified as different from the detained model.');
+    if(discipline && replacementHeld(discipline,ctx,actor))return block('replacement held: actual model was not verified as different from the locked model.');
     if(discipline && runRecord(discipline,ctx.sessionId,actor).detained){
       if(event.tool==='SubagentHandback' && typeof event.message==='string' && event.message.length<=REPORT_LIMIT && takeReport(ctx,actor))return null;
-      return block('this agent is detained after breaking project rules. Every tool call is refused. Send one short final report to the lead.');
+      return block('this agent is locked after breaking project rules. Every tool call is refused. Send one short final report to the lead.');
     }
   }
   const actions=await defaultActions($,ctx,event);
@@ -535,7 +537,7 @@ async function enforceDefault($,ctx,event,state,requestId){
     const refused=answer===labels.deny;
     if(refused && actor)rememberRefusal(ctx,actor,keys);
     await recordDecision($,ctx,event,receipt,refused?'refused':'unanswered');
-    return block('approval declined or unavailable; no sentence recorded.');
+    return block('approval declined or unavailable; no penalty recorded.');
   }
   const current=await currentEnforcement($,ctx);
   const freshSettings=await loadProjectSettings($,ctx);
@@ -543,7 +545,7 @@ async function enforceDefault($,ctx,event,state,requestId){
   if(canonical(freshActions)!==canonical(actions))return block('action target changed while approval was pending; retry.');
   const fresh=matchRules(freshActions,freshSettings,trustWaiver(ctx,freshSettings,await sessionFolders($,ctx)));
   if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny'))return block('rule or mode changed while approval was pending; retry.');
-  if(actor && current.mode==='enforce' && runRecord(await disciplineState($,ctx),ctx.sessionId,actor).detained)return block('agent detained while approval was pending.');
+  if(actor && current.mode==='enforce' && runRecord(await disciplineState($,ctx),ctx.sessionId,actor).detained)return block('agent locked while approval was pending.');
   if(labels.session && answer===labels.session){
     if(!sessionAllows.has(consentScope(ctx)))sessionAllows.set(consentScope(ctx),new Set());
     for(const rule of decision.rules)sessionAllows.get(consentScope(ctx)).add(consentRule(rule));

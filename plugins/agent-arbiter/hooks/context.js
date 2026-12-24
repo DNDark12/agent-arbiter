@@ -1,6 +1,6 @@
-import { digest } from './ledger.js';
+import { digest, storeMark } from './ledger.js';
 import { loadAuthentication } from './runtime.js';
-import { loadProjectSettings } from './project-rules.js';
+import { loadProjectSettings, withDisplaySettings } from './project-rules.js';
 
 function pluginDirectory($) {
   try { return $.plugin.root; } catch { return null; }
@@ -42,9 +42,11 @@ export async function observationContext($, options = {}) {
   const ctx={root,sessionRoot,projectRoot,sessionId:await $.session.id(),configRoot:configuredRoot,home:await $.env.get('HOME') || null,pluginRoot:pluginDirectory($),
     projectId:await digest(projectRoot),checkoutId:await digest(root),archiveRoot:`${configuredRoot}/plugins/data/agent-arbiter/v1`};
   let preferences, preferencesError;
-  try{preferences=await loadProjectSettings($,ctx);}
+  try{preferences=await withDisplaySettings($,ctx,await loadProjectSettings($,ctx));}
   catch(error){if(!options.recoverPreferences)throw error;preferencesError=error;preferences={hardened:false,mode:'observe'};}
   const auth=preferences.hardened && preferences.mode==='enforce' || options.authentication ? await loadAuthentication($,ctx) : {signer:null,anchor:null,configured:false,authError:false,authReason:null};
-  return {...ctx,preferences,...(preferencesError?{preferencesError}:{}),signer:auth.signer,anchor:auth.anchor,authConfigured:auth.configured,authError:auth.authError,authReason:auth.authReason,
-    dataRoot:auth.anchor?`${configuredRoot}/plugins/data/agent-arbiter/v2/${auth.anchor}`:ctx.archiveRoot};
+  const dataRoot=auth.anchor?`${configuredRoot}/plugins/data/agent-arbiter/v2/${auth.anchor}`:ctx.archiveRoot;
+  let mark;
+  try{mark=await storeMark($,{...ctx,dataRoot});}catch{ /* Recording reports a ledger that cannot be read. */ }
+  return {...ctx,mark,preferences,...(preferencesError?{preferencesError}:{}),signer:auth.signer,anchor:auth.anchor,authConfigured:auth.configured,authError:auth.authError,authReason:auth.authReason,dataRoot};
 }

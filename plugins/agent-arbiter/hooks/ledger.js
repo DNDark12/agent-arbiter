@@ -77,9 +77,33 @@ async function removePart($, path) {
   if (result.exitCode !== 0) throw new Error(`Private-part cleanup failed (exit ${result.exitCode})`);
 }
 
+// The ledger of a project carries a mark. It is made with the ledger and goes with it when the person
+// deletes the project's data, so work that began before finds another mark, or none, and nothing of
+// it is written back. A context without a mark was made before there was a ledger.
+export const STORE_DELETED = 'ARBITER_STORE_DELETED';
+const markPath = ctx => `${ctx.dataRoot}/events/${ctx.projectId}/.mark`;
+export async function storeMark($, ctx) {
+  const path = markPath(ctx);
+  try { return (await $.fs.read(path)).trim() || null; }
+  catch (error) { if (await $.fs.exists(path)) throw error; return null; }
+}
+export async function storeKept($, ctx) { return typeof ctx.mark !== 'string' || await storeMark($, ctx) === ctx.mark; }
+// The same mark for every session that starts recording at once: the first link wins.
+export async function openStore($, ctx) {
+  if (ctx.authError || ctx.mark) return ctx;
+  const path = markPath(ctx), nonce = crypto.randomUUID(), mine = `${path}.${nonce}`;
+  try {
+    await $.fs.write(mine, nonce);
+    await $.process.run(['/bin/ln', mine, path]);
+  } finally { await $.process.run(['/bin/rm', '-f', mine]); }
+  return { ...ctx, mark: await storeMark($, ctx) };
+}
+
 // A hard link publishes a fully written inode without overwriting an existing final.
 // This supplies process-crash atomicity, not power-loss durability: fsync is unavailable.
-export async function publish($, directory, event, signer = null) {
+// kept says whether the store is still the one the event belongs to. It is asked once the private part
+// is written: a deletion that comes later takes that part along, and nothing is left to link.
+export async function publish($, directory, event, signer = null, kept = async () => true) {
   validateEvent(event);
   const body = canonical(event);
   const envelope = { id: event.id, sha256: await digest(body), body };
@@ -93,6 +117,7 @@ export async function publish($, directory, event, signer = null) {
   try {
     await $.fs.write(part, text);
     if (await $.fs.read(part) !== text) throw new Error('Ledger private-part readback mismatch');
+    if (!await kept()) throw new Error('The ledger was deleted');
     if (await $.fs.exists(final)) {
       const info = await $.fs.stat(final);
       if (info.kind !== 'file' || info.isLink) return 'conflict';
@@ -107,6 +132,7 @@ export async function publish($, directory, event, signer = null) {
     return await $.fs.read(final) === text ? 'duplicate' : 'conflict';
   } catch (error) {
     failure = error;
+    if (!await kept()) error.code = STORE_DELETED;
     throw error;
   } finally {
     try {
@@ -139,7 +165,9 @@ const LEASE_MS = 30 * 1000;
 export async function readLedger($, directory, signer = null, cache = null, { cacheLimit = 4096, maxAge = LEASE_MS } = {}) {
   const result = { events: [], invalid: [], parts: [] };
   if (!await $.fs.exists(directory)) return result;
-  const entries = await $.fs.list(directory);
+  let entries;
+  try { entries = await $.fs.list(directory); }
+  catch (error) { if (await $.fs.exists(directory)) throw error; return result; } // Deleted since.
   entries.sort((left, right) => compareText(left.name, right.name));
   for (const entry of entries) {
     if (PART.test(entry.name)) {
@@ -173,7 +201,14 @@ export async function readLedger($, directory, signer = null, cache = null, { ca
     // Expired or changed evidence must not leave an older verification reusable.
     if (cache) cache.delete(path);
     // I/O errors propagate; only malformed evidence is classified as invalid.
-    const text = await $.fs.read(path);
+    let text;
+    try { text = await $.fs.read(path); }
+    catch (error) {
+      // Another session set it aside or removed it after the listing: a later listing lacks it
+      // too. Signed evidence is never taken away, so there it stays an error.
+      if (signer || await $.fs.exists(path)) throw error;
+      continue;
+    }
     let parsed;
     try {
       parsed = parseEnvelope(text, entry.name);

@@ -39,7 +39,7 @@ async function act($, ctx, ref, work) {
 function decideInBand($, ctx, ref, decision) {
   return act($, ctx, ref, async () => {
     const reviews = reduceReviews((await readProjectShared($, ctx)).events, ctx.projectId);
-    if (!reviews.some(review => review.findings.some(finding => finding.ref === ref && finding.state === 'open'))) throw new Error(t('pane.decideGone'));
+    if (!reviews.some(review => review.findings.some(finding => finding.ref === ref && (finding.state === 'open' || finding.automatic)))) throw new Error(t('pane.decideGone'));
     if (!await decideFinding($, ctx, reviews, ref, decision, uiSource())) throw new Error(t('pane.decideGone'));
   });
 }
@@ -212,7 +212,7 @@ function stripFigure(agent, now) {
   const time = durationText(Number.isFinite(startedAt) ? now - startedAt : agent.durationMs);
   const after = [agent.quality !== null && agent.quality !== undefined ? t('score.outOf100', { value: agent.quality }) : '',
     agent.violations?.length ? t('history.violations', { count: agent.violations.length }) : ''].filter(Boolean).map(text => ' · ' + text).join('');
-  return { calls: t('history.calls', { count: agent.calls }), activity, startedAt, time, after };
+  return { calls: t('band.calls', { count: agent.calls }), activity, startedAt, time, after };
 }
 export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.now(), effects = true) {
   if (!agents?.length || room < 1) return [];
@@ -384,8 +384,7 @@ export function registerBand(on) {
     // Fixed meter titles set the shared gutter. Approval messages and other
     // changing text use their own row and cannot move the meters or strips.
     // If the common track cannot fit every badge, show counts beside the titles.
-    const widestLabel = selected?.key === 'agents' ? columnsOf(progressTitle('agents'))
-      : Math.max(...METER_KEYS.map(key => columnsOf(progressTitle(key))));
+    const widestLabel = Math.max(...METER_KEYS.map(key => columnsOf(progressTitle(key))));
     const widestBadge = Math.max(0, ...(selected ? [selected] : rows)
       .filter(row => row.max).map(row => pillWidth(`${row.value}/${row.max}`)));
     const trackColumns = Math.min(MAX_TRACK_COLUMNS, free - widestLabel - 1);
@@ -397,7 +396,7 @@ export function registerBand(on) {
     const room = maxRows - 1, effects = ctx.preferences.effects !== false;
     const stripEdge = layout?.agentTrackLeft ? layout.agentTrackLeft + Math.round(trackPixels(e.surface, layout.trackColumns))
       : trackPixels(e.surface, columns - BUTTON_COLUMNS);
-    const strips = selected?.key === 'agents' && !ctx.preferences.foldAgentStrips
+    const strips = selected?.key === 'agents'
       ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
       () => selectBandProgress($, ctx, row.key), layout, effects));

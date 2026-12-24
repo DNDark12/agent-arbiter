@@ -2,7 +2,7 @@
   "name": "agent-arbiter",
   "displayName": "Agent Arbiter",
   "version": "1.7.12",
-  "description": "Rules and accountability for Claude Code agents: approvals before risky actions, sanctions for rule breaks, agent scores, lessons and an advisory judge.",
+  "description": "Control risky actions, track violations and agent scores, save lessons, and score runs for Claude Code agents.",
   "author": {
     "name": "DNDark",
     "email": "dnq.exorcist@gmail.com",
@@ -30,13 +30,13 @@
     "enabled": {
       "type": "boolean",
       "title": "Enable Agent Arbiter",
-      "description": "Enable Arbiter observation and project rules.",
+      "description": "Enable Arbiter activity logging and Project safety rules.",
       "default": true
     },
     "language": {
       "type": "string",
       "title": "Agent Arbiter language",
-      "description": "Language of the approval dialog and the rules pane. auto follows the system locale.",
+      "description": "Language of the approval dialog and control panel. auto follows the system locale.",
       "options": [
         "auto",
         "en",
@@ -47,7 +47,7 @@
     "sounds": {
       "type": "boolean",
       "title": "Agent Arbiter sounds",
-      "description": "Play a short sound when an agent is detained or a review waits for you.",
+      "description": "Play a short sound when an agent is locked or a review finding waits for you.",
       "default": true
     }
   }

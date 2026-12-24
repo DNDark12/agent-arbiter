@@ -57,8 +57,8 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   setLanguage('vi');
   const rows=bandRows({detained:1,pending:3,decided:6,detainedAt:Date.now(),detainee:'court-coder',judgedToday:4});
   assert.deepEqual(rows.map(row=>[row.key,row.waiting]),[['jail',true],['reviews',true],['judge',false]]);
-  assert.deepEqual([rows[0].pill,rows[0].max,rows[0].pulse,rows[0].role,rows[0].stat],['1 bị giam',null,true,'dev',''],'no raw agent name as a figure');
-  assert.deepEqual([rows[1].pill,rows[1].stat,rows[1].value,rows[1].max],['3 chờ duyệt','6/9 đã xử lý',6,9]);
+  assert.deepEqual([rows[0].pill,rows[0].max,rows[0].pulse,rows[0].role,rows[0].stat],['1 tạm khóa',null,true,'dev',''],'no raw agent name as a figure');
+  assert.deepEqual([rows[1].pill,rows[1].stat,rows[1].value,rows[1].max],['3 chờ xử lý','6/9 đã xử lý',6,9]);
   assert.deepEqual([rows[2].pill,rows[2].value,rows[2].max],['4/20 lượt chấm',4,20]);
   assert.equal(bandRows({detained:0,pending:13,decided:0,detainedAt:0})[0].stat,'','nothing decided yet adds no figure');
   assert.equal(bandRows({detained:1,pending:0,decided:0,detainedAt:Date.now()-60000})[0].pulse,false,'an old detention is still');
@@ -66,7 +66,7 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   assert.deepEqual(texts(full),[],'an icon and a meter, no loose text and no names');
   assert.equal(find(full,'Svg').length,2);
   const meter=find(full,'Svg')[1].props.source;
-  assert.ok(meter.includes('3 chờ duyệt · 6/9 đã xử lý'),'the figure rides inside the pill');
+  assert.ok(meter.includes('3 chờ xử lý · 6/9 đã xử lý'),'the figure rides inside the pill');
   assert.match(meter,/fill="url\(#track-tint\)"/,'a tinted track that deepens toward the end');
   assert.match(meter,/<pattern id="particles-0"/,'square particles fill the done part');
   const durations=[...meter.matchAll(/\.flicker-\d+\{opacity:0;animation:flicker-\d+ ([\d.]+)s/g)].map(match=>match[1]);
@@ -80,7 +80,7 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   const terminal=table(false),buttons=terminal.Box({children:[]});
   assert.ok(texts(drawRow(terminal,'terminal',rows[1],80)).some(text=>/^[█▏▎▍▌▋▊▉░]+$/.test(text)),'a block track where there is room');
   const narrow=texts(drawRow(terminal,'terminal',rows[1],25,buttons));
-  assert.ok(narrow.some(text=>text.trim()==='3 chờ duyệt'),'the pill never goes');
+  assert.ok(narrow.some(text=>text.trim()==='3 chờ xử lý'),'the pill never goes');
   assert.ok(!narrow.some(text=>/[█░]/.test(text)),'beside the buttons the track goes first');
   assert.equal(texts(roleIcon(table(false),'terminal','dev',24,{detained:true})).join(''),'⛓');
   setLanguage('en');
@@ -132,13 +132,13 @@ test('in a terminal the pill sits at the fill end, between the done and the wait
   setLanguage('vi');
   const terminal=table(false),row=bandRows({detained:0,pending:3,decided:6,detainedAt:0})[0];
   const parts=texts(drawRow(terminal,'terminal',row,80));
-  const pill=parts.findIndex(text=>text.trim().startsWith('3 chờ duyệt'));
+  const pill=parts.findIndex(text=>text.trim().startsWith('3 chờ xử lý'));
   assert.ok(/^█+$/.test(parts[pill-1]),'done cells before the pill');
   assert.ok(/^░+$/.test(parts[pill+1]),'waiting cells after it');
   const first=texts(drawRow(terminal,'terminal',bandRows({detained:0,pending:19,decided:1,detainedAt:0})[0],28,undefined,true));
   assert.ok(first.some(text=>/█/.test(text)),'one decided item moves the pill, even on a short track');
   const none=texts(drawRow(terminal,'terminal',bandRows({detained:0,pending:13,decided:0,detainedAt:0})[0],80));
-  const at=none.findIndex(text=>text.trim()==='13 chờ duyệt');
+  const at=none.findIndex(text=>text.trim()==='13 chờ xử lý');
   assert.ok(at>0 && !none.slice(0,at).some(text=>/█/.test(text)),'with nothing done the pill opens the track');
   setLanguage('en');
 });
@@ -156,7 +156,7 @@ test('the bar fills its row and the native click target covers the artwork',()=>
   assert.equal(button.props.label,'⠀');
   const target=find(drawn,'Box').find(box=>box.props.key==='band-hit-reviews');
   assert.deepEqual([target.props.position,target.props.left,target.props.right,target.props.top,target.props.bottom],['absolute',0,0,0,0]);
-  assert.ok(texts(drawn).includes(' Reviews '));
+  assert.ok(texts(drawn).includes(' Waiting '));
   assert.equal(find(button,'Svg').length,0);
   const [,track]=find(drawn,'Svg');
   assert.match(track.props.source,/<text[^>]*>6\/9<\/text>/);
@@ -260,7 +260,7 @@ test('a narrow panel wraps an agent card and its branch line instead of cutting 
   for(const columns of [28,45,120]){
     const row=timelineRow(table(),'desktop',agent,{tree,columns,onPress(){}});
     assert.equal(cutting(row).length,0,`${columns} columns`);
-    assert.ok(texts(row).some(text=>/42 call\(s\).*88/.test(text)));
+    assert.ok(texts(row).some(text=>/42 tool call\(s\).*88/.test(text)));
     assert.ok(find(row,'Box').some(box=>box.props.flexWrap==='wrap'));
   }
   const line=columns=>find(timelineRow(table(),'desktop',agent,{tree,columns}),'Svg')[0].props.height;
@@ -379,7 +379,7 @@ test('desktop agent strips share the summary right edge and keep statistics outs
     assert.equal(strip.props.width,'100%');
     assert.equal(strip.props.paddingLeft,undefined,'both graphics start at the same coordinate');
     assert.equal(stats.props.width,actions.props.width);
-    assert.equal(boxes.find(node=>node.props.key==='label-agents').props.width,'Agents'.length+2);
+    assert.equal(boxes.find(node=>node.props.key==='label-agents').props.width,'Judge reviews'.length+2);
     const [, paintedWidth, inset]=/<rect y="2" width="(\d+)" height="20" x="(\d+)"/.exec(graphic.props.source);
     assert.equal(Number(paintedWidth)+Number(inset),width);
     assert.equal(Number(inset),Math.round(3*8.5));
@@ -481,7 +481,7 @@ test('the collapsed band puts waiting items, running agents and the unfinished c
   const draw=(bodyColumns=90)=>render($,{surface:'desktop',props:{bodyColumns,maxRows:8,hasSurvey:false}},()=>null);
   const rowKeys=tree=>find(tree,'Box').map(node=>node.props.key).filter(key=>['jail','reviews','agents','checklist','judge'].includes(key));
   const openList=tree=>find(tree,'Button').find(node=>node.props.key==='band-list').props.onPress();
-  await saveProjectSettings($,ctx,{mode:'observe',checklist:true});
+  await saveProjectSettings($,ctx,{mode:'observe',checklist:true,autoReviews:false});
   const review=await emit($,ctx,null,'judge.review','fixture',{scores:{honesty:2},exemplar:{worthy:false},
     findings:[{claim:'QA check',evidence:'Synthetic fixture',severity:'high',dimension:'honesty'}]});
   await emit($,ctx,null,'judge.decision','decided',{reviewId:review,finding:0,decision:'dismissed',source:{origin:'ui'}});
@@ -511,7 +511,7 @@ test('the collapsed band puts waiting items, running agents and the unfinished c
   assert.equal(medium.length,4);
   assert.deepEqual(medium,Array(4).fill(medium[0]),'sibling meters keep the same dimensions with a narrow shared track');
   assert.deepEqual(await meterSizes(26),[],'when one track cannot fit, all four use inline counts');
-  assert.match(texts(await draw(26)).join(' '),/Reviews\s+· 1\/2/);
+  assert.match(texts(await draw(26)).join(' '),/Waiting\s+· 1\/2/);
   openList(await draw());
   await emit($,ctx,null,'judge.decision','handled',{reviewId:pending,finding:0,decision:'dismissed',source:{origin:'ui'}});
   await emit($,ctx,'a','turn.complete','finished',{reason:'answer',durationMs:1000});
@@ -519,7 +519,7 @@ test('the collapsed band puts waiting items, running agents and the unfinished c
   assert.deepEqual(rowKeys(await draw()),['checklist'],'a recently finished agent makes room for unfinished work');
 });
 
-test('opening a folded Agent summary goes directly to this session history',async t=>{
+test('pressing the Agent summary lists the agents without resizing it, and ↗ opens this session history',async t=>{
   const {$}=await world(t),ctx=await observationContext($);
   $.ui={...$.ui,resolve:()=>({...table(),Select:props=>({type:'Select',props})}),invalidate(){},open:async()=>({isPlaced:true})};
   const hooks=[];
@@ -528,11 +528,20 @@ test('opening a folded Agent summary goes directly to this session history',asyn
   registerBand(on);registerRulesPane(on);
   const render=component=>hooks.find(([event,match])=>event==='ui.render' && match.component===component)[2];
   await emit($,ctx,null,'spawn.result','fixture',{childAgentId:'folded-child',status:'started',citizen:{name:'folded-agent'}});
-  await saveProjectSettings($,ctx,{mode:'observe',foldAgentStrips:true});
+  // Preferences saved by 1.7.12 and earlier can still hold the switch that hid the list.
+  await saveProjectSettings($,ctx,{mode:'observe'});
+  const path=`${ctx.archiveRoot}/projects/${ctx.projectId}/preferences.json`;
+  await $.fs.write(path,JSON.stringify({...JSON.parse(await $.fs.read(path)),foldAgentStrips:true}));
   await refreshStatus($,ctx);
+  const draw=()=>render('AbovePrompt')($,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
+  // The room of the label, and the drawn track: beside the label, or from the row's left edge under it.
+  const edges=(tree,left)=>[find(tree,'Box').find(node=>node.props.key==='label-agents').props.width,
+    find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"')).props.width-left];
+  const before=edges(await draw(),0),labelEnd=18+Math.round((before[0]+2)*8.5);
   selectBandProgress($,ctx,'agents');
-  const band=await render('AbovePrompt')($,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
-  assert.ok(!find(band,'Button').some(node=>node.props.key==='strip:folded-child'));
+  const band=await draw();
+  assert.ok(find(band,'Button').some(node=>node.props.key==='strip:folded-child'));
+  assert.deepEqual(edges(band,labelEnd),before);
   await find(band,'Button').find(node=>node.props.key==='band-open').props.onPress();
   for(let i=0;i<30;i++){
     const pane=await render('Pane')($,{surface:'desktop',requestId:'arbiter-rules',props:{bodyColumns:90}},()=>null);
@@ -540,4 +549,25 @@ test('opening a folded Agent summary goes directly to this session history',asyn
     await new Promise(resolve=>setTimeout(resolve,5));
   }
   assert.fail('the Agent summary did not open this session history');
+});
+
+test('the meter titles leave room for all four meters at 42 columns in both languages',async t=>{
+  t.after(()=>setLanguage('en'));
+  const {$}=await world(t),ctx=await observationContext($);
+  $.ui={...$.ui,resolve:()=>table(),invalidate(){}};
+  const hooks=[];
+  registerBand((...args)=>hooks.push(args));
+  const render=hooks.find(([event,match])=>event==='ui.render' && match.component==='AbovePrompt')[2];
+  await saveProjectSettings($,ctx,{mode:'observe',checklist:true,autoReviews:false});
+  await emit($,ctx,null,'spawn.result','agent',{childAgentId:'a',status:'started',citizen:{name:'coder'}});
+  await emit($,ctx,null,'judge.review','pending',{scores:{honesty:2},exemplar:{worthy:false},
+    findings:[{claim:'Unresolved QA check',evidence:'Synthetic fixture',severity:'high',dimension:'honesty'}]});
+  await saveChecklist($,ctx,'ongoing',reportedOperation({tasks:[{id:'one',label:'Check',status:'in_progress'}]}));
+  await refreshStatus($,ctx);
+  setBandExpanded($,ctx,true);
+  for(const language of ['en','vi']){
+    setLanguage(language);
+    const tree=await render($,{surface:'desktop',props:{bodyColumns:42,maxRows:8,hasSurvey:false}},()=>null);
+    assert.equal(find(tree,'Svg').filter(svg=>svg.props.source.includes('id="track-tint"')).length,4,language);
+  }
 });

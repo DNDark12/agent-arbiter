@@ -50,7 +50,7 @@ test('scores: runs, clean runs, sanctions and trust per agent type and model; re
  const rows=reduceScores(events,projectId,{violations:[violation('v1','a1','fine'),violation('v2','a1','detain'),violation('v3','a2','fine','released')]});
  assert.deepEqual(rows.map(row=>[row.model,row.role,row.runs,row.cleanRuns,row.fines,row.detentions,row.points,row.trust,row.detained,row.outputTokens]),
   [['claude-opus-5-5','dev',1,1,0,0,0,100,false,0],['claude-sonnet-5-5','dev',2,1,1,1,40,60,true,40],[null,'other',1,0,0,0,0,100,false,2]]);
- assert.match(scoreTable(rows),/developer@claude-sonnet-5-5 · role dev · trust 60 · runs 2 \(clean 1\) · fines 1 · detentions 1 · DETAINED/);
+ assert.match(scoreTable(rows),/developer@claude-sonnet-5-5 · role dev · trust 60 · runs 2 \(1 clean\) · penalized 1× · locked 1× · LOCKED/);
  assert.match(scoreTable([]),/No agent runs/);
  assert.equal(reduceScores(events,'other',{violations:[]}).length,0);
 });
@@ -178,7 +178,7 @@ test('commands: citizens, role, lessons and sharing a lesson with another projec
  await emit(w.$,ctx,null,'spawn.result','run-2',{status:'started',childAgentId:'dev-2',citizen:identity()});
  discipline.rememberCitizen(ctx,'dev-1',identity());
  await breakRule(w,ctx,'dev-1');
- assert.match((await w.command('citizens')).text,/developer@claude-sonnet-5-5 · role dev · trust 90 · runs 2 \(clean 1\) · fines 1 · detentions 0/);
+ assert.match((await w.command('citizens')).text,/developer@claude-sonnet-5-5 · role dev · trust 90 · runs 2 \(1 clean\) · penalized 1× · locked 0×/);
  assert.match((await w.command('role developer nonsense')).text,/Usage: \/arbiter role/);
  assert.match((await w.command('role developer review','sdk')).text,/Human composer/);
  assert.match((await w.command('role developer review')).text,/Role of developer: review\./);
@@ -193,7 +193,7 @@ test('commands: citizens, role, lessons and sharing a lesson with another projec
  assert.match((await w.command('lessons share zzzz')).text,/No lesson matches/);
  assert.match((await w.command('lessons share '+taught.lessons[0].slice(0,6))).text,/^Shared 1 lesson/);
  assert.match((await w.command('lessons share all')).text,/already shared/,'sharing twice adds nothing');
- assert.match((await w.command('lessons library')).text,new RegExp('^Lessons shared with every project:\n'+taught.lessons[0]+' · developer \\(dev\\)'));
+ assert.match((await w.command('lessons library')).text,new RegExp('^Lessons in the Global library:\n'+taught.lessons[0]+' · developer \\(dev\\)'));
  // Another project under the same Claude config: the shared lesson reaches the same agent type.
  const other=w.root+'/other-project';await fs.mkdir(other);
  w.$.session.root=async()=>other;w.$.session.id=async()=>'other-session';
@@ -210,7 +210,7 @@ test('commands: citizens, role, lessons and sharing a lesson with another projec
 test('the ledger keeps a command only for a violation or a refusal, never for an allowed call',async t=>{
  const {w,ctx}=await fresh(t,[{id:'user:deploy',action:'bash.command',target:'*deploy*',effect:'ask'}]);
  const decisions=async()=>(await readProject(w.$,ctx)).events.filter(event=>event.kind==='rule.decision').map(event=>[event.data.outcome,event.data.detail]);
- w.$.ui.ask=async()=> 'Allow';
+ w.$.ui.ask=async()=> 'Allow once';
  assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:'npm run deploy -- --token=abc',tool_use_id:'t1'},{},'r1'),null);
  w.$.ui.ask=async()=>{throw Error('dismissed')};
  await enforceTool(w.$,ctx,{tool:'Bash',command:'npm run deploy:two',tool_use_id:'t2'},{},'r2');

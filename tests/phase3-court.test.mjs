@@ -32,18 +32,18 @@ test('appeal request does not clear sentence; successful human appeal does',asyn
  const made=JSON.parse((await command('verdict '+JSON.stringify(input))).text);
  await command('appeal '+made.caseId,'plugin');
  assert.equal(JSON.parse((await command('record '+input.citizenId)).text).citizen.trustDelta,-5);
- assert.match((await command('appeal '+made.caseId+' {"decision":"overturn","reason":"reviewed"}','sdk')).text,/human/i);
+ assert.match((await command('appeal '+made.caseId+' {"decision":"overturn","reason":"reviewed"}','sdk')).text,/direct user input/i);
  await command('appeal '+made.caseId+' {"decision":"overturn","reason":"reviewed"}');
  const record=JSON.parse((await command('record '+input.citizenId)).text);
  assert.equal(record.citizen.trustDelta,0);assert.equal(record.cases[0].currentOutcome,'not-guilty');
 });
 test('SDK cannot sentence/pardon; preview IDs and missing actor evidence cannot convict',async t=>{
  const {command,input}=await fixture(t);
- assert.match((await command('verdict '+JSON.stringify(input),'sdk')).text,/human/i);
+ assert.match((await command('verdict '+JSON.stringify(input),'sdk')).text,/direct user input/i);
  const preview=JSON.parse((await command('check {"action":"source.write","target":"a.js","environment":"local","requestedApproval":false}')).text);
  assert.match((await command('verdict '+JSON.stringify({...input,evidenceIds:[preview.evidenceId]}))).text,/evidence/i);
- assert.match((await command('verdict '+JSON.stringify({...input,actor:{sessionId:'s',agentId:'someone-else'}}))).text,/evidence|citizen/i);
- assert.match((await command('pardon '+'a'.repeat(64),'plugin')).text,/human/i);
+ assert.match((await command('verdict '+JSON.stringify({...input,actor:{sessionId:'s',agentId:'someone-else'}}))).text,/evidence|agent/i);
+ assert.match((await command('pardon '+'a'.repeat(64),'plugin')).text,/direct user input/i);
  assert.deepEqual(JSON.parse((await command('docket cases')).text).cases,[]);
 });
 test('two concurrent judgments of same evidence publish one verdict event',async t=>{
@@ -70,7 +70,7 @@ test('missing cited evidence after recording never leaves projected punishment a
 test('unknown resume identity must never inherit an older known citizen',async t=>{
  const {$,ctx,command,input}=await fixture(t);
  await emit($,ctx,null,'spawn.result','unknown-resume',{status:'started',childAgentId:'a',citizen:{id:null,identityStrength:'unknown'}});
- assert.match((await command('verdict '+JSON.stringify(input))).text,/rejected|identity|citizen/i);
+ assert.match((await command('verdict '+JSON.stringify(input))).text,/rejected|identity|agent/i);
  assert.deepEqual(JSON.parse((await command('docket cases')).text).cases,[]);
 });
 test('post-publication cleanup failure is unconfirmed, never a false rejection',async t=>{

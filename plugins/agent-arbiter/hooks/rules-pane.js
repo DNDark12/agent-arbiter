@@ -1,7 +1,7 @@
 import { observationContext } from './context.js';
-import { ACTIONS, EFFECTS, JUDGE_MODELS, loadProjectSettings, updateProjectSettings, listRules, toggleBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
+import { ACTIONS, EFFECTS, JUDGE_MODELS, autoReviews, loadProjectSettings, setDisplay, updateProjectSettings, listRules, switchBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
 import { disciplineState, docket, releaseViolations } from './discipline.js';
-import { t, ruleLabel, actionLabel, currentLanguage } from './i18n.js';
+import { t, ruleLabel, ruleNames, localTime, actionLabel, currentLanguage } from './i18n.js';
 import { checkFinding, translateTexts, translated } from './review-assist.js';
 import { sessionTimeline, recentSessions, readSessionTitles, durationText, agentTreeRows } from './history.js';
 import { checklistView, sessionProgressDetails, timelineRow, historyCheckRows } from './history-view.js';
@@ -9,19 +9,20 @@ import { pendingWaits } from './notes.js';
 import { checklistOf, registerChecklistTool, saveChecklist } from './checklist.js';
 import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
 import { progressGraph, progressItems, progressTitle } from './progress-view.js';
-import { readProjectShared, sharedProjectScan } from './events.js';
+import { invalidateProjectScan, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
-import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults} from './lessons.js';
-import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,saveReadyRules} from './rule-batches.js';
+import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults,heldNotice} from './lessons.js';
+import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,heldRules,saveReadyRules} from './rule-batches.js';
 import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
-import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
-import {refreshStatus,diagnostics,bandSnapshot} from './status.js';
+import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,settlesReviews,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
+import {refreshStatus,diagnostics,bandSnapshot,soundsEnabled} from './status.js';
+import {settleReviews} from './auto-review.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
-import {masterIsEnabled} from './control-state.js';
+import {judging,masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
 import {COLORS,levelRow,roleIcon,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
-import {pruneProject,RETENTION_DAYS} from './retention.js';
+import {UNREAD,answeredSince,lostOrUnread,pruneProject,RETENTION_DAYS} from './retention.js';
 
 const PANE='arbiter-rules', PAGE_SIZE=6, RULE_LINES_SHOWN=20;
 const TITLE_CACHE_MS=10000;
@@ -51,8 +52,6 @@ function stateFor(ctx){
   return states.get(id);
 }
 const inScope=(ctx,state,item)=>state.scope==='project' || item.sessionId===ctx.sessionId;
-// A time as the person reads it: their own clock, to the minute.
-function localTime(at){const date=new Date(at);return new Date(at-date.getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');}
 function redraw($){$.ui.invalidate('ui.render');}
 function change($,state,values){Object.assign(state,values);state.viewRevision=(state.viewRevision ?? 0)+1;redraw($);}
 // The tabs inside a main tab: one strip that opens with the main tab's name, in
@@ -217,7 +216,7 @@ function rulesView($,h,ctx,state,settings){
         h.Text({dimColor:true,children:`${t(rule.source==='user'?'pane.group.custom':'pane.group.'+groupOf(rule))} · ${t('effect.'+rule.effect)}`}),
       ]}),
       h.Box({flexDirection:'row',gap:1,flexShrink:0,children:rule.source==='builtin'?[
-        iconButton(h,'toggle:'+rule.id,rule.enabled?'✓':'○',()=>mutate($,ctx,latest=>toggleBuiltin(latest,rule.id))),
+        iconButton(h,'toggle:'+rule.id,rule.enabled?'✓':'○',()=>mutate($,ctx,latest=>switchBuiltin(latest,rule.id,!rule.enabled))),
       ]:[
         iconButton(h,'edit:'+rule.id,'✎',()=>change($,state,{editor:editorFor(rule),message:''})),
         iconButton(h,'delete:'+rule.id,'🗑︎',()=>change($,state,{confirm:{type:'delete',rule:{...rule}},message:''})),
@@ -248,10 +247,11 @@ async function dataset($,ctx,state){
   if(state.dataLoad?.scan===scan && state.dataLoad.scope===scope)return state.dataLoad.promise;
   const scoped=item=>inScope(ctx,{scope},item);
   const promise=(async()=>{
-    const {events:projectEvents}=await scan;
+    const {events:projectEvents,invalid}=await scan,losses=await lostOrUnread($,ctx,invalid);
     const projectDiscipline=await disciplineState($,ctx,true,false,projectEvents);
     const projectReviews=reduceReviews(projectEvents,ctx.projectId);
-    const data={scan,scope,projectEvents,projectDiscipline,projectReviews,events:scope==='project'?projectEvents:projectEvents.filter(scoped),
+    const since=answeredSince(projectEvents,losses);
+    const data={scan,scope,projectEvents,projectDiscipline,projectReviews,losses,onHold:answer=>losses!==UNREAD && !since(answer),events:scope==='project'?projectEvents:projectEvents.filter(scoped),
       discipline:{...projectDiscipline,violations:projectDiscipline.violations.filter(scoped)},
       reviews:projectReviews.filter(scoped)};
     if(state.dataLoad?.promise===promise)state.data=data;
@@ -294,7 +294,7 @@ function progressView($,h,ctx,state){
 const uiSource=()=>({kind:'ui',origin:'ui',id:crypto.randomUUID()});
 function askConfirmation($,state,type,extra={}){change($,state,{confirm:{type,...extra},message:''});}
 
-async function violationsView($,h,ctx,state){
+async function violationsView($,h,ctx,state,settings){
   const data=await dataset($,ctx,state),records=docket(data.discipline,Number.MAX_SAFE_INTEGER);
   const active=records.filter(record=>record.status==='active');
   const filtered=records.filter(record=>state.violationFilter==='all' || record.status===state.violationFilter);
@@ -306,7 +306,7 @@ async function violationsView($,h,ctx,state){
       iconButton(h,'back-violations','←',()=>change($,state,{detail:null})),
       h.Text({bold:true,children:record.who}),
       h.Text({children:`${t('sanction.'+record.sanction)} · -${record.points} · ${t('status.'+record.status)}`}),
-      h.Text({children:record.ruleIds.map(id=>id.startsWith('user:')?id:t('rule.'+id)).join(', ')}),
+      h.Text({children:ruleNames(record.ruleIds,settings.rules)}),
       h.Text({children:detail.detail || detail.reason}),h.Text({dimColor:true,children:detail.id}),
       ...(record.releaseReason?[h.Text({children:t('settings.reasonValue',{reason:record.releaseReason})})]:[]),
       ...(record.status==='active'?[h.Button({key:'release:'+record.id,label:t('pane.release',{who:record.who}),onPress:()=>askConfirmation($,state,'release',{id:record.id,reason:''})})]:[]),
@@ -324,7 +324,7 @@ async function violationsView($,h,ctx,state){
         h.Text({bold:true,children:record.who}),
       ]}),
       h.Text({children:`${localTime(record.at)} · ${t('sanction.'+record.sanction)} · -${record.points} · ${t('status.'+record.status)}`}),
-      h.Text({dimColor:true,children:record.ruleIds.map(id=>id.startsWith('user:')?id:t('rule.'+id)).join(', ')}),
+      h.Text({dimColor:true,children:ruleNames(record.ruleIds,settings.rules)}),
       ...(record.releaseReason?[h.Text({children:t('settings.reasonValue',{reason:record.releaseReason})})]:[]),
       h.Box({flexDirection:'row',gap:1,children:[
         h.Button({key:'violation:'+record.id,label:t('settings.details'),onPress:()=>change($,state,{detail:{kind:'violation',id:record.id}})}),
@@ -334,29 +334,28 @@ async function violationsView($,h,ctx,state){
     ...controls,
   ]});
 }
-// An answer is recorded without hiding the panel or reading everything again:
-// only its own buttons wait, and the list shown is patched in place.
-async function decide($,ctx,kind,ref,decision,{confirmed=false,...extra}={}){
+// What a button rests on: the review as it was drawn, kept apart from the list that is patched later.
+const asDrawn=review=>[{...review,findings:review.findings.map(finding=>({...finding})),exemplar:{...review.exemplar}}];
+// An answer is recorded without hiding the panel or reading everything again: only its own
+// buttons wait, and the list shown is patched in place. The ledger refuses it when somebody
+// else has answered since the button was drawn (judge.js, mayAnswer).
+async function decide($,ctx,kind,drawn,ref,decision,extra={}){
   const state=stateFor(ctx);if(state.busy.has(ref))return false;
   state.busy.add(ref);redraw($);
   try{
     const current=await observationContext($);
     if(sessionKey(current)!==sessionKey(ctx))throw new Error(t('panel.threadChanged'));
-    const events=(await readProjectShared($,current)).events;
-    const reviews=reduceReviews(events,current.projectId).filter(review=>inScope(current,state,review));
-    // Optional findings can be answered from the list or the details.
-    const pending=kind==='finding'?reviews.some(review=>review.findings.some(finding=>finding.ref===ref &&
-      (confirmed?finding.state==='confirmed' && (decision==='dismissed' || finding.automatic):['open','noted'].includes(finding.state)))):
-      reviews.some(review=>review.ref===ref && review.exemplar.state==='candidate');
-    if(!pending)throw new Error(t('pane.decideGone'));
     const source={...uiSource(),...extra};
-    const done=kind==='finding'?await decideFinding($,current,reviews,ref,decision,source):await decideExemplar($,current,reviews,ref,decision,source);
-    if(!done)throw new Error(t('pane.decideGone'));
+    const done=kind==='finding'?await decideFinding($,current,drawn,ref,decision,source):await decideExemplar($,current,drawn,ref,decision,source);
+    if(!done){
+      invalidateProjectScan(current);
+      throw new Error(t('pane.decideGone'));
+    }
     for(const review of state.data?.reviews ?? []){
       if(kind==='finding'){
         const finding=review.findings.find(item=>item.ref===ref);
-        if(finding){finding.state=decision;review.disputed=review.findings.some(item=>item.state==='dismissed');}
-      }else if(review.ref===ref)review.exemplar.state=decision;
+        if(finding){Object.assign(finding,{state:decision,decisionId:done,automatic:extra.auto===true});review.disputed=review.findings.some(item=>item.state==='dismissed');}
+      }else if(review.ref===ref)Object.assign(review.exemplar,{state:decision,decisionId:done,automatic:false});
     }
     state.message=t('pane.decided');if(!state.autoRun)void refreshStatus($,current);return true;
   }catch(error){state.message=errorText(error);return false;}
@@ -367,17 +366,21 @@ async function decide($,ctx,kind,ref,decision,{confirmed=false,...extra}={}){
 const canAutoReview=(state,finding)=>finding.basis!=='absent' && state.autoNotes.get(finding.ref)?.decision!=='unsure';
 async function autoReview($,ctx,state,settings,reviewState){
   if(state.autoRun)return;
-  const items=(state.data?.reviews ?? []).flatMap(review=>review.findings.filter(finding=>finding.state===reviewState && canAutoReview(state,finding)).map(finding=>({review,finding})));
+  const items=(state.data?.reviews ?? []).flatMap(review=>review.findings.filter(finding=>finding.state===reviewState && canAutoReview(state,finding)).map(finding=>({review,finding:{...finding},drawn:asDrawn(review)})));
   if(!items.length)return;
   const model=settings.judgeModel ?? JUDGE_MODEL,run={done:0,total:items.length,confirmed:0,dismissed:0,unsure:0,failed:0};
   state.autoRun=run;state.autoResult=null;state.message='';redraw($);
+  // What the person switches off meanwhile stops here: nothing more is asked, or recorded.
+  const goesOn=async()=>judging(await loadProjectSettings($,ctx));
   try{
-    for(const {review,finding} of items){
+    for(const {review,finding,drawn} of items){
+      if(!await goesOn())break;
       let verdict=null;
       try{verdict=await checkFinding($,ctx,review,finding,model);}catch{ /* The finding stays open. */ }
+      if(!await goesOn())break;
       if(!verdict){run.failed+=1;state.autoNotes.set(finding.ref,{decision:'failed'});}
       else if(verdict.decision==='unsure'){run.unsure+=1;state.autoNotes.set(finding.ref,verdict);}
-      else if(await decide($,ctx,'finding',finding.ref,verdict.decision,{auto:true,model})){
+      else if(await decide($,ctx,'finding',drawn,finding.ref,verdict.decision,{auto:true,model})){
         run[verdict.decision]+=1;state.autoNotes.delete(finding.ref);
       }else{run.failed+=1;state.autoNotes.set(finding.ref,{decision:'failed',why:state.message});}
       run.done+=1;redraw($);
@@ -423,7 +426,7 @@ function translationControls($,h,ctx,state,settings,reviews,view,visibleTexts){
         void translatePage($,state,texts,view,language);
       }}),
     h.Button({key:'toggle-auto-translate',label:t('pane.autoTranslate',{state:t(automatic?'pane.toggle.on':'pane.toggle.off')}),
-      onPress:()=>mutate($,ctx,latest=>({...latest,autoTranslate:!latest.autoTranslate}))}),
+      onPress:()=>runAction($,ctx,async()=>{await setDisplay($,ctx,'autoTranslate',!automatic);return t('settings.savedGlobal');})}),
     ...(state.translationMessage?.view===view?[h.Text({key:'review-translation-message',
       children:t(state.translationMessage.key,state.translationMessage)})]:[]),
   ];
@@ -445,7 +448,7 @@ function scoreLevels(row){
   ];
   if(row.kind==='main' && row.ruleRepeatPoints)levels.push({key:'trust',label:t('score.trust'),
     figure:t('score.outOf100',{value:row.trust}),bar:{value:row.trust,max:100,color:COLORS.trust}});
-  levels.push({key:'quality',label:t('score.quality'),figure:quality===null?t('score.notReviewed'):t('score.outOf100',{value:quality}),
+  levels.push({key:'quality',label:t('score.quality'),figure:quality===null?t(row.undetermined?'tbl.undetermined':'score.notReviewed'):t('score.outOf100',{value:quality}),
     bar:quality===null?null:{value:quality,max:100,color:COLORS.quality}});
   if(row.kind!=='main')levels.push({key:'clean',label:t('score.clean'),figure:t('score.cleanFigure',{clean:row.cleanRuns,runs:row.runs}),
     bar:{value:row.cleanRuns,max:row.runs,color:COLORS.clean}});
@@ -459,7 +462,7 @@ async function scoresView($,h,ctx,state,settings,data){
   const allScores=state.scoreScope==='all'?await state.globalScores:null;
   const rolesKey=JSON.stringify(settings.roles);
   if(!allScores && (data.rolesKey!==rolesKey || !data.rows)){
-    data.rows=reduceScores(data.events,ctx.projectId,data.discipline,settings.roles,data.reviews);data.rolesKey=rolesKey;
+    data.rows=reduceScores(data.events,ctx.projectId,data.discipline,settings.roles,data.reviews,data.losses);data.rolesKey=rolesKey;
   }
   const rows=(allScores?.rows ?? data.rows).filter(row=>
     (state.scoreKind==='all' || row.kind===state.scoreKind) &&
@@ -487,6 +490,7 @@ async function scoresView($,h,ctx,state,settings,data){
         ...scoreLevels(row).map(metric=>levelRow(h,state.surface,metric,state.columns)),
         h.Text({dimColor:true,children:scoreUsage(row)}),
         ...(row.ruleRepeatPoints?[h.Text({dimColor:true,children:t('pane.ruleRepeatPoints',{points:row.ruleRepeatPoints})})]:[]),
+        ...(row.ruleRepeatHeld?[h.Text({dimColor:true,children:t('pane.ruleRepeatHeld',{points:row.ruleRepeatHeld})})]:[]),
         ...(role?[roleSelect($,h,ctx,row.name,settings)]:[]),
       ]});
     }):[h.Text({dimColor:true,children:t('pane.scoresNone')})]),...controls,
@@ -497,23 +501,25 @@ async function lessonsView($,h,ctx,state,settings,data){
   const library=state.lessonScope==='library';
   const [lessons,sharedLessons]=await Promise.all([
     library?[]:(data.lessons ??= projectLessons($,ctx,settings,false,{
-      events:data.projectEvents,discipline:data.projectDiscipline,reviews:data.projectReviews,
+      events:data.projectEvents,losses:data.losses,discipline:data.projectDiscipline,reviews:data.projectReviews,
     })),
     data.library ??= loadLibrary($,ctx),
   ]);
   const rows=library?sharedLessons:lessons;
   const {visible,controls}=paged($,h,state,'lessons',rows);
   const effects=library?null:(data.lessonEffects ??= lessonEffects(data.events,ctx.projectId,lessons,data.discipline));
+  const held=heldNotice(lessons);
   const experiment=data.lessonExperiment ??= experimentResults(data.events,ctx.projectId,data.discipline);
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Select({key:'lesson-scope',label:t('settings.scope'),value:state.lessonScope,options:['project','library'].map(value=>({value,label:t('settings.scope.'+value)})),onSelect:value=>{state.pages.lessons=0;change($,state,{lessonScope:value});}}),
     h.Text({dimColor:true,children:t('settings.libraryHint')}),
+    ...(held?[h.Text({children:held})]:[]),
     ...(settings.lessonExperiment || experiment.held?[h.Text({children:t('tbl.experiment',experiment)})]:[]),
     ...(visible.length?visible.map(lesson=>{
       const effect=effects?.get(lesson.id) || {taught:0,repeatsAfter:0},shared=sharedLessons.some(entry=>entry.id===lesson.id);
       return h.Box({flexDirection:'column',gap:1,children:[
         h.Text({bold:true,children:`${lesson.agentName} · ${lesson.role}`}),h.Text({children:lesson.text}),
-        ...(!library?[h.Text({dimColor:true,children:t('settings.lessonStats',{count:lesson.count,taught:effect.taught,repeats:effect.repeatsAfter})})]:[]),
+        ...(!library?[h.Text({dimColor:true,children:t('settings.lessonStats',{count:lesson.count,taught:effect.taught,repeats:effect.repeatsAfter})+(lesson.held?' · '+t('pane.onHold'):'')})]:[]),
         ...(library?[h.Button({key:'unshare:'+lesson.id,label:t('settings.unshare'),onPress:()=>askConfirmation($,state,'unshare',{lesson})})]:
           [h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
             ...(shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
@@ -528,6 +534,7 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
   ]);
   const {visible,controls}=paged($,h,state,'rule-batches',batches.filter(batch=>inScope(ctx,state,batch)));
   const automatic=paged($,h,state,'auto-rules',catalogs.project.rules.filter(rule=>rule.auto).reverse());
+  const held=automatic.visible.length?await heldRules($,ctx,await data.scan,catalogs.project.rules):{ids:[]};
   return h.Box({flexDirection:'column',gap:1,children:[
     ...(unapproved?[h.Box({key:'rule-lines',flexDirection:'column',children:[
       h.Text({children:t('pane.ruleLinesHint',{count:unapproved.lines.length})}),
@@ -544,10 +551,11 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
     ]})):[h.Text({dimColor:true,children:t('pane.ruleBatchesNone')})]),...controls,
     ...(settings.autoRules===true?[h.Text({dimColor:true,children:t(locations.repo?'pane.autoRulesRepo':'pane.autoRulesOn')})]:[]),
     ...(automatic.visible.length?[h.Text({bold:true,children:t('pane.autoRulesTitle')}),
+      ...(held.ids.length?[h.Text({children:t(held.unread?'pane.autoRulesUnread':'pane.autoRulesHeld',{count:held.ids.length})})]:[]),
       ...automatic.visible.map(rule=>h.Box({key:'auto-rule:'+rule.id,flexDirection:'column',children:[
         h.Text({children:rule.text}),
         h.Box({flexDirection:'row',flexWrap:'wrap',alignItems:'center',columnGap:1,children:[
-          h.Text({dimColor:true,children:t('pane.autoRuleRow',{time:localTime(rule.activeAt)})}),
+          h.Text({dimColor:true,children:t(held.ids.includes(rule.id)?'pane.autoRuleRowHeld':'pane.autoRuleRow',{time:localTime(rule.activeAt)})}),
           h.Button({key:'remove-auto-rule:'+rule.id,label:t('pane.autoRuleRemove'),onPress:()=>runAction($,ctx,async current=>{
             if(!await removeAutoRule($,current,rule.id))throw new Error(t('settings.changed'));
             return t('pane.autoRuleRemoved');
@@ -565,25 +573,32 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
 }
 function reviewsView($,h,ctx,state,settings,data,inbox=false){
   const pending=review=>review.findings.some(finding=>finding.state==='open');
+  // A damaged record may have replaced this answer: only the person's new one settles it.
+  const held=(item,state)=>item.state===state && data.onHold(item.decisionId);
   const suggested=review=>!pending(review) && review.exemplar.state==='candidate';
   const isNote=finding=>finding.state==='noted' && !isUnseen(finding);
   const hasNotes=review=>review.findings.some(isNote),hasUnseen=review=>review.findings.some(isUnseen);
   const onlyUnseen=review=>review.findings.length>0 && review.findings.every(isUnseen);
-  const filter=inbox?'pending':state.reviewFilter;
+  // While a model settles the findings, the list is a record to look at: nothing in it asks for an answer.
+  const auto=autoReviews(settings),settling=settlesReviews(settings);
+  const outcome=state=>t('settings.outcome.'+(state==='open' && !settling?'unchecked':state));
+  const filter=inbox?'pending':auto && ['pending','suggested'].includes(state.reviewFilter)?'all':state.reviewFilter;
   const match={pending:review=>pending(review) || inbox && suggested(review),noted:hasNotes,unseen:hasUnseen,suggested,
     completed:review=>!pending(review) && !suggested(review) && !hasNotes(review) && !onlyUnseen(review),all:review=>!onlyUnseen(review)};
   const rows=[...data.reviews].reverse().filter(match[filter]);
   const noted=data.reviews.reduce((sum,review)=>sum+review.findings.filter(isNote).length,0);
   const unseen=data.reviews.filter(hasUnseen),unseenCount=unseen.reduce((sum,review)=>sum+review.findings.filter(isUnseen).length,0);
   const reviewState=filter==='noted'?'noted':'open';
-  const waiting=filter==='unseen'?[]:data.reviews.flatMap(review=>review.findings.filter(finding=>finding.state===reviewState && !isUnseen(finding)));
-  const eligible=waiting.filter(finding=>canAutoReview(state,finding));
+  const checking=auto?data.reviews.reduce((sum,review)=>sum+review.findings.filter(finding=>finding.state==='open').length,0):0;
+  const waiting=auto || filter==='unseen'?[]:data.reviews.flatMap(review=>review.findings.filter(finding=>finding.state===reviewState && !isUnseen(finding)));
+  const eligible=judging(settings)?waiting.filter(finding=>canAutoReview(state,finding)):[];
   const manualCount=waiting.filter(finding=>state.autoNotes.get(finding.ref)?.decision==='unsure').length;
   const retry=eligible.length>0 && eligible.every(finding=>state.autoNotes.get(finding.ref)?.decision==='failed');
   const answer=(key,label,ref,run)=>h.Button({key,label:state.busy.has(ref)?t('settings.working'):label,onPress:()=>state.busy.has(ref) || state.autoRun?undefined:run()});
   const {visible,controls}=paged($,h,state,inbox?'inbox-reviews':'reviews',rows),usage=judgeUsage(data.projectEvents,ctx.projectId);
-  const visibleFindings=review=>review.findings.filter(finding=>filter==='unseen'?isUnseen(finding):finding.state===reviewState && !isUnseen(finding) || filter==='all' && isNote(finding));
+  const visibleFindings=review=>review.findings.filter(finding=>filter==='unseen'?isUnseen(finding):auto?!isUnseen(finding) && (filter!=='noted' || finding.state==='noted'):finding.state===reviewState && !isUnseen(finding) || filter==='all' && isNote(finding));
   const detail=state.detail?.kind==='review'?data.reviews.find(review=>review.id===state.detail.id):null;
+  const drawn=detail?asDrawn(detail):null;
   if(detail)return h.Box({flexDirection:'column',gap:1,children:[
     iconButton(h,'back-reviews','←',()=>change($,state,{detail:null})),
     h.Text({bold:true,children:`${t('settings.details')} · ${detail.citizen?.kind==='main'?t('pane.agentKind.main'):detail.citizen?.name || 'agent'}`}),
@@ -592,7 +607,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       ...detail.findings.flatMap(finding=>[finding.claim,finding.evidence]),
       ...(detail.exemplar.state!=='none'?[detail.exemplar.why]:[]),
     ]),
-    ...(settings.judge && canClassifyReview(data.projectEvents,detail)?[h.Button({key:'classify-rule-batch',label:t('pane.ruleClassify'),
+    ...(judging(settings) && canClassifyReview(data.projectEvents,detail)?[h.Button({key:'classify-rule-batch',label:t('pane.ruleClassify'),
       onPress:()=>runAction($,ctx,async current=>{
         await classifyReview($,current,detail.id);
         return t('pane.ruleClassified');
@@ -600,23 +615,27 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
     ...Object.entries(detail.scores).map(([dimension,score])=>h.Text({children:`${t('dimension.'+dimension)}: ${score===null?t('tbl.undetermined'):t('score.outOf5',{value:score})}`})),
     ...(detail.findings.some(finding=>['open','noted'].includes(finding.state))?[h.Text({dimColor:true,children:t('pane.findingHint')})]:[]),
     ...detail.findings.map(finding=>h.Box({flexDirection:'column',gap:1,children:[
-      h.Text({children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)} · ${t('settings.decision.'+finding.state)}`}),
+      h.Text({children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)} · ${auto && finding.state==='open'?outcome('open'):t('settings.decision.'+finding.state)}${held(finding,'confirmed')?' · '+t('pane.onHold'):''}`}),
       h.Text({children:shown(finding.claim)}),h.Text({dimColor:true,children:shown(finding.evidence)}),
       ...(['open','noted'].includes(finding.state)?[h.Box({flexDirection:'row',gap:1,children:[
-        h.Button({key:'confirm:'+finding.ref,label:t('pane.confirmFinding'),onPress:()=>decide($,ctx,'finding',finding.ref,'confirmed')}),
-        h.Button({key:'dismiss:'+finding.ref,label:t('pane.dismissFinding'),onPress:()=>decide($,ctx,'finding',finding.ref,'dismissed')}),
+        h.Button({key:'confirm:'+finding.ref,label:t('pane.confirmFinding'),onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')}),
+        h.Button({key:'dismiss:'+finding.ref,label:t('pane.dismissFinding'),onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'dismissed')}),
       ]})]:finding.state==='confirmed'?[
         ...(finding.automatic?[h.Button({key:'confirm-manual:'+finding.ref,label:t('pane.ruleConfirmFinding'),
-          onPress:()=>decide($,ctx,'finding',finding.ref,'confirmed',{confirmed:true})})]:[]),
+          onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')})]:held(finding,'confirmed')?[h.Button({key:'confirm-again:'+finding.ref,
+          label:t('pane.confirmAgain'),onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')})]:[]),
         h.Button({key:'withdraw:'+finding.ref,label:t('pane.ruleWithdrawFinding'),
-          onPress:()=>decide($,ctx,'finding',finding.ref,'dismissed',{confirmed:true})}),
-      ]:[]),
+          onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'dismissed')}),
+      ]:finding.state==='dismissed' && finding.automatic?[h.Button({key:'confirm-manual:'+finding.ref,label:t('pane.confirmFinding'),
+        onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')})]:[]),
     ]})),
-    ...(detail.exemplar.state!=='none'?[h.Text({children:`${t('pane.exemplar')} · ${t('settings.decision.'+detail.exemplar.state)}: ${shown(detail.exemplar.why)}`})]:[]),
+    ...(detail.exemplar.state!=='none'?[h.Text({children:`${t('pane.exemplar')} · ${t('settings.decision.'+detail.exemplar.state)}${held(detail.exemplar,'approved')?' · '+t('pane.onHold'):''}: ${shown(detail.exemplar.why)}`})]:[]),
     ...(detail.exemplar.state==='candidate'?[h.Text({dimColor:true,children:t('pane.exemplarHint')}),h.Box({flexDirection:'row',gap:1,children:[
-      h.Button({key:'approve:'+detail.ref,label:t('pane.approve'),onPress:()=>decide($,ctx,'exemplar',detail.ref,'approved')}),
-      h.Button({key:'reject:'+detail.ref,label:t('pane.reject'),onPress:()=>decide($,ctx,'exemplar',detail.ref,'rejected')}),
-    ]})]:[]),
+      h.Button({key:'approve:'+detail.ref,label:t('pane.approve'),onPress:()=>decide($,ctx,'exemplar',drawn,detail.ref,'approved')}),
+      h.Button({key:'reject:'+detail.ref,label:t('pane.reject'),onPress:()=>decide($,ctx,'exemplar',drawn,detail.ref,'rejected')}),
+    ]})]:detail.exemplar.state==='approved'?[...(held(detail.exemplar,'approved')?[h.Button({key:'approve-again:'+detail.ref,
+      label:t('pane.approveAgain'),onPress:()=>decide($,ctx,'exemplar',drawn,detail.ref,'approved')})]:[]),h.Button({key:'withdraw-example:'+detail.ref,label:t('pane.reject'),onPress:()=>decide($,ctx,'exemplar',drawn,detail.ref,'rejected')})]:
+      detail.exemplar.state==='rejected'?[h.Button({key:'use-example:'+detail.ref,label:t('pane.approve'),onPress:()=>decide($,ctx,'exemplar',drawn,detail.ref,'approved')})]:[]),
   ]});
   const translation=translationControls($,h,ctx,state,settings,visible,(inbox?'inbox:':'list:')+visible.map(review=>review.id).join(':'),visible.flatMap(review=>[
     ...visibleFindings(review).flatMap(finding=>[finding.claim,state.autoNotes.get(finding.ref)?.why]),
@@ -625,8 +644,9 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
   return h.Box({flexDirection:'column',gap:1,children:[
     ...(inbox?[]:[
       h.Text({children:t('tbl.judgeHead',{state:t(settings.judge?'cmd.on':'cmd.off'),model:settings.judgeModel ?? JUDGE_MODEL,today:usage.today,cap:DAILY_TRIALS,trials:usage.trials,input:usage.inputTokens,output:usage.outputTokens})}),
-      h.Text({dimColor:true,children:t('pane.reviewsHint')}),
-      ...(noted?[h.Text({dimColor:true,children:t('pane.autoNoted',{count:noted})})]:[]),
+      h.Text({dimColor:true,children:t(auto?'pane.reviewsAuto':'pane.reviewsHint')}),
+      ...(checking?[h.Text({key:'review-checking',dimColor:true,children:t(settling?'pane.reviewsChecking':'pane.reviewsUnchecked',{count:checking})})]:[]),
+      ...(noted && !auto?[h.Text({dimColor:true,children:t('pane.autoNoted',{count:noted})})]:[]),
     ]),
     ...(state.autoRun?[h.Text({children:t('pane.autoRunning',state.autoRun)})]:eligible.length||translation.length?[h.Box({flexDirection:'row',gap:1,alignItems:'center',flexWrap:'wrap',children:[
       ...(eligible.length?[h.Button({key:'auto-review',label:t(retry?'pane.autoRetry':reviewState==='noted'?'pane.autoNotes':'pane.auto',{count:eligible.length}),onPress:()=>{void autoReview($,ctx,state,settings,reviewState);}})]:[]),
@@ -636,13 +656,14 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       children:t('pane.autoDone',state.autoResult)+(state.autoResult.failed?' '+t('pane.autoFailed',state.autoResult):'')})]:[]),
     ...(manualCount?[h.Text({key:'review-manual-count',children:t('pane.autoManual',{count:manualCount})})]:[]),
     ...(!inbox && eligible.length && !state.autoRun?[h.Text({dimColor:true,children:t('pane.autoHint',{model:settings.judgeModel ?? JUDGE_MODEL})})]:[]),
-    ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:state.reviewFilter,options:['pending','noted','unseen','suggested','completed','all'].map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
+    ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:filter,options:(auto?['all','completed','noted','unseen']:['pending','noted','unseen','suggested','completed','all']).map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
     ...(!inbox && unseen.length && ['noted','completed','all'].includes(filter)?[h.Box({key:'unseen-findings',flexDirection:'column',children:[
       h.Text({children:t('pane.unseen',{count:unseenCount,turns:unseen.length,time:localTime(unseen.at(-1).at)})}),
       h.Text({dimColor:true,children:t('pane.unseenHint')}),
       h.Button({key:'show-unseen',label:t('pane.unseenShow'),onPress:()=>{state.pages.reviews=0;change($,state,{reviewFilter:'unseen',detail:null});}}),
     ]})]:[]),
-    ...(visible.length?visible.map(review=>h.Box({key:'review-row:'+review.id,flexDirection:'column',gap:1,children:[
+    ...(filter==='unseen' && rows.length?[h.Text({key:'unseen-answers',dimColor:true,children:t('pane.unseenAnswers')})]:[]),
+    ...(visible.length?visible.map(review=>[review,asDrawn(review)]).map(([review,drawn])=>h.Box({key:'review-row:'+review.id,flexDirection:'column',gap:1,children:[
       h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
         roleIcon(h,state.surface,review.citizen?.kind==='main'?'main':review.role,24,{animate:true},t('role.'+review.role)),
         h.Box({flexDirection:'row',flexWrap:'wrap',flexShrink:1,columnGap:1,children:[
@@ -655,19 +676,19 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
         bar:review.quality===null?null:{value:review.quality,max:100,color:COLORS.quality}},state.columns)]),
       // What waits is shown here with its two answers, so a decision needs no trip into the details.
       ...visibleFindings(review).map(finding=>h.Box({key:'open:'+finding.ref,flexDirection:'column',gap:1,children:[
-        h.Text({children:`${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
+        h.Text({children:`${auto?outcome(finding.state)+' · ':''}${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
         ...(state.autoNotes.has(finding.ref)?[h.Text({dimColor:true,children:t('pane.autoNote',{why:shown(state.autoNotes.get(finding.ref).why)
           || t(state.autoNotes.get(finding.ref).decision==='unsure'?'pane.autoUnsure':'pane.autoModelFailed')})})]:[]),
-        ...(['open','noted'].includes(finding.state)?[h.Box({flexDirection:'row',gap:1,children:[
-          answer('confirm:'+finding.ref,t('pane.confirmFinding'),finding.ref,()=>decide($,ctx,'finding',finding.ref,'confirmed')),
-          answer('dismiss:'+finding.ref,t('pane.dismissFinding'),finding.ref,()=>decide($,ctx,'finding',finding.ref,'dismissed')),
+        ...(!auto && ['open','noted'].includes(finding.state)?[h.Box({flexDirection:'row',gap:1,children:[
+          answer('confirm:'+finding.ref,t('pane.confirmFinding'),finding.ref,()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')),
+          answer('dismiss:'+finding.ref,t('pane.dismissFinding'),finding.ref,()=>decide($,ctx,'finding',drawn,finding.ref,'dismissed')),
         ]})]:[]),
       ]})),
-      ...(suggested(review)?[h.Box({flexDirection:'column',gap:1,children:[
+      ...(suggested(review) && !auto?[h.Box({flexDirection:'column',gap:1,children:[
         h.Text({children:shown(review.exemplar.why)}),
         h.Box({flexDirection:'row',gap:1,children:[
-          answer('approve:'+review.ref,t('pane.approve'),review.ref,()=>decide($,ctx,'exemplar',review.ref,'approved')),
-          answer('reject:'+review.ref,t('pane.reject'),review.ref,()=>decide($,ctx,'exemplar',review.ref,'rejected')),
+          answer('approve:'+review.ref,t('pane.approve'),review.ref,()=>decide($,ctx,'exemplar',drawn,review.ref,'approved')),
+          answer('reject:'+review.ref,t('pane.reject'),review.ref,()=>decide($,ctx,'exemplar',drawn,review.ref,'rejected')),
         ]}),
       ]})]:[]),
       h.Button({key:'review:'+review.id,label:t('settings.details'),plain:true,onPress:()=>change($,state,{detail:{kind:'review',id:review.id}})}),
@@ -683,8 +704,10 @@ async function historyView($,h,ctx,state,settings,data){
     sessions.some(session=>session.sessionId===ctx.sessionId)?ctx.sessionId:sessions[0]?.sessionId;
   if(!chosen)return h.Text({dimColor:true,children:t('history.empty')});
   if(data.historyTimeline?.sessionId!==chosen){
-    data.historyTimeline=sessionTimeline(events,ctx.projectId,chosen,{discipline:data.discipline,reviews:data.reviews});
-    data.historyTree=agentTreeRows(data.historyTimeline.agents);
+    let currentModel=null;
+    if(chosen===ctx.sessionId)try{currentModel=await $.session.model();}catch{ /* The recorded models remain. */ }
+    data.historyTimeline=sessionTimeline(events,ctx.projectId,chosen,{discipline:data.discipline,reviews:data.reviews,currentModel});
+    data.historyTree=agentTreeRows(data.historyTimeline.agents,data.historyTimeline.periods);
     data.historyChecklist=settings.checklist?checklistOf(events,chosen):null;
   }else if(settings.checklist && !data.historyChecklist)data.historyChecklist=checklistOf(events,chosen);
   const timeline=data.historyTimeline, tree=data.historyTree, checklist=settings.checklist?data.historyChecklist:null;
@@ -717,7 +740,7 @@ async function historyView($,h,ctx,state,settings,data){
       agent.parentAgentId===null?t('history.parent',{name:t('pane.agentKind.main')}):t('history.parentUnavailable')}),
     h.Text({children:agent.tools.length?t('history.tools',{tools:agent.tools.map(item=>`${item.tool} ${item.count}`).join(' · ')}):t('history.noTools')}),
     ...(agent.files?[h.Text({dimColor:true,children:t('history.files',{count:agent.files})})]:[]),
-    ...(agent.violations.length?agent.violations.map(record=>h.Text({key:'v:'+record.id,children:`${t('sanction.'+record.sanction)} · ${record.ruleIds.map(id=>id.startsWith('user:')?id:t('rule.'+id)).join(', ')} · ${t('status.'+record.status)}`})):[h.Text({dimColor:true,children:t('history.clean')})]),
+    ...(agent.violations.length?agent.violations.map(record=>h.Text({key:'v:'+record.id,children:`${t('sanction.'+record.sanction)} · ${ruleNames(record.ruleIds,settings.rules)} · ${t('status.'+record.status)}`})):[h.Text({dimColor:true,children:t('history.clean')})]),
     ...agent.findings.map(finding=>h.Text({key:'f:'+finding.ref,children:`${t('severity.'+finding.severity)} · ${t('settings.decision.'+finding.state)}: ${shown(finding.claim)}`})),
     ...(agent.reviewId?[h.Button({key:'run-review',label:t('history.openReview'),onPress:()=>change($,state,{agentSection:'reviews',reviewFilter:'all',detail:{kind:'review',id:agent.reviewId}})})]:[]),
   ]});
@@ -754,16 +777,20 @@ async function historyView($,h,ctx,state,settings,data){
   }
   const {visible,controls}=paged($,h,state,'history',tree,8);
   const rows=[...(visible[0]?.ancestors ?? []),...visible];
+  // One tree for each stretch of the main agent on one model; a page repeats the root it continues.
+  const mainRow=(period,hasChildren)=>timelineRow(h,state.surface,{main:true,...timeline.periods[period]},
+    {key:'run:main'+(period?':'+period:''),hasChildren,columns:state.columns});
+  const trees=timeline.periods.length>1 || rows[0]?.group==='main'?[]:[[mainRow(0,false)]];
+  rows.forEach((row,index)=>{
+    const before=rows[index-1];
+    if(before?.group!==row.group || before.period!==row.period)
+      trees.push([row.group==='missing'?timelineRow(h,state.surface,{missingParent:true},{hasChildren:true}):mainRow(row.period,Boolean(row.agent))]);
+    if(row.agent)trees.at(-1).push(timelineRow(h,state.surface,row.agent,{tree:row,hasChildren:rows[index+1]?.ancestors.includes(row),columns:state.columns,effects:settings.effects!==false,
+      onPress:()=>change($,state,{detail:{kind:'run',id:row.agent.agentId}})}));
+  });
   return h.Box({key:'session-agent-tree',flexDirection:'column',gap:1,children:[...header,...controls,
-    h.Box({key:'history-tree-rows',flexDirection:'column',children:[
-      timelineRow(h,state.surface,{main:true,...timeline.main},{hasChildren:rows[0]?.group==='main',columns:state.columns}),
-      ...rows.flatMap((row,index)=>[
-        ...(row.group==='missing' && rows[index-1]?.group!=='missing'?[timelineRow(h,state.surface,{missingParent:true},{hasChildren:true})]:[]),
-        timelineRow(h,state.surface,row.agent,{tree:row,hasChildren:rows[index+1]?.ancestors.includes(row),columns:state.columns,effects:settings.effects!==false,
-          onPress:()=>change($,state,{detail:{kind:'run',id:row.agent.agentId}})}),
-      ]),
-    ]}),
-    ...(!rows.length?[h.Text({dimColor:true,children:t('history.none')})]:[]),
+    h.Box({key:'history-tree-rows',flexDirection:'column',gap:1,children:trees.map((children,index)=>h.Box({key:'history-tree:'+index,flexDirection:'column',children}))}),
+    ...(!timeline.agents.length?[h.Text({dimColor:true,children:t('history.none')})]:[]),
   ]});
 }
 async function citizensView($,h,ctx,state,settings){
@@ -776,87 +803,102 @@ async function citizensView($,h,ctx,state,settings){
     onSelect:value=>change($,state,{agentSection:value,detail:null,message:''})});
   return h.Box({flexDirection:'column',gap:1,children:[tabs,h.Box({key:'agent-view-'+section,flexDirection:'column',children:[body]})]});
 }
-async function settingsView($,h,ctx,state,settings){
+async function settingsView($,h,ctx,state,settings,failures){
   const section=state.settingsSection;
   const group=(label,children)=>h.Box({flexDirection:'column',gap:1,children:[h.Text({bold:true,children:label}),...children]});
-  const toggle=(key,label,value,onPress,locked=false)=>{
-    const status=t(value?'pane.toggle.on':'pane.toggle.off');
-    return h.Box({flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:1,children:[
+  const maintenance=type=>h.Button({key:type==='reset'?'reset-rules':type,label:t('settings.action.'+type)+'…',onPress:()=>{if(!state.pending)askConfirmation($,state,type);}});
+  // What is on stands out, so a list of switches reads at a glance.
+  const toggle=(key,label,value,onPress,{locked=false,hint=''}={})=>{
+    const row=h.Box({flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:1,children:[
       h.Text({children:label+(locked?' · '+t('settings.locked'):'')}),
-      h.Button({key,label:status,onPress}),
+      h.Button({key,label:t(value?'pane.toggle.on':'pane.toggle.off'),...(value?{variant:'primary'}:{}),onPress}),
     ]});
+    return hint?h.Box({flexDirection:'column',children:[row,h.Text({dimColor:true,children:hint})]}):row;
   };
-  const display=(key,prop,value=settings[prop]===true)=>toggle('progress-'+key,t('progress.setting.'+key),value,
-    ()=>runAction($,ctx,async()=>{
-      const saved=await updateProjectSettings($,ctx,latest=>({...latest,[prop]:!(prop==='effects'?latest.effects!==false:latest[prop]===true)}));
-      if(prop==='checklist' && saved.checklist){
-        try{await registerChecklistTool($);}catch{ /* The next session can register it. */ }
-      }
-      await refreshStatus($,ctx);
-    }));
+  const display=(key,prop,{value=settings[prop]===true,label='progress.setting.'+key,hint}={})=>toggle('progress-'+key,t(label),value,
+    ()=>runAction($,ctx,async()=>{await setDisplay($,ctx,prop,!value);await refreshStatus($,ctx);return t('settings.savedGlobal');}),{hint});
   let body;
   if(section==='project')body=[
     group(t('settings.behavior'),[
       h.Select({key:'court-mode',label:t('pane.mode'),value:settings.mode,options:['enforce','observe','off'].map(value=>({value,label:t('pane.modeLabel.'+value)})),onSelect:value=>runAction($,ctx,async()=>{await changeProjectMode($,ctx,value);})}),
       ...(settings.hardened?[h.Text({children:t('settings.hardened')})]:[]),
-      toggle('toggle-judge',t('pane.judge'),settings.judge,()=>mutate($,ctx,latest=>({...latest,judge:!latest.judge}))),
-      h.Select({key:'judge-model',label:t('settings.judgeModel'),value:settings.judgeModel ?? 'haiku',options:JUDGE_MODELS.map(value=>({value,label:t('settings.judgeModel.'+value)})),onSelect:value=>mutate($,ctx,latest=>({...latest,judgeModel:value}))}),
+      toggle('toggle-judge',t('pane.judge'),settings.judge,()=>mutate($,ctx,latest=>({...latest,judge:!settings.judge}))),
+      ...(settings.judge?[
+        h.Select({key:'judge-model',label:t('settings.judgeModel'),value:settings.judgeModel ?? 'haiku',options:JUDGE_MODELS.map(value=>({value,label:t('settings.judgeModel.'+value)})),onSelect:value=>mutate($,ctx,latest=>({...latest,judgeModel:value}))}),
+        toggle('toggle-auto-reviews',t('settings.autoReviews'),autoReviews(settings),()=>runAction($,ctx,async()=>{
+          const saved=await updateProjectSettings($,ctx,latest=>({...latest,autoReviews:!autoReviews(settings)}));
+          if(autoReviews(saved))void settleReviews($,ctx).then(()=>refreshStatus($,ctx));
+          await refreshStatus($,ctx);
+        }),{hint:t('settings.autoReviewsHint')}),
+      ]:[]),
       toggle('toggle-auto-rules',t('settings.autoRules'),settings.autoRules===true,()=>runAction($,ctx,async()=>{
-        const saved=await updateProjectSettings($,ctx,latest=>({...latest,autoRules:latest.autoRules!==true}));
+        const saved=await updateProjectSettings($,ctx,latest=>({...latest,autoRules:settings.autoRules!==true}));
         if(!saved.autoRules)return;
         const count=await saveReadyRules($,ctx);
         if(count)return t('pane.ruleBatchSaved',{count});
+      }),{hint:t('settings.autoRulesHint')}),
+      toggle('toggle-lessons',t('pane.lessons'),settings.lessons,()=>mutate($,ctx,latest=>({...latest,lessons:!settings.lessons}))),
+      ...(settings.lessons?[toggle('toggle-experiment',t('settings.experiment'),settings.lessonExperiment,
+        ()=>mutate($,ctx,latest=>({...latest,lessonExperiment:!settings.lessonExperiment})),{hint:t('settings.experimentHint')})]:[]),
+      toggle('progress-checklist',t('progress.setting.checklist'),settings.checklist===true,()=>runAction($,ctx,async()=>{
+        const saved=await updateProjectSettings($,ctx,latest=>({...latest,checklist:settings.checklist!==true}));
+        if(saved.checklist)try{await registerChecklistTool($);}catch{ /* The next session can register it. */ }
+        await refreshStatus($,ctx);
       })),
-      h.Text({dimColor:true,children:t('settings.autoRulesHint')}),
-      toggle('toggle-lessons',t('pane.lessons'),settings.lessons,()=>mutate($,ctx,latest=>({...latest,lessons:!latest.lessons}))),
-      toggle('toggle-experiment',t('settings.experiment'),settings.lessonExperiment,()=>mutate($,ctx,latest=>({...latest,lessonExperiment:!latest.lessonExperiment}))),
-      ...(currentLanguage()==='vi'?[toggle('settings-auto-translate',t('settings.autoTranslate'),settings.autoTranslate,
-        ()=>mutate($,ctx,latest=>({...latest,autoTranslate:!latest.autoTranslate})))]:[]),
     ]),
-    group(t('progress.settings'),[
-      display('effects','effects',settings.effects!==false),
-      display('fold','foldAgentStrips'),
-      display('checklist','checklist'),
-      ...(settings.checklist?[display('autoclose','autoCloseChecklist')]:[]),
-      display('speed','outputSpeed'),
-      display('chimes','progressSounds'),
-    ]),
+    maintenance('reset'),
   ];
   else if(section==='global'){
     const configs=await globalConfig($).catch(()=>[]);
     const enabled=configs.find(row=>row.key==='agent-arbiter.enabled'),language=configs.find(row=>row.key==='agent-arbiter.language');
     const sounds=configs.find(row=>row.key==='agent-arbiter.sounds');
-    body=[group(t('settings.globalOptions'),[
-      ...(enabled?[toggle('global-enabled',t('settings.enabled'),enabled.value,()=>runAction($,ctx,async()=>{
-        await changeGlobalConfig($,enabled.key,!enabled.value);await refreshStatus($,ctx);return t('settings.savedGlobal');
-      }),enabled.isLocked)]:[]),
-      ...(language?[h.Select({key:'global-language',label:t('pane.language')+(language.isLocked?' · '+t('settings.locked'):''),value:language.value,options:['auto','en','vi'].map(value=>({value,label:value==='auto'?t('settings.automatic'):value==='vi'?'Tiếng Việt':'English'})),onSelect:value=>runAction($,ctx,async()=>{
-        await changeGlobalConfig($,language.key,value);return t('settings.savedGlobal');
-      })})]:[]),
-      ...(sounds?[toggle('global-sounds',t('progress.setting.sounds'),sounds.value,
-        ()=>runAction($,ctx,async()=>{await changeGlobalConfig($,sounds.key,!sounds.value);return t('settings.savedGlobal');}),sounds.isLocked)]:[]),
-      ...(!enabled || !language?[h.Text({dimColor:true,children:t('settings.configUnavailable')})]:[]),
-    ])];
+    body=[
+      group(t('settings.globalOptions'),[
+        ...(enabled?[toggle('global-enabled',t('settings.enabled'),enabled.value,()=>runAction($,ctx,async()=>{
+          await changeGlobalConfig($,enabled.key,!enabled.value);await refreshStatus($,ctx);return t('settings.savedGlobal');
+        }),{locked:enabled.isLocked})]:[]),
+        ...(language?[h.Select({key:'global-language',label:t('pane.language')+(language.isLocked?' · '+t('settings.locked'):''),value:language.value,options:['auto','en','vi'].map(value=>({value,label:value==='auto'?t('settings.automatic'):value==='vi'?'Tiếng Việt':'English'})),onSelect:value=>runAction($,ctx,async()=>{
+          await changeGlobalConfig($,language.key,value);return t('settings.savedGlobal');
+        })})]:[]),
+        ...(!enabled || !language?[h.Text({dimColor:true,children:t('settings.configUnavailable')})]:[]),
+        ...(currentLanguage()==='vi'?[display('translate','autoTranslate',{label:'settings.autoTranslate'})]:[]),
+      ]),
+      group(t('progress.settings'),[
+        display('effects','effects',{value:settings.effects!==false}),
+        display('speed','outputSpeed',{hint:t('settings.speedHint')}),
+        display('autoclose','autoCloseChecklist'),
+      ]),
+      group(t('settings.sounds'),[
+        ...(sounds?[toggle('global-sounds',t('progress.setting.sounds'),sounds.value,
+          ()=>runAction($,ctx,async()=>{await changeGlobalConfig($,sounds.key,!sounds.value);return t('settings.savedGlobal');}),{locked:sounds.isLocked})]:[]),
+        // Without Arbiter's sounds this one could never be heard.
+        ...((sounds?.value ?? soundsEnabled())?[display('chimes','progressSounds')]:[]),
+      ]),
+    ];
   }else{
     const version=await loadedVersion($);
     body=[
       group(t('progress.updates'),[
         ...(version?[h.Text({key:'progress-version',children:t('progress.version',{version})})]:[]),
-        display('update-check','checkUpdates'),
-        h.Text({dimColor:true,children:t('settings.updateScope')}),
         h.Box({flexDirection:'row',gap:1,flexWrap:'wrap',children:[
-          ...(settings.checkUpdates?[h.Button({key:'progress-check-now',label:t('progress.checkNow'),
-            onPress:()=>{void runAction($,ctx,async()=>{const result=await updateAvailability($);return t('progress.update.'+result.status,result);});}})]:[]),
+          h.Button({key:'progress-check-now',label:t('progress.checkNow'),
+            onPress:()=>{void runAction($,ctx,async()=>{const result=await updateAvailability($);return t('progress.update.'+result.status,result);});}}),
           h.Button({key:'progress-update',label:t('progress.updateAction'),onPress:()=>{void runAction($,ctx,()=>updatePlugin($));}}),
         ]}),
+        h.Text({dimColor:true,children:t('settings.updateHint')}),
       ]),
       h.Box({flexDirection:'column',gap:1,children:[
         h.Button({key:'show-maintenance',label:(state.maintenance?'▾ ':'▸ ')+t('settings.data'),plain:true,
           onPress:()=>{if(!state.pending)change($,state,{maintenance:!state.maintenance});}}),
         ...(state.maintenance?[
-          h.Text({dimColor:true,children:t('settings.dataHint')}),
-          ...(state.diagnostics?[h.Text({dimColor:true,children:t('settings.ledgerHealth',state.diagnostics)})]:[]),
-          ...['quarantine','cleanup','reset','purge-project','purge-all'].map(type=>h.Button({key:type==='reset'?'reset-rules':type,label:t('settings.action.'+type)+'…',onPress:()=>{if(!state.pending)askConfirmation($,state,type);}})),
+          group(t('settings.dataProject'),[
+            h.Button({key:'check-ledger',label:t('settings.checkLedger'),onPress:()=>runAction($,ctx,async()=>{
+              await sharedProjectScan($,ctx,true);state.diagnostics=await diagnostics($,ctx,failures());return t('settings.refreshed');
+            })}),
+            ...(state.diagnostics?[h.Text({dimColor:true,children:t('settings.ledgerHealth',state.diagnostics)})]:[]),
+            ...['quarantine','cleanup','purge-project'].map(maintenance),
+          ]),
+          group(t('settings.dataAll'),[maintenance('purge-all')]),
         ]:[]),
       ]}),
     ];
@@ -867,12 +909,11 @@ async function settingsView($,h,ctx,state,settings){
   return h.Box({flexDirection:'column',gap:2,children:[menu,...body]});
 }
 
-async function refreshPane($,ctx,state,failures){
+async function refreshPane($,ctx,state){
   await runAction($,ctx,async()=>{
     state.globalScores=null;state.historyTitles=null;
     await sharedProjectScan($,ctx,true);
     await refreshStatus($,ctx);
-    if(state.tab==='settings' && state.settingsSection==='system' && state.maintenance)state.diagnostics=await diagnostics($,ctx,failures());
     return t('settings.refreshed');
   });
 }
@@ -886,12 +927,14 @@ function focusOn(state,focus){
 }
 async function inboxView($,h,ctx,state,settings){
   const data=await dataset($,ctx,state);
-  const ruleBatches=data.projectEvents.some(event=>event.kind==='rule.batch')?
+  // With automatic settling on, the judge's findings and the rules drawn from them are not work for the person.
+  const auto=autoReviews(settings);
+  const ruleBatches=!auto && data.projectEvents.some(event=>event.kind==='rule.batch')?
     (await pendingRuleBatches($,ctx,data.projectEvents).catch(()=>[])).filter(batch=>inScope(ctx,state,batch)).length:0;
   const ruleLines=(await pendingRuleLines($,ctx).catch(()=>null))?.lines.length ?? 0;
   const detained=docket(data.discipline,Number.MAX_SAFE_INTEGER).filter(record=>record.sanction==='detain' && record.status==='active');
-  const needsReview=data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
-  const noted=data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted' && !isUnseen(finding)).length,0);
+  const needsReview=!auto && data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
+  const noted=auto?0:data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted' && !isUnseen(finding)).length,0);
   const waits=pendingWaits(ctx);
   const section=(role,label,options={})=>h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
     roleIcon(h,state.surface,role,18,options,label),h.Text({bold:true,children:label}),
@@ -977,7 +1020,7 @@ export function registerRulesPane(on,failures=()=>0){
       try{
         if(state.confirm)body=confirmationView($,h,ctx,state);
         else if(state.tab==='progress')body=progressView($,h,ctx,state);
-        else if(settings)body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings);
+        else if(settings)body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings,failures);
       }catch(error){body=h.Text({children:errorText(error)});}
     }while(revision!==state.viewRevision);
     const showScope=!['rules','settings'].includes(state.tab) && !(state.tab==='citizens' && state.agentSection==='lessons');
@@ -987,14 +1030,14 @@ export function registerRulesPane(on,failures=()=>0){
         h.Text({bold:true,children:ctx.projectRoot.split('/').filter(Boolean).at(-1) || '/'}),
         h.Box({key:'panel-status',flexDirection:'row',alignItems:'center',gap:1,children:[
           h.Text({dimColor:true,children:!masterIsEnabled()?t('settings.disabledGlobally'):settings?t('panel.modeStatus',{mode:t('pane.modeLabel.'+settings.mode)}):t('pane.unavailable')}),
-          iconButton(h,'refresh-rules','↻',()=>refreshPane($,ctx,state,failures)),
+          iconButton(h,'refresh-rules','↻',()=>refreshPane($,ctx,state)),
         ]}),
       ]}),
       ...(settings && !state.confirm && !state.editor && (showScope || e.surface==='desktop')?[h.Box({flexDirection:'row',alignItems:'center',flexWrap:'wrap',gap:1,children:[
         ...(showScope?[h.Select({key:'panel-scope',label:t('panel.scopeLabel'),value:state.scope,options:['thread','project'].map(value=>({value,label:t('panel.scope.'+value)})),
           onSelect:value=>{if(!state.pending && !state.autoRun)change($,state,{scope:value,data:null,pages:{},scoreScope:'project',historySession:null,detail:null,message:'',autoResult:null,translationMessage:null});}})]:[]),
         ...(e.surface==='desktop'?[h.Button({key:'pin-project',label:t(settings.panelPinned?'panel.unpin':'panel.pin'),plain:true,
-          onPress:()=>mutate($,ctx,latest=>({...latest,panelPinned:!latest.panelPinned}))})]:[]),
+          onPress:()=>mutate($,ctx,latest=>({...latest,panelPinned:!settings.panelPinned}))})]:[]),
       ]})]:[]),
       h.Box({key:'pane-menu',flexDirection:'row',alignItems:'center',gap:1,flexWrap:'wrap',children:Object.entries(MENU_ICONS).map(([tab,[glyph,shape]])=>{
         const label=t('pane.tab.'+tab),selected=state.tab===tab;

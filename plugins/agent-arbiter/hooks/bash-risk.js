@@ -211,7 +211,13 @@ const SHELL_CONTROL = new Set(['exit', 'exec', 'return', 'eval', 'source', '.', 
 export function andChain(command) {
   const { tokens, unknown } = lex(command.trim());
   if (unknown || tokens.some(token => token.type === 'word' && !token.literal)) return null;
-  const segments = split(tokens);
+  // The shell reads on past the line breaks that follow &&.
+  let open = false;
+  const segments = split(tokens.filter(({ type, value }) => {
+    if (open && type === 'separator' && value === '\n') return false;
+    open = type === 'separator' && value === '&&';
+    return true;
+  }));
   const certain = segments.every(({ words, end }, index) => {
     const first = words.find(word => !assignment(word));
     return end === (index === segments.length - 1 ? '\n' : '&&') &&

@@ -32,9 +32,11 @@ export const ACTIONS = Object.freeze([...BUILTINS.map(rule => rule.action), 'fil
 export const EFFECTS = Object.freeze(['ask', 'deny', 'jail']);
 const MAX_RULES = 100;
 const MAX_BYTES = 128 * 1024;
-const DISPLAY_SWITCHES = ['effects', 'foldAgentStrips', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'checkUpdates', 'autoTranslate',
+const DISPLAY_SWITCHES = ['effects', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'autoTranslate',
   // autoRules: save a confirmed project rule without waiting for the person to review its batch.
-  'autoRules'];
+  // autoReviews: a model settles what the judge raises; on unless the person turned it off.
+  'autoRules', 'autoReviews'];
+export const autoReviews = settings => settings?.autoReviews !== false;
 
 function settingsPath(ctx) {
   if (!ctx || typeof ctx.archiveRoot !== 'string' || !ctx.archiveRoot.startsWith('/') || ctx.archiveRoot.includes('\0') ||
@@ -135,7 +137,9 @@ export async function loadProjectSettings($, ctx) {
   if (!await $.fs.exists(path)) return validate({});
   // Read each time: changes made by another session must take effect immediately,
   // even when the file's size and filesystem timestamp have not changed.
-  const text = await $.fs.read(path);
+  let text;
+  try { text = await $.fs.read(path); }
+  catch (error) { if (await $.fs.exists(path)) throw error; return validate({}); } // Deleted since.
   if (typeof text !== 'string' || text.length > MAX_BYTES) throw Object.assign(new Error('Project preferences exceed size limit'),{code:'ARBITER_INVALID_PREFERENCES'});
   try{return validate(JSON.parse(text));}
   catch(error){error.code='ARBITER_INVALID_PREFERENCES';throw error;}
@@ -145,30 +149,79 @@ export async function saveProjectSettings($, ctx, settings) {
   const path = settingsPath(ctx), value = validate(settings);
   const text = JSON.stringify(value, null, 2) + '\n';
   if (text.length > MAX_BYTES) throw new Error('Project preferences exceed size limit');
+  await replaceFile($, ctx, path, text);
+  return value;
+}
+
+async function replaceFile($, ctx, path, text) {
   const temporary = `${path}.${crypto.randomUUID()}.part`;
   try {
     await $.fs.write(temporary, text);
+    await ctx.held?.();
     const published = await $.process.run(['/bin/mv', '-f', temporary, path]);
     if (published.exitCode !== 0) throw new Error('Could not publish project preferences');
   } catch (error) {
     try { await $.process.run(['/bin/rm', '-f', temporary]); } catch { /* Preserve the publication failure. */ }
     throw error;
   }
-  return value;
+}
+
+// How the person wants the panel and the band to behave: one choice for every project of
+// this Claude profile. Version 1.7.12 and earlier kept it per project; a project's own value
+// applies until the shared file exists, and is ignored from then on.
+const SHARED_DISPLAY = ['effects', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'autoTranslate'];
+const displayPath = ctx => `${ctx.archiveRoot.replace(/\/+$/, '')}/display.json`;
+const displayOf = value => Object.fromEntries(SHARED_DISPLAY.map(key => [key, typeof value?.[key] === 'boolean' ? value[key] : undefined]));
+async function savedDisplay($, ctx) {
+  const path = displayPath(ctx);
+  if (!await $.fs.exists(path)) return null;
+  // A damaged file means the defaults: how things look never stops the plugin.
+  try { return displayOf(JSON.parse(await $.fs.read(path))); } catch { return displayOf(null); }
+}
+export async function withDisplaySettings($, ctx, settings) {
+  try { return { ...settings, ...await savedDisplay($, ctx) }; } catch { return settings; }
+}
+
+// Off by default, these were turned on where they were wanted; animations the other way round.
+async function projectDisplays($, ctx) {
+  const root = `${ctx.archiveRoot.replace(/\/+$/, '')}/projects`, found = {};
+  if (!await $.fs.exists(root)) return found;
+  for (const entry of await $.fs.list(root)) {
+    if (!/^[a-f0-9]{64}$/.test(entry.name)) continue;
+    let value;
+    try { value = displayOf(await loadProjectSettings($, { ...ctx, projectId: entry.name })); } catch { continue; }
+    for (const key of SHARED_DISPLAY) if (value[key] === (key !== 'effects')) found[key] = value[key];
+  }
+  return found;
+}
+async function editDisplay($, ctx, edit) {
+  return withProjectLock($, { ...ctx, projectId: 'arbiter-display' }, async locked => {
+    const saved = await savedDisplay($, ctx), next = edit(saved ?? await projectDisplays($, ctx), saved !== null);
+    if (next) await replaceFile($, locked, displayPath(ctx), JSON.stringify(displayOf(next), null, 2) + '\n');
+  });
+}
+export async function setDisplay($, ctx, key, value) {
+  await editDisplay($, ctx, latest => ({ ...latest, [key]: value }));
+}
+// Once per profile: what the person had chosen in any project becomes the shared choice.
+export async function shareDisplaySettings($, ctx) {
+  if (!await $.fs.exists(displayPath(ctx))) await editDisplay($, ctx, (latest, exists) => exists ? null : latest);
 }
 
 const LOCK_STALE_MS = 10000;
 const LOCK_TRIES = 60;
+const LOCK_STALE_LOOKS = 20;
 export const PROJECT_LOCK_BUSY = 'ARBITER_PROJECT_LOCK_BUSY';
+const lockBusy = () => Object.assign(new Error('Rules are being changed in another session; try again.'), { code: PROJECT_LOCK_BUSY });
 async function pause($, ms) {
   try { await $.clock.sleep(ms); } catch { /* Without a clock the next try follows at once. */ }
 }
 
 // Read, edit and write the preferences under a lock shared by every session, so
 // two sessions changing rules at once never lose either change. The lock is a
-// hard link, created only if absent; a lock older than ten seconds is abandoned.
+// hard link, created only if absent.
 async function editProjectSettings($, ctx, edit, recoverInvalid=false) {
-  return withProjectLock($, ctx, async () => {
+  return withProjectLock($, ctx, async ctx => {
     let latest;
     try{latest=await loadProjectSettings($,ctx);}
     catch(error){if(!recoverInvalid || error.code!=='ARBITER_INVALID_PREFERENCES')throw error;latest=validate({});}
@@ -177,25 +230,29 @@ async function editProjectSettings($, ctx, edit, recoverInvalid=false) {
 }
 
 // Run work under the project's lock: no other session changes its preferences,
-// or the project files Arbiter writes for the person, at the same time.
+// or the project files Arbiter writes for the person, at the same time. A holder can be stopped for
+// longer than its lock lasts, by a computer that sleeps for one, so a lock is taken over only when it
+// is old and stays unchanged while its holder had time to go on. A holder that lost its lock all the
+// same must not write any more: work gets the context with held, which throws then.
 export async function withProjectLock($, ctx, work) {
-  const path = settingsPath(ctx), lock = `${path}.lock`, mine = `${lock}.${crypto.randomUUID()}`;
-  await $.fs.write(mine, String(Date.now()));
+  const path = settingsPath(ctx), lock = `${path}.lock`, token = crypto.randomUUID(), mine = `${lock}.${token}`;
+  const holder = async () => { try { return await $.fs.read(lock); } catch { return null; } };
+  const free = async owner => { if (await holder() === owner) await $.process.run(['/bin/rm', '-f', lock]); };
+  const held = async () => { if (await holder() !== token) throw lockBusy(); await ctx.held?.(); };
+  await $.fs.write(mine, token);
   try {
-    for (let attempt = 0; ; attempt += 1) {
+    for (let attempt = 0, seen = null, looks = 0; ; attempt += 1) {
       if ((await $.process.run(['/bin/ln', mine, lock])).exitCode === 0) break;
-      if (attempt >= LOCK_TRIES) {
-        const error = new Error('Rules are being changed in another session; try again.');
-        error.code = PROJECT_LOCK_BUSY;
-        throw error;
-      }
-      let stale = false;
-      try { stale = Date.now() - (await $.fs.stat(lock)).mtimeMs > LOCK_STALE_MS; } catch { /* The owner may be releasing it. */ }
-      if (stale) { await $.process.run(['/bin/rm', '-f', lock]); continue; }
+      if (attempt >= LOCK_TRIES) throw lockBusy();
+      let old = null;
+      try { if (Date.now() - (await $.fs.stat(lock)).mtimeMs > LOCK_STALE_MS) old = await holder(); } catch { /* The owner may be releasing it. */ }
+      looks = old !== null && old === seen ? looks + 1 : 0;
+      seen = old;
+      if (looks >= LOCK_STALE_LOOKS) { await free(old); looks = 0; continue; }
       await pause($, 50);
     }
-    try { return await work(); }
-    finally { await $.process.run(['/bin/rm', '-f', lock]); }
+    try { return await work({ ...ctx, held }); }
+    finally { await free(token); }
   } finally { await $.process.run(['/bin/rm', '-f', mine]); }
 }
 
@@ -231,12 +288,13 @@ export function listRules(settings) {
     ...value.rules.map(rule => ({ ...rule, source: 'user', enabled: true }))];
 }
 
-// Flip one built-in rule, whichever list holds its switch.
-export function toggleBuiltin(settings, id) {
+// Switch one built-in rule on or off, whichever list holds its switch.
+export function switchBuiltin(settings, id, on) {
   const value = validate(settings), rule = BUILTINS.find(item => item.id === id);
   if (!rule) throw new Error('Unknown built-in rule');
   const list = rule.optional ? 'enabledRules' : 'disabledRules';
-  return { ...value, [list]: value[list].includes(id) ? value[list].filter(item => item !== id) : [...value[list], id] };
+  const others = value[list].filter(item => item !== id);
+  return { ...value, [list]: on === Boolean(rule.optional) ? [...others, id] : others };
 }
 
 function matches(pattern, target) {

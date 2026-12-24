@@ -60,16 +60,38 @@ test('the judge recognises a check inside a compound or container command', () =
 });
 
 test('a check in a line joined by && passed when the whole line succeeded', () => {
-  const { chainedCheck } = history;
-  for (const [command, kind] of [['cd /repo && npm test', 'test'], ['cd /repo && npm test 2>&1', 'test'], ['npm run lint && npm test > out.log', 'test'],
-    ['npm test && claude plugin validate .', 'test'], ['claude plugin test plugins/a && git status', 'test'], ['git status && claude plugin validate .', 'lint'],
-    ['A=1 npm test 2>&1\n', 'test']])
-    assert.equal(chainedCheck(command), kind, command);
+  const { chainedChecks } = history;
+  for (const [command, ...kinds] of [['cd /repo && npm test', 'test'], ['cd /repo && npm test 2>&1', 'test'], ['npm run lint && npm test > out.log', 'lint', 'test'],
+    ['npm test && claude plugin validate .', 'test', 'lint'], ['npm test && claude plugin test plugins/a', 'test'], ['npm test && npm run lint -- --help', 'test'],
+    ['claude plugin test plugins/a && git status', 'test'], ['git status && claude plugin validate .', 'lint'], ['A=1 npm test 2>&1\n', 'test'],
+    ['npm test &&\nnpm run lint', 'test', 'lint'], ['npm test && # then\n\n  npm run lint', 'test', 'lint']])
+    assert.deepEqual(chainedChecks(command), kinds, command);
   for (const command of ['npm test | tail -5', 'npm test; echo done', 'npm test || true', 'npm test &', 'npm test & true && true', '! npm test && true', '(npm test) && true',
     'if npm test; then true; fi', 'exit 0 && npm test', 'exec true && npm test', 'command exit 0 && npm test', 'hash -p /bin/true npm && npm test', 'set -n && npm test', '"$X" && npm test', 'eval "exit 0" && npm test', 'npm test --help && true',
     'grep "a && npm test" notes.txt && true', "echo 'x' && echo npm test", 'cat <<EOF && true\nnpm test\nEOF', 'true\nnpm test', 'npm(){ :; } && npm test', '', undefined])
-    assert.equal(chainedCheck(command), null, command);
-  assert.equal(chainedCheck('cd app && npm test "$TEST_FLAGS"'), null, 'unresolved arguments can change what the test command does');
+    assert.deepEqual(chainedChecks(command), [], command);
+  assert.deepEqual(chainedChecks('cd app && npm test "$TEST_FLAGS"'), [], 'unresolved arguments can change what the test command does');
+});
+
+test('the counts a test runner printed are read from what is left of its output', () => {
+  const read = (stdout, more = {}) => history.testCounts({ result: { stdout, stderr: '', interrupted: false, ...more } });
+  for (const [output, ...runs] of [
+    ['ℹ tests 516\nℹ pass 516\nℹ fail 0\nℹ cancelled 0', [516, 0]], ['# pass 5\n# fail 1\n# cancelled 2', [5, 3]], [' 54 pass\n 0 fail\nRan 54 tests across 10 files.', [54, 0]],
+    ['  Tests:    2 failed, 1 skipped, 7 passed (181 assertions)', [7, 2]], ['\x1b[90mTests:\x1b[39m    \x1b[32;1m12 passed\x1b[39m (133 assertions)\r', [12, 0]],
+    [' Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 6 passed (7)', [6, 1]], ['Tests:       1 failed, 5 passed, 6 total', [5, 1]],
+    ['===== 1 failed, 5 passed, 2 warnings in 0.12s =====', [5, 1]], ['5 passed in 65.32s (0:01:05)', [5, 0]], ['3 errors in 0.10s', [0, 3]],
+    ['test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured', [5, 2]], ['OK (5 tests, 10 assertions)', [5, 0]],
+    ['Tests: 9, Assertions: 10, Errors: 1, Failures: 2, Skipped: 1.', [5, 3]], ['ℹ pass 3\nℹ fail 0\nTests:  4 passed (9 assertions)', [3, 0], [4, 0]],
+    // Only what is shown: a filter can leave one number, or put them out of order.
+    ['ℹ fail 0', [null, 0]], ['ℹ pass 7', [7, null]], ['ℹ fail 2\nℹ pass 512', [null, 2], [512, null]],
+  ]) assert.deepEqual(read(output), runs, output);
+  for (const output of ['', 'ok', 'Tests: none', 'Tests: 3 skipped', 'all 5 tests passed', '- pass 5 arguments', 'Run 5 passed in review', 'x'.repeat(400) + '\n']) assert.deepEqual(read(output), [], output);
+  assert.deepEqual(history.testCounts({ isError: true, result: 'Exit code 1\nTests:  1 failed, 2 passed (3)' }), [[2, 1]]);
+  assert.deepEqual(history.testCounts({ isError: true, text: 'Exit code 1\n# pass 2\n# fail 1' }), [[2, 1]]);
+  assert.deepEqual(history.testCounts({ deny: 'no' }), []);
+  assert.equal(read('# pass 1\n# fail 0\n'.repeat(50)).length, 8);
+  assert.equal(history.countsText([[516, 0], [null, 2], [3, null]]), '516 passed, 0 failed; 2 failed; 3 passed');
+  for (const damaged of [undefined, [], [[null, null]], [['5', 0]], [[-1, 0]], [[1]], 'text']) assert.equal(history.countsText(damaged), '');
 });
 
 test('a failed check is only resolved by a reported pass of the same check', async () => {

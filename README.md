@@ -36,15 +36,15 @@ Requires Claude Code 2.1.325 or later, on macOS or Linux.
 ## Features
 
 - **Gate.** Asks before force pushes, hard resets, recursive removals, database resets, dependency changes and writes outside the project, including commands wrapped in Docker, Sail, `bash -c` or `ssh`.
-- **Rules.** Switch built-in rules on or off and add your own by path or command pattern. A rule can ask, deny, or deny and detain.
-- **Discipline.** A warning for the main agent; a fine, then detention, for a subagent. A detained agent type restarts on another model.
-- **Scores and lessons.** Compare main agent turns and subagent runs by model, time, token usage and rule history. Arbiter groups eligible findings into rule proposals by turn. Review the batch from the Inbox and choose project memory, the global Claude profile, or Skip for each rule. To skip that step for project rules, turn on **Save confirmed Project rules automatically** in Settings; it is off by default. It saves a rule once its finding is confirmed, by you or by Auto review, and it recurred often enough. The rule is listed as automatic with a Remove button. Global rules, rules you skipped or removed, and projects with `ARBITER.md` in the repository still wait for you. Repeated findings link to the same rule. A manually confirmed repeat costs 5 additional trust points when Arbiter recorded the matching revision in that turn's context. Withdrawing the finding removes the surcharge.
-- **ARBITER.md.** Project rules live in the project's Claude memory. Global rules live in your Claude configuration directory and load through a reference in its `CLAUDE.md`. **Export ARBITER.md** copies the private project file byte for byte to the repo and adds a reference in `AGENTS.md` or `CLAUDE.md`. The repo copy takes priority once present. Export refuses to replace a repo copy that has diverged, and new project rules are appended without replacing your edits. Arbiter passes on a line it did not write, such as one that came with a cloned repo or that you added by hand, only after you accept it in the Inbox. If a `CLAUDE.md` imports the file with `@`, Claude Code also loads it directly, without this check. Arbiter also asks before a write to these files that it recognizes.
-- **Judge.** Advisory reviews of main agent turns and subagent runs with recorded work evidence. A finding counts only when you confirm it. A criterion criticised only for evidence the record does not hold stays undetermined and is left out of the quality score.
+- **Rules.** Switch built-in rules on or off and add your own by path or command pattern. A rule can ask, block, or block and lock the agent.
+- **Discipline.** A warning for the main agent; a point penalty, then a lock, for a subagent. A locked agent type restarts on another model.
+- **Scores and lessons.** Compare main agent turns and subagent runs by model, time, token usage and rule history. Arbiter groups eligible findings into suggested rules by turn. Open **Agents → Suggested rules** when you want to review a group, and choose project memory, the global Claude profile, or Skip for each rule. To skip that step for project rules, turn on **Auto-save confirmed Project rules** in Settings; it is off by default. It saves a rule once its finding is confirmed and it recurred often enough. The rule is listed under **Auto-saved rules** with a **Remove rule** button. When you mark a confirmed finding as wrong and no other confirmed finding backs the rule, Arbiter removes it and stops teaching it. A rule you approved yourself is never removed this way. If a damaged record may have held such an answer, Arbiter keeps the rules and review lessons it could concern but puts them on hold, along with the trust points taken off for repeating a rule, until you confirm them again. An answer Arbiter gives on its own never ends a hold, and a suggested rule you may have skipped waits for you. The main agent is told when a review lesson it received no longer stands. Global rules, rules you skipped or removed, and projects with `ARBITER.md` in the repository still need your choice. Repeated findings link to the same rule. A manually confirmed repeat costs 5 additional trust points when Arbiter recorded the matching revision in that turn's context. Undoing the confirmation removes the surcharge.
+- **ARBITER.md.** Project rules live in the project's Claude memory. Global rules live in your Claude configuration directory and load through a reference in its `CLAUDE.md`. **Export ARBITER.md to repo** copies the private project file byte for byte to the repo and adds a reference in `AGENTS.md` or `CLAUDE.md`. The repo copy takes priority once present. Export refuses to replace a repo copy that has diverged, and new project rules are appended without replacing your edits. Arbiter passes on a line it did not write, such as one that came with a cloned repo or that you added by hand, only after you accept it in the Inbox. If a `CLAUDE.md` imports the file with `@`, Claude Code also loads it directly, without this check. Arbiter also asks before a write to these files that it recognizes.
+- **Judge.** Advisory reviews of main agent turns and subagent runs with recorded work evidence. A finding counts only once it is confirmed. By default Arbiter settles findings on its own: the judge model checks each one against the files and checks its review names. A correct finding is taught to later agents, a wrong one withdraws its review, and one it cannot settle is only noted. Nothing waits for you, and **Details** lets you change any result. This costs one short model call per finding that needs an answer, at most ten in a row, and sessions open at the same time share the work without paying twice. A finding is checked only in the worktree it came from, against files that have not changed since; one that cannot be checked expires after 14 days with no effect. Turn off **Auto-check findings** in Settings to answer them yourself in the Inbox. A criterion criticised only for evidence the record does not hold stays undetermined and is left out of the quality score.
 - **Band and notes.** The [progress band](#progress-band) above the prompt shows items waiting for you and work in progress. **Open** takes you to the relevant panel, and a toast says when something new arrives. Under each tool call Arbiter stopped to check, a short note names the rule and its outcome. The desktop app's right-click menu opens the panel too.
-- **Role icons.** Each agent role has a pixel icon that idles with a small bob and blink, held still when your system asks for reduced motion; a detained agent stands behind bars. Scores, quality and clean runs are drawn as bars against their known totals.
-- **Session activity.** Open the agent strip to see a subagent's current tool and elapsed time. Inbox shows open questions and approval dialogs the plugin observes. Agents → Session History shows reported token usage, prompt wait time, context for the current session, and failed or unconfirmed checks. A successful retry of the same check closes a recorded failure.
-- **Checklist.** The plugin observes native task calls where available. The main agent can also declare and update tasks through the session progress tool. Session History keeps the list so work can resume later.
+- **Role icons.** Each agent role has a pixel icon that idles with a small bob and blink, held still when your system asks for reduced motion; a locked agent stands behind bars. Scores, quality and clean runs are drawn as bars against their known totals.
+- **Session activity.** Open the agent strip to see a subagent's current tool and elapsed time. Inbox shows open questions and approval dialogs the plugin observes. **Agents → Session history** draws the agents a session sent, in a new tree each time the main agent changes model, and shows reported token usage, prompt wait time, context for the current session, and failed or unconfirmed checks. A successful retry of the same check closes a recorded failure.
+- **Session tasks.** The plugin observes native task calls where available. The main agent can also declare and update tasks through the session progress tool. Session history keeps the list so work can resume later.
 
 ## Usage
 
@@ -52,31 +52,31 @@ Open **`/arbiter`** to see the Inbox.
 
 | Tab | What you can do |
 |---|---|
-| **Inbox** | Review findings and suggested exemplars, or open a detained agent’s docket |
-| **Settings** | Global enable/language, project mode, judge, lessons, comparison group, ledger status and maintenance |
-| **Rules** | Switch system rules on/off; create, edit and delete custom rules; search and filter |
-| **Violations** | Filter and inspect violations; release one or all with a reason and confirmation |
-| **Agents** | Project/all-project scores, project role overrides, lessons/shared library, and judge decisions |
+| **Inbox** | Open questions and locked agents, plus the judge's findings when you chose to answer them yourself |
+| **Settings** | **Project:** mode, judge, rules, lessons and session tasks. **Global:** enable, language, display and sounds, the same in every project. **System:** version, updates and Arbiter's data |
+| **Safety rules** | Switch built-in rules on/off; create, edit and delete custom rules; search and filter |
+| **Violations** | Filter and inspect violations; clear one or all with a reason and confirmation |
+| **Agents** | Project/all-project scores, project role overrides, suggested rules, lessons and the Global library, run reviews and session history |
 
-Use **This thread** or **This project** to filter activity. On Claude Desktop, **Pin: open this panel in new sessions** opens Arbiter when a thread in that project connects. The status beside the refresh button shows the project's mode, such as **Mode: Enforce**. Closing the pane dismisses it for the current session.
+Use **This session** or **Project** to filter activity. On Claude Desktop, **Auto-open in new sessions** opens Arbiter when a session in that project connects. The status beside the refresh button shows the project's mode, such as **Mode: Enforce**. Closing the pane dismisses it for the current session.
 
-Global enable and language apply across projects on this computer. Mode, rules, judge, lessons and roles are saved per project. The pane shows when a global disable makes a project's rules inactive.
+Global options (enable, language, display and sounds) apply to every project on this computer. Display choices made in a project with version 1.7.12 or earlier become the shared ones. Mode, rules, judge, lessons, session tasks and roles are saved per project. The pane shows when a global disable makes a project's rules inactive.
 
 Maintenance actions explain their scope and ask for confirmation. Deleting data also opens an approval dialog. Resetting rules keeps judge, lesson and role preferences, along with violation history.
 
-Existing commands still work as optional shortcuts. `/arbiter rules` opens Rules directly; `/arbiter off` is the emergency switch. Use `/arbiter help commands` for the command list and `/arbiter help advanced` for the experimental hardened runtime.
+Existing commands still work as optional shortcuts. `/arbiter rules` opens Safety rules directly; `/arbiter off` is the emergency switch. Use `/arbiter help commands` for the command list and `/arbiter help advanced` for the experimental hardened runtime.
 
 ### Progress band
 
-The band above the prompt helps you see whether Claude needs a decision from you or work is still running. In the compact view, an open review takes priority over a running subagent. Once you decide the review, the subagent takes over. If it finishes while the checklist still has open tasks, the checklist takes over. Recent completions can appear when there is no active work.
+The band above the prompt helps you see whether Claude needs a decision from you or work is still running. In the compact view, an open review takes priority over a running subagent. Once you decide the review, the subagent takes over. If it finishes while the session still has open tasks, the task list takes over. Recent completions can appear when there is no active work.
 
 Select **≡** when several rows are available to see the expanded list, including judge usage. On Claude Desktop, Arbiter's progress bars start and end at the same columns. Narrow the window far enough and the band switches to counts beside the labels. When a bar reaches 100%, the fill reaches both right corners. An active progress mod can display its own band alongside Arbiter's with a separate layout.
 
-To show a checklist, open `/arbiter` and enable **Session checklist** under **Settings → Session display** for the current project. Select its band row to see the tasks and their status. Select **↗** from the checklist to open the full list in **Agents → Session History**. If you enable **Hide finished checklist after 30 seconds**, the row disappears from the band after that delay. The full list remains available in Session History after you resume.
+To show the task list, open `/arbiter` and enable **Session tasks** under **Settings → Project** for the current project. Select its band row to see the tasks and their status. Select **↗** from the list to open it in full in **Agents → Session history**. If you enable **Hide finished task list after 30 seconds** under **Settings → Global**, the row disappears from the band after that delay. The full list remains available in Session history after you resume.
 
 ## Built-in rules
 
-Every project starts with one standard set that fits any language. Each rule asks before the action runs unless noted. Switch any of them off, or add project-specific rules (a path, a command pattern, a stricter effect) in **Rules**.
+Every project starts with one standard set that fits any language. Each rule asks before the action runs unless noted. Switch any of them off, or add project-specific rules (a path, a command pattern, a stricter effect) in **Safety rules**.
 
 | Rule | Covers, for example |
 |---|---|
@@ -98,7 +98,7 @@ Every project starts with one standard set that fits any language. Each rule ask
 ### Fewer questions
 
 - **Removals.** Arbiter asks about recursive deletions outside named scratch and build locations. A folder that received files moved by the same command still asks, and so does a path Arbiter cannot read from the command. Git discard actions always follow the configured rule. Arbiter does not run Git to decide whether a deletion is safe.
-- **Permission mode.** Claude Code's mode and project-supplied folder settings do not waive Arbiter approval for outside writes. To avoid repeat questions, grant the folder with `/add-dir`, `--add-dir` or your own user settings, or select **Always allow this folder** in Arbiter.
+- **Permission mode.** Claude Code's mode and project-supplied folder settings do not waive Arbiter approval for outside writes. To avoid repeat questions, grant the folder with `/add-dir`, `--add-dir` or your own user settings, or select **Always allow writing in** that folder **for this project** in Arbiter's question.
 - **Neighbouring projects.** "Always allow" on a file in a project beside this one covers that whole project, so you answer once.
 
 ## Update
@@ -112,17 +112,17 @@ claude plugin update agent-arbiter@agent-arbiter
 
 Start a new Claude Code session after updating. Existing project preferences and Arbiter data are kept.
 
-Settings shows the loaded version and an Update button. Enable the update check to compare an official marketplace installation with the public manifest on GitHub. The check respects Claude Code's nonessential-traffic setting.
+Settings → System shows the loaded version, a button to check for a new one and an Update button. The check compares an official marketplace installation with the public manifest on GitHub, only when you press it. It respects Claude Code's nonessential-traffic setting.
 
 ## Data and privacy
 
-Data stays on your machine in `~/.claude/plugins/data/agent-arbiter/`. Prompts, code and tool output are not stored. Routine records are removed after 30 days.
+Data stays on your machine in `~/.claude/plugins/data/agent-arbiter/`. Prompts, code and tool output are not stored, apart from the pass and fail counts a test runner prints. Routine records are removed after 30 days.
 
 Session progress records use timings, verification categories and fingerprints, and short redacted checklist labels. History reports when older measurements are incomplete.
 
-The judge sends the brief, the final report and up to three written files to the model through your own session, with secrets masked. For a main-agent turn the brief is the prompt you typed for that turn. It runs at most 20 times a day per project, of which main-agent turns may use at most 10, and can be switched off with `/arbiter judge off`.
+The judge sends the brief, the final report and up to three files the turn wrote to the model through your own session, with secrets masked. The files are read as the turn ends; one that another agent has written since is left out. For a main-agent turn the brief is the prompt you typed for that turn. It runs at most 20 times a day per project, of which main-agent turns may use at most 10, and can be switched off with `/arbiter judge off`. Settling a finding sends the finding, the files its review names, if unchanged since that turn, and the outcome of its checks the same way.
 
-Uninstalling the plugin keeps this data. Run `/arbiter purge all` first to remove it.
+Uninstalling the plugin keeps this data. Run `/arbiter purge all` first to remove it. `/arbiter purge` deletes the data of the current project only, including damaged records set aside and the records of the experimental hardened mode, and a review or a turn still running then is not saved. Lessons shared with every project stay. If one of Arbiter's own folders is a symbolic link, nothing is deleted: the command names the link, so you can remove it first.
 
 ## Limits
 

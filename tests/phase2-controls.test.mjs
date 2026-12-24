@@ -96,3 +96,35 @@ test('consent arriving after grant expiry cannot create or report an active gran
   assert.deepEqual(JSON.parse((await command('grants')).text).grants,[]);
  } finally {Date.now=originalNow;}
 });
+for(const [language,deny,allow,other,everyone] of [['en','Deny','Allow','Cho phép','all agents in scope'],['vi','Từ chối','Cho phép','Allow','mọi agent trong phạm vi']])
+test(`the grant dialog in ${language}: only the allow button it shows creates a grant`,async t=>{
+ const {setLanguage}=await import('../plugins/agent-arbiter/hooks/i18n.js');t.after(()=>setLanguage('en'));
+ const {$,root,command}=await world(t),expiresAt=Date.now()+3600000;let seen;
+ setLanguage(language);
+ const answered=async answer=>{$.ui.ask=async(question,options)=>{seen={question,options};return answer();};
+  return JSON.parse((await command('request '+JSON.stringify({...grant,expiresAt}))).text).granted;};
+ for(const answer of [deny,'',null,undefined,other,allow+' '])assert.equal(await answered(()=>answer),false,String(answer));
+ assert.equal(await answered(()=>{throw new Error('dismissed');}),false,'dismissed');
+ assert.deepEqual(JSON.parse((await command('grants')).text).grants,[]);
+ assert.equal(await answered(()=>allow),true);
+ assert.deepEqual(seen.options,[deny,allow]);
+ for(const part of ['git.commit','main','local',root,'session:s',everyone,new Date(expiresAt).toISOString()])assert.ok(seen.question.includes(part),part+' in '+seen.question);
+ assert.doesNotMatch(seen.question,/[{}]|undefined/);
+ assert.equal(JSON.parse((await command('grants')).text).grants.length,1);
+});
+test('replies of the hardened commands follow the chosen language and keep their command words',async t=>{
+ const {setLanguage}=await import('../plugins/agent-arbiter/hooks/i18n.js');t.after(()=>setLanguage('en'));
+ const {command}=await world(t),id='a'.repeat(64);
+ const said={};
+ for(const language of ['en','vi']){
+  setLanguage(language);
+  said[language]=[];
+  for(const [args,origin] of [['help commands'],['help advanced'],['purge nothing'],['runtime nothing'],['evidence x'],['revoke x'],['record x'],['appeal x'],['appeal '+id],
+   ['verdict {}'],['verdict {}','sdk'],['pardon '+id,'sdk'],['grant {}'],['grant nonsense'],['mode hardened {}']])said[language].push((await command(args,origin)).text);
+ }
+ assert.match(said.en[0],/^Usage: \/arbiter rules \| status/);assert.match(said.vi[0],/^Cách dùng: \/arbiter rules \| status/);
+ assert.match(said.en[4],/^Expected exact event ID/);assert.match(said.vi[4],/^Cần nhập đúng mã sự kiện/);
+ said.en.forEach((text,index)=>{assert.notEqual(text,said.vi[index]);assert.doesNotMatch(text+said.vi[index],/^(?:cmd|case)\.|\{\w+\}|undefined/);});
+ const keywords=text=>text.replace(/<[^>]*>|\[(?:reason|lý-do)\]|^[^/]*/g,'');
+ for(const index of [0,1])assert.equal(keywords(said.en[index]),keywords(said.vi[index]));
+});

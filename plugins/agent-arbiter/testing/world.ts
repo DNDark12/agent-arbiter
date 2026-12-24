@@ -36,7 +36,7 @@ export function world(on: On, failWrites: boolean | ((text: string) => boolean) 
     }
     return { value: [...entries.values()] }
   })
-  on('fs.stat', (_$, e) => ({ value: { kind: files.has(e.path) ? 'file' : 'dir', size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }))
+  on('fs.stat', (_$, e) => ({ value: { kind: files.has(e.path) ? 'file' : 'dir', size: files.get(e.path)?.length ?? 0, mtimeMs: 0, isLink: false, realPath: e.path } }))
   on('process.run', (_$, e) => {
     let exitCode = 0
     let stdout = ''

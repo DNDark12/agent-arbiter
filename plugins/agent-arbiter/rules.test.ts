@@ -13,7 +13,7 @@ for(const surface of ['terminal','desktop'] as const){
   if(surface==='desktop'){
    const icons=(await ui.findAll({type:'Svg'})).filter(({props})=>props.alt==='')
    expect(icons.map(({props})=>[props.width,props.height])).toEqual(Array(5).fill([14,14]))
-   expect((await ui.find({key:'tab-rules'}))?.props).toMatchObject({label:'Rules',variant:'primary'})
+   expect((await ui.find({key:'tab-rules'}))?.props).toMatchObject({label:'Safety rules',variant:'primary'})
   }else{
    expect((await ui.find({key:'tab-rules'}))?.text).toContain('⚖')
    expect((await ui.find({key:'tab-rules'}))?.props.label).toContain('⚖')
@@ -59,7 +59,7 @@ for(const surface of ['terminal','desktop'] as const){
 test('pane exposes persistence failures and preserves unsaved editor input',async($,on)=>{
  world(on,true);const ui=await mount($,'desktop');await ui.press({key:'tab-rules'});await ui.press({key:'new-rule'})
  await ui.input({key:'rule-target',text:'private/**'});await ui.press({key:'add-rule'})
- expect((await ui.find({text:'Could not save',exact:false}))?.text).toContain('Could not save')
+ expect((await ui.find({text:'Not done',exact:false}))?.text).toContain('Not done')
  expect(await ui.find({key:'rule-target'})).toBeDefined();await ui.unmount()
 })
 test('opening pane with corrupt preferences can recover without a prior cached context',async($,on)=>{

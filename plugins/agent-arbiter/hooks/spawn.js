@@ -1,7 +1,7 @@
 import {currentEnforcement} from './controls.js';
 import {runtimeReady} from './runtime.js';
 import {readProject} from './events.js';
-import {canonical,digest,publish,replay} from './ledger.js';
+import {canonical,digest,publish,replay,storeKept} from './ledger.js';
 import {reduceCases} from './cases.js';
 import {actorSentence,handoverProof,replacementModel} from './prison.js';
 import {disciplineSpawn} from './discipline.js';
@@ -112,15 +112,15 @@ export async function enforceSpawn($,ctx,input,identity) {
    return block('fork and workflow execution cannot establish a safe replacement writer.');
   }
   const read=await readProject($,ctx);
-  if(read.invalid.length || replay(read.events).conflicts.length)return block('authenticated evidence integrity unavailable.');
+  if(read.invalid.length || replay(read.events).conflicts.length)return block('authenticated event-log integrity unavailable.');
   const cases=reduceCases(read.events,ctx.projectId);
   if(cases.conflicts.length)return block('case integrity requires review before spawning.');
   if(input.parentAgentId && actorSentence(read.events,ctx,input.parentAgentId).held) {
-   return block('detained parent cannot spawn or resume an agent.');
+   return block('locked parent cannot spawn or resume an agent.');
   }
   if(input.resume!==undefined) {
    const target=object(input.resume) && text(input.resume.agentId)?actorSentence(read.events,ctx,input.resume.agentId):null;
-   if(!target?.known || target.held)return block('resume target is unknown or detained; its model cannot be rewritten.');
+   if(!target?.known || target.held)return block('resume target is unknown or locked; its model cannot be rewritten.');
   }
   const held=cases.cases.filter(record=>record.status==='active' && record.effects.restrictions.some(value=>HELD.has(value)));
   if(!held.length)return {input};
@@ -171,7 +171,7 @@ export async function enforceSpawn($,ctx,input,identity) {
     agentId:input.parentAgentId || null,kind:'replacement.reserved',occurredAt:Date.now(),
     data:{caseId,claimId:reservationClaim}};
    let result;
-   try {result=await publish($,`${ctx.dataRoot}/reservations/${ctx.projectId}`,event,ctx.signer);}
+   try {result=await publish($,`${ctx.dataRoot}/reservations/${ctx.projectId}`,event,ctx.signer,()=>storeKept($,ctx));}
    catch {return block('replacement reservation unconfirmed; any acquired slots remain held for human review. No automatic reclaim is available.');}
    if(result!=='published')return block('replacement slot already reserved; launch must wait for human review. Failed starts and partial claims are not automatically reclaimed.');
    reservationIds.push(id);

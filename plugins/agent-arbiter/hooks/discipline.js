@@ -10,7 +10,7 @@
 // the project on that model for JAIL_TERM_MS: starting it again runs another
 // model. The person releases a violation from /arbiter rules or /arbiter release.
 import {resolvedModelId} from './citizens.js';
-import { t } from './i18n.js';
+import { localTime, ruleNames, t } from './i18n.js';
 import { canonical, digest } from './ledger.js';
 import { emit, readProject, readProjectShared, invalidateProjectScan } from './events.js';
 
@@ -222,8 +222,8 @@ export function handbackNote(state, ctx, agentId) {
   if (!run.strikes) return null;
   const rules = [...new Set(run.violations.flatMap(record => record.ruleIds))].join(', ');
   return `\n[Agent Arbiter: this agent broke project rules (${rules}). ` + (run.detained ?
-    'It is detained and was stopped; starting this agent type again runs a different model. ' : 'It was fined. ') +
-    'The person can review or release it in /arbiter rules.]';
+    'It is locked and was stopped; starting this agent type again runs a different model. ' : 'It received a point penalty. ') +
+    'The person can review it or clear the penalty in /arbiter rules.]';
 }
 
 // Decide what a spawn becomes. { input } passes, possibly on another model;
@@ -234,12 +234,12 @@ export async function disciplineSpawn($, ctx, input, identity) {
   if(input.parentAgentId && replacementHeld(state,ctx,input.parentAgentId))return {deny:'Agent Arbiter: rejected replacement cannot spawn agents.'};
   if(input.resume?.agentId && replacementHeld(state,ctx,input.resume.agentId))return {deny:'Agent Arbiter: rejected replacement cannot resume.'};
   if (input.parentAgentId && runRecord(state, ctx.sessionId, input.parentAgentId).detained) {
-    return { deny: 'Agent Arbiter: a detained agent cannot start or resume agents.' };
+    return { deny: 'Agent Arbiter: a locked agent cannot start or resume agents.' };
   }
   const resumed = input.resume?.agentId;
   if (resumed) {
     return runRecord(state, ctx.sessionId, resumed).detained ?
-      { deny: 'Agent Arbiter: that agent is detained and cannot be resumed. Start a new agent, or the person can release it in /arbiter rules.' } : { input };
+      { deny: 'Agent Arbiter: that agent is locked and cannot be resumed. Start a new agent, or the person can clear the penalty in /arbiter rules.' } : { input };
   }
   const summary = citizenSummary(identity);
   const held = summary ? jailed(state, summary.definition) : [];
@@ -249,11 +249,11 @@ export async function disciplineSpawn($, ctx, input, identity) {
   if (choice.keep) return { input, replacement };
   const rules = [...new Set(held.flatMap(record => record.ruleIds))].join(', ');
   if (!choice.model) {
-    return { deny: `Agent Arbiter: every model of agent type "${summary.name}" is detained in this project (rules: ${rules}). The person can release one in /arbiter rules.` };
+    return { deny: `Agent Arbiter: every model of agent type "${summary.name}" is locked in this project (rules: ${rules}). The person can clear a penalty in /arbiter rules.` };
   }
   const models = [...new Set(held.map(record => record.citizen.model || 'an unknown model'))].join(', ');
-  const note = `Agent Arbiter: agent type "${summary.name}" on ${models} is detained in this project for breaking: ${rules}. This run was started on ${choice.model} instead. The person can review or release it in /arbiter rules.`;
-  const prompt = typeof input.prompt === 'string' ? `${input.prompt}\n\n[Agent Arbiter notice: an earlier "${summary.name}" agent was detained for breaking these project rules: ${rules}. Do not attempt those actions; if the task seems to need one, stop and report to the lead.]` : input.prompt;
+  const note = `Agent Arbiter: agent type "${summary.name}" on ${models} is locked in this project for breaking: ${rules}. This run was started on ${choice.model} instead. The person can review it or clear the penalty in /arbiter rules.`;
+  const prompt = typeof input.prompt === 'string' ? `${input.prompt}\n\n[Agent Arbiter notice: an earlier "${summary.name}" agent was locked for breaking these project rules: ${rules}. Do not attempt those actions; if the task seems to need one, stop and report to the lead.]` : input.prompt;
   if (typeof input.tool_use_id === 'string') spawnNotes.set(input.tool_use_id, note);
   return { input: { ...input, model: choice.model, prompt },
     replacement, note };
@@ -269,7 +269,7 @@ export function takeSpawnNote(toolUseId) {
 export function docket(state, limit = 50) {
   return [...state.violations].sort((left, right) => right.at - left.at).slice(0, limit).map(record => ({
     id: record.id, at: record.at, who: record.citizen ? `${record.citizen.name}${record.citizen.model ? `@${record.citizen.model}` : ''}` :
-      record.agentId ? 'agent' : 'main', sanction: record.sanction, reason: record.reason,
+      record.agentId ? 'agent' : t('actor.main'), sanction: record.sanction, reason: record.reason,
     ruleIds: record.ruleIds, points: record.points, status: record.status, releaseReason: record.releaseReason ?? null,
     agentId: record.agentId ?? null, citizenName: record.citizen?.name ?? null }));
 }
@@ -282,7 +282,7 @@ export function replacementAllowed(policy,actual){
 }
 export function rejectReplacement(ctx,agentId,toolUseId){
   if(typeof agentId==='string')rejectedRuns.add(runKey(ctx.sessionId,agentId));
-  if(typeof toolUseId==='string')spawnNotes.set(toolUseId,'Agent Arbiter: replacement rejected; actual model is missing, unresolved or still detained. The child is held and a stop was requested. Start a new agent on a different model after checking /arbiter docket.');
+  if(typeof toolUseId==='string')spawnNotes.set(toolUseId,'Agent Arbiter: replacement rejected; actual model is missing, unresolved or still locked. The child is held and a stop was requested. Start a new agent on a different model after checking /arbiter docket.');
 }
 export function replacementHeld(state,ctx,agentId){return rejectedRuns.has(runKey(ctx.sessionId,agentId)) || state.rejected?.has(runKey(ctx.sessionId,agentId)) || false;}
 
@@ -295,12 +295,11 @@ export function endReplacement(ctx,attempt){
 }
 export function replacementPending(ctx){return !!pendingReplacements.get(pendingKey(ctx))?.size;}
 
-export function docketText(state, limit = 30) {
+export function docketText(state, rules = [], limit = 30) {
   const records = docket(state, limit);
   if (!records.length) return t('cmd.docketNone');
-  const rule = id => id.startsWith('user:') ? id : t(`rule.${id}`);
   return [t('cmd.docketHead'), ...records.map(record => t('cmd.docketLine', { id: record.id.slice(0, 12),
-    when: new Date(record.at).toISOString().slice(0, 16).replace('T', ' '), who: record.who, sanction: t(`sanction.${record.sanction}`),
-    points: record.points, rules: record.ruleIds.map(rule).join(', '),
+    when: localTime(record.at), who: record.who, sanction: t(`sanction.${record.sanction}`),
+    points: record.points, rules: ruleNames(record.ruleIds, rules),
     status: record.status === 'released' && record.releaseReason ? t('cmd.releasedReason', { reason: record.releaseReason }) : t(`status.${record.status}`) }))].join('\n');
 }

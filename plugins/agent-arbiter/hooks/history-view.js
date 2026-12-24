@@ -16,7 +16,7 @@ export function runFacts(agent) {
     ...(agent.quality !== null ? [t('history.quality', { value: agent.quality })] : [])].filter(Boolean).join(' · ');
 }
 
-// agent: a run from sessionTimeline, or the main thread ({ main: true, model, turns, calls }).
+// agent: a run from sessionTimeline, or a period of the main thread ({ main: true, model, turns, calls }).
 export function timelineRow(h, surface, agent, { tree = null, hasChildren = false, onPress = null, size = 18, key, effects = true, columns = 80 } = {}) {
   const Svg = svgOf(h, surface), main = agent.main === true;
   const root = main || agent.missingParent === true, parents = tree?.ancestors.map(row => row.nextSibling) ?? [];

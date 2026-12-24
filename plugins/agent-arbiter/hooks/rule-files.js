@@ -15,12 +15,15 @@ const memoryIndex = ctx => `${ctx.archiveRoot}/rule-memory.json`;
 const globalFile = ctx => `${ctx.configRoot}/${RULE_FILE}`;
 const emptyCatalog = () => ({ rules: [] });
 export function withRuleLock($, ctx, apply) {
-  return withProjectLock($, { ...ctx, projectId: 'arbiter-global-rules' }, apply);
+  return withProjectLock($, { ...ctx, projectId: 'arbiter-global-rules' }, ({ held }) => apply({ ...ctx, held }));
 }
 
 async function inspectFile($, path) {
-  if (!await $.fs.exists(path)) return { path, text: '', version: 0, exists: false };
-  const info = await $.fs.stat(path, { resolve: true });
+  const missing = { path, text: '', version: 0, exists: false };
+  if (!await $.fs.exists(path)) return missing;
+  let info;
+  try { info = await $.fs.stat(path, { resolve: true }); }
+  catch (error) { if (await $.fs.exists(path)) throw error; return missing; } // Deleted since.
   if (info.kind !== 'file' || info.isLink || (info.realPath && info.realPath !== path)) {
     throw new Error(`Choose a regular file at ${path}.`);
   }
@@ -57,10 +60,11 @@ async function readJson($, path, fallback) {
   return file.exists ? JSON.parse(file.text) : fallback;
 }
 
-async function saveJson($, path, value) {
+async function saveJson($, ctx, path, value) {
   const temporary = `${path}.${crypto.randomUUID()}.part`;
   try {
     await $.fs.write(temporary, canonical(value) + '\n');
+    await ctx.held?.();
     if ((await $.process.run(['/bin/mv', '-f', temporary, path])).exitCode !== 0) {
       throw new Error(`Could not publish ${path}.`);
     }
@@ -74,6 +78,13 @@ async function getCatalog($, ctx, scope) {
   const value = await readJson($, scopePath(ctx, scope), emptyCatalog());
   if (!Array.isArray(value?.rules)) throw new Error('Invalid Arbiter rule catalog.');
   return value;
+}
+
+// For a prompt: a catalog that cannot be read supplies nothing, and says so for the project's.
+export async function promptCatalogs($, ctx) {
+  let unreadable = false;
+  const [project, global] = await Promise.all([getCatalog($, ctx, 'project').catch(() => { unreadable = true; return emptyCatalog(); }), getCatalog($, ctx, 'global').catch(emptyCatalog)]);
+  return { project, global, unreadable };
 }
 
 export async function ruleCatalogs($, ctx) {
@@ -115,12 +126,12 @@ async function claimMemory($, ctx, directory, allowMissing = false) {
     if ((await getCatalog($, ctx, 'project')).rules.length) throw new Error('The project already has rules in a different memory folder.');
     delete claims[current];
   }
-  if (current !== path) await saveJson($, memoryIndex(ctx), { ...claims, [path]: ctx.projectId });
+  if (current !== path) await saveJson($, ctx, memoryIndex(ctx), { ...claims, [path]: ctx.projectId });
   return path;
 }
 
 export function rememberRuleMemory($, ctx, directory) {
-  return withRuleLock($, ctx, () => claimMemory($, ctx, directory));
+  return withRuleLock($, ctx, ctx => claimMemory($, ctx, directory));
 }
 
 // Where Claude keeps this session's own files, when that shows one folder.
@@ -270,7 +281,7 @@ export async function publishRuleSelections($, ctx, items, beforeWrite) {
     const text = safeRuleText(item.text, item.scope);
     if (!text || !['global', 'project'].includes(item.scope)) throw new Error('Review the rule text for the selected scope.');
     next[item.scope].push({ id: item.id, scope: item.scope, text, role: item.role,
-      revision: (await digest(canonical([item.scope, text]))).slice(0, 16), ...(item.auto && { auto: true }) });
+      revision: (await digest(canonical([item.scope, text]))).slice(0, 16), ...(item.auto && { auto: true, ...(item.knownLost && { knownLost: item.knownLost }) }) });
   }
   const scopes = ['project','global'];
   const prepared = [];
@@ -278,8 +289,19 @@ export async function publishRuleSelections($, ctx, items, beforeWrite) {
   if (await beforeWrite() === false) return 0;
   for (const [index, changes] of prepared.entries()) {
     if (!changes) continue;
-    for (const update of changes.updates) await writeFile($,update);
-    await saveJson($,scopePath(ctx,scopes[index]),changes.value);
+    try {
+      for (const update of changes.updates) await writeFile($,update);
+      await saveJson($,ctx,scopePath(ctx,scopes[index]),changes.value);
+    } catch (error) {
+      // Without its catalog entry nobody manages a line: take it out where the file is still as written.
+      for (const update of changes.updates.filter(Boolean).reverse()) {
+        try {
+          const file = await inspectFile($,update.path);
+          if (file.text === update.next) await writeFile($,prepare(file,update.text));
+        } catch { /* The failure to report is the first one. */ }
+      }
+      throw error;
+    }
   }
   return next.global.length + next.project.length;
 }
@@ -294,7 +316,7 @@ export async function exportRulesPreview($, ctx) {
 }
 
 export function exportProjectRules($, ctx, preview) {
-  return withRuleLock($, ctx, async () => {
+  return withRuleLock($, ctx, async ctx => {
     const current = await exportRulesPreview($, ctx), { source, repo, entry, instruction } = current;
     if (preview.source.path !== source.path || preview.source.text !== source.text || entry !== preview.entry ||
         repo.text !== preview.repo.text || repo.exists !== preview.repo.exists || instruction.text !== preview.instruction.text ||
@@ -311,7 +333,7 @@ export function exportProjectRules($, ctx, preview) {
     try { await writeFile($, notes, checkEntry); }
     catch (error) { throw new Error(`ARBITER.md was copied. Its reference needs attention. ${error.message}`); }
     const catalog = await getCatalog($, ctx, 'project');
-    if (!catalog.exported) await saveJson($, scopePath(ctx, 'project'), { ...catalog, exported: true });
+    if (!catalog.exported) await saveJson($, ctx, scopePath(ctx, 'project'), { ...catalog, exported: true });
   });
 }
 
@@ -324,69 +346,100 @@ function withoutLines(text, remove) {
 // or with several copies of the marked line, nothing shows which text is Arbiter's: all of it
 // stays, unapproved. The catalog remembers the rule, so only the person can approve it again.
 export function removeAutoRule($, ctx, id) {
-  return withRuleLock($, ctx, async () => {
+  return withRuleLock($, ctx, async ctx => {
     const catalog = await getCatalog($, ctx, 'project'), rule = catalog.rules.find(item => item.id === id && item.auto);
     if (!rule) return false;
-    const memory = await declaredMemory($, ctx), files = [await inspectFile($, repoFile(ctx))], updates = [];
-    if (memory) files.push(await inspectFile($, `${await verifyMemoryPath($, ctx, memory, true)}/${RULE_FILE}`));
-    if (rule.marked) for (const file of files.filter(file => file.exists)) {
-      const copies = markdownLines(file.text, (line, index) => line === ruleLine(rule) ? index : -1).filter(index => index >= 0);
-      if (copies.length === 1) updates.push(prepare(file, file.text.split(/(?<=\n)/).toSpliced(copies[0], 1).join('')));
-    }
-    for (const update of updates) await writeFile($, update);
-    await saveJson($, scopePath(ctx, 'project'), { ...catalog, rules: catalog.rules.filter(item => item !== rule),
-      removed: [...(catalog.removed ?? []).filter(item => item.id !== id), { id, at: Date.now(), scope: rule.scope, text: rule.text, role: rule.role }] });
+    const files = [await inspectFile($, repoFile(ctx)), ...await memoryRuleFile($, ctx)];
+    await takeBackRule($, ctx, catalog, rule, files, true);
     return true;
   });
 }
 
+// Take back automatic rules without a press, under the rule lock. Nobody turned these down, so
+// they may be saved again, except one the person had already edited out of its file. Only a
+// press edits the repository: a copy exported there stays, as text nobody approved, which no
+// agent receives. A line the person accepted stays as well.
+export async function dropAutoRules($, ctx, ids) {
+  const live = new Set((await activeRuleCatalogs($, ctx)).project.rules.map(rule => rule.id));
+  let catalog = await getCatalog($, ctx, 'project');
+  const leaves = rule => rule.auto && ids.includes(rule.id);
+  // Written before the file is: when this stops halfway, the next attempt finds the line gone
+  // and has to know that Arbiter took it out, not the person.
+  if (catalog.rules.some(rule => leaves(rule) && live.has(rule.id) && !rule.leaving)) {
+    catalog = { ...catalog, rules: catalog.rules.map(rule => leaves(rule) && live.has(rule.id) ? { ...rule, leaving: true } : rule) };
+    await saveJson($, ctx, scopePath(ctx, 'project'), catalog);
+  }
+  for (const rule of catalog.rules.filter(leaves)) {
+    const accepted = (catalog.accepted ?? []).includes(await digest(ruleLine(rule)));
+    catalog = await takeBackRule($, ctx, catalog, rule, accepted ? [] : await memoryRuleFile($, ctx), !rule.leaving);
+  }
+}
+
+async function memoryRuleFile($, ctx) {
+  const memory = await declaredMemory($, ctx);
+  return memory ? [await inspectFile($, `${await verifyMemoryPath($, ctx, memory, true)}/${RULE_FILE}`)] : [];
+}
+
+async function takeBackRule($, ctx, catalog, rule, files, declined) {
+  const updates = [];
+  if (rule.marked) for (const file of files.filter(file => file.exists)) {
+    const copies = markdownLines(file.text, (line, index) => line === ruleLine(rule) ? index : -1).filter(index => index >= 0);
+    if (copies.length === 1) updates.push(prepare(file, file.text.split(/(?<=\n)/).toSpliced(copies[0], 1).join('')));
+  }
+  for (const update of updates) await writeFile($, update);
+  const next = { ...catalog, rules: catalog.rules.filter(item => item !== rule),
+    ...(declined && { removed: [...(catalog.removed ?? []).filter(item => item.id !== rule.id), { id: rule.id, at: Date.now(), scope: rule.scope, text: rule.text, role: rule.role }] }) };
+  await saveJson($, ctx, scopePath(ctx, 'project'), next);
+  return next;
+}
+
 // The user's exported repo copy is independent. Only remove exact managed
-// guidance from memory and the Global file, preserving handwritten text.
-export function purgeManagedRuleFiles($, ctx, all) {
-  return withRuleLock($, ctx, async () => {
-    const skipped = [];
-    async function attempt(path, work) {
-      try { return await work(); }
-      catch { skipped.push(path); return null; }
-    }
-    const claims = await attempt(memoryIndex(ctx), async () => {
-      const index = await readJson($, memoryIndex(ctx), {});
-      if (!index || typeof index !== 'object' || Array.isArray(index)) throw new Error('Invalid rule memory index.');
-      return index;
-    });
-    async function clean(filePath, projectId, global = false) {
-      return attempt(filePath, async () => {
-        const catalog = await getCatalog($, { ...ctx, projectId }, global ? 'global' : 'project');
-        if (!catalog.rules.length) return false;
-        if (!global) {
-          const directory = filePath.slice(0, -(RULE_FILE.length + 1));
-          if (!await $.fs.exists(directory)) return false;
-          await verifyMemoryPath($, ctx, directory);
-        }
-        const file = await inspectFile($, filePath);
-        // An automatic rule without a marker uses a line the person wrote: it stays.
-        const next = withoutLines(file.text, new Set(catalog.rules.filter(rule => !rule.auto || rule.marked).map(ruleLine)));
-        if (file.exists) await writeFile($, prepare(file, next));
-        return !markdownLines(next).some(line => line.trim() && line.trim() !== HEADING);
-      });
-    }
-    for (const [directory, projectId] of Object.entries(claims ?? {})) {
-      if ((!all && projectId !== ctx.projectId) || !/^[a-f0-9]{64}$/.test(projectId)) continue;
-      if (!await clean(`${directory}/${RULE_FILE}`, projectId)) continue;
-      const path = `${directory}/MEMORY.md`;
-      await attempt(path, async () => {
-        const index = await inspectFile($, path);
-        if (index.exists) await writeFile($, prepare(index, withoutLines(index.text, new Set(['- [Agent Arbiter project rules](ARBITER.md)']))));
-      });
-    }
-    if (all && await clean(globalFile(ctx), ctx.projectId, true)) {
-      await attempt(`${ctx.configRoot}/CLAUDE.md`, async () => {
-        const entry = await globalEntry($, ctx);
-        if (entry.exists) await writeFile($, prepare(entry, withoutLines(entry.text, new Set(['@ARBITER.md', '@./ARBITER.md', '@' + globalFile(ctx)]))));
-      });
-    }
-    return skipped;
+// guidance from memory and the Global file, preserving handwritten text. Call it under the rule
+// lock and delete the catalogs under the same one: a rule saved in between would leave a line
+// nobody manages.
+export async function purgeManagedRuleFiles($, ctx, all) {
+  const skipped = [];
+  async function attempt(path, work) {
+    try { return await work(); }
+    catch { skipped.push(path); return null; }
+  }
+  const claims = await attempt(memoryIndex(ctx), async () => {
+    const index = await readJson($, memoryIndex(ctx), {});
+    if (!index || typeof index !== 'object' || Array.isArray(index)) throw new Error('Invalid rule memory index.');
+    return index;
   });
+  async function clean(filePath, projectId, global = false) {
+    return attempt(filePath, async () => {
+      const catalog = await getCatalog($, { ...ctx, projectId }, global ? 'global' : 'project');
+      if (!catalog.rules.length) return false;
+      if (!global) {
+        const directory = filePath.slice(0, -(RULE_FILE.length + 1));
+        if (!await $.fs.exists(directory)) return false;
+        await verifyMemoryPath($, ctx, directory);
+      }
+      const file = await inspectFile($, filePath);
+      // An automatic rule without a marker uses a line the person wrote: it stays.
+      const next = withoutLines(file.text, new Set(catalog.rules.filter(rule => !rule.auto || rule.marked).map(ruleLine)));
+      if (file.exists) await writeFile($, prepare(file, next));
+      return !markdownLines(next).some(line => line.trim() && line.trim() !== HEADING);
+    });
+  }
+  for (const [directory, projectId] of Object.entries(claims ?? {})) {
+    if ((!all && projectId !== ctx.projectId) || !/^[a-f0-9]{64}$/.test(projectId)) continue;
+    if (!await clean(`${directory}/${RULE_FILE}`, projectId)) continue;
+    const path = `${directory}/MEMORY.md`;
+    await attempt(path, async () => {
+      const index = await inspectFile($, path);
+      if (index.exists) await writeFile($, prepare(index, withoutLines(index.text, new Set(['- [Agent Arbiter project rules](ARBITER.md)']))));
+    });
+  }
+  if (all && await clean(globalFile(ctx), ctx.projectId, true)) {
+    await attempt(`${ctx.configRoot}/CLAUDE.md`, async () => {
+      const entry = await globalEntry($, ctx);
+      if (entry.exists) await writeFile($, prepare(entry, withoutLines(entry.text, new Set(['@ARBITER.md', '@./ARBITER.md', '@' + globalFile(ctx)]))));
+    });
+  }
+  return skipped;
 }
 
 async function ruleDocuments($, ctx, readGlobal = true) {
@@ -447,28 +500,29 @@ export async function pendingRuleLines($, ctx) {
 }
 
 export function acceptRuleLines($, ctx, preview) {
-  return withRuleLock($, ctx, async () => {
+  return withRuleLock($, ctx, async ctx => {
     const current = await pendingRuleLines($, ctx);
     if (!current || current.path !== preview.path || preview.lines.some(line => !current.lines.includes(line))) {
       throw new Error('A file changed after preview. Open a new preview.');
     }
     const catalog = await getCatalog($, ctx, 'project');
     const accepted = new Set([...(Array.isArray(catalog.accepted) ? catalog.accepted : []), ...await Promise.all(preview.lines.map(line => digest(line)))]);
-    await saveJson($, scopePath(ctx, 'project'), { ...catalog, accepted: [...accepted] });
+    await saveJson($, ctx, scopePath(ctx, 'project'), { ...catalog, accepted: [...accepted] });
     return preview.lines.length;
   });
 }
 
 const warnedRules = new Map();
-const announcedLines = new Set();
-export function reportRuleWarnings($, { warnings, unapproved }) {
-  if (unapproved) {
-    const key = canonical([unapproved.path, unapproved.lines]);
-    if (!announcedLines.has(key)) {
-      announcedLines.add(key);
-      try { void Promise.resolve($.ui.log('Agent Arbiter: ' + t('pane.ruleLinesNotice', { count: unapproved.lines.length, path: unapproved.path }))).catch(() => {}); } catch { /* Best effort. */ }
-    }
-  }
+const announced = new Set();
+// Something that lasts is said once, not beside every prompt.
+export function sayOnce($, key, text) {
+  if (announced.has(canonical(key))) return;
+  announced.add(canonical(key));
+  try { void Promise.resolve($.ui.log('Agent Arbiter: ' + text)).catch(() => {}); } catch { /* Best effort. */ }
+}
+export function reportRuleWarnings($, { warnings, unapproved, held }) {
+  if (held?.length) sayOnce($, ['held', held], t('pane.autoRulesHeld', { count: held.length }));
+  if (unapproved) sayOnce($, [unapproved.path, unapproved.lines], t('pane.ruleLinesNotice', { count: unapproved.lines.length, path: unapproved.path }));
   for (const text of warnings) {
     if (Date.now() - (warnedRules.get(text) ?? 0) < 60000) continue;
     warnedRules.set(text, Date.now());
@@ -476,9 +530,10 @@ export function reportRuleWarnings($, { warnings, unapproved }) {
   }
 }
 
-export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false) {
-  let unreadable = false;
-  const [project,global]=await Promise.all([getCatalog($,ctx,'project').catch(()=>{unreadable=true;return emptyCatalog();}),getCatalog($,ctx,'global').catch(emptyCatalog)]);
+// catalogs and withheld: what rulesToSupply (rule-batches.js) read, and the project rules in it
+// that no agent gets. Both come from one reading, so no rule appears that was not checked.
+export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false, { catalogs, withheld = new Set() } = {}) {
+  const { project, global, unreadable } = catalogs ?? await promptCatalogs($, ctx);
   const lines = [], receipts = [];
   const docs = await ruleDocuments($, ctx, global.rules.length > 0);
   if (unreadable) docs.warnings.push('Approved project rules could not be read. No project rule is supplied.');
@@ -487,11 +542,12 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
   const overrides = new Set(global.rules.filter(rule=>live.has(ruleLine(rule))).map(rule=>rule.id));
   const file = docs.project;
   let available = [], managedRules = [], unapproved = null;
+  const kept = project.rules.filter(rule => !withheld.has(rule.id)), leaving = new Set(project.rules.filter(rule => withheld.has(rule.id)).map(ruleLine));
   if (file?.exists) {
-    const managed = new Map(project.rules.map(rule => [ruleLine(rule), rule]));
-    const reviewed = await reviewedLines(file.lines, project);
+    const managed = new Map(kept.map(rule => [ruleLine(rule), rule]));
+    const reviewed = await reviewedLines(file.lines, { ...project, rules: kept }), pending = reviewed.pending.filter(line => !leaving.has(line));
     available = reviewed.approved;
-    if (reviewed.pending.length && !unreadable) unapproved = { path: file.path, lines: reviewed.pending };
+    if (pending.length && !unreadable) unapproved = { path: file.path, lines: pending };
     const query=prompt.toLowerCase();
     const relevant = available.filter(line => {
       const rule = managed.get(line);
@@ -499,7 +555,7 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
         rule.text.toLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 5 && query.includes(word)));
     });
     const managedCopy = file.text === fullDocument(project.rules);
-    if (managedCopy) managedRules = project.rules.filter(rule => !overrides.has(rule.id))
+    if (managedCopy) managedRules = kept.filter(rule => !overrides.has(rule.id))
       .map(rule => ({ line: ruleLine(rule), receipt: { id: rule.id, revision: rule.revision } }));
     let bytes = 0;
     for (const line of relevant) {
@@ -525,7 +581,7 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
   }
   const localLines = new Set(file?.lines);
   const signature = canonical([
-    ...project.rules.filter(rule => localLines.has(ruleLine(rule))).map(rule => ['project',rule.id,rule.revision]),
+    ...kept.filter(rule => localLines.has(ruleLine(rule))).map(rule => ['project',rule.id,rule.revision]),
     ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
   ]);
   return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.map(withoutMarker).join('\n') : '',

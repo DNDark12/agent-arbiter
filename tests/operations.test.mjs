@@ -29,7 +29,7 @@ test('the status line shows detained agents and clears when released',async t=>{
  assert.equal(await refreshStatus(w.$,ctx),null);assert.equal(w.status.at(-1),undefined);
  discipline.rememberCitizen(ctx,'dev-1',identity());
  await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/secrets/a',agentId:'dev-1',tool_use_id:'t1'},{},'r');
- assert.equal(await refreshStatus(w.$,ctx),'Arbiter: 1 detained · 0 to review');
+ assert.equal(await refreshStatus(w.$,ctx),'Arbiter: 1 locked · 0 waiting');
  await w.command('release all');
  assert.equal(w.status.at(-1),undefined);
  await w.command('mode off');
@@ -79,7 +79,7 @@ test('the lesson experiment holds lessons back from about one run in five and re
  assert.ok(held>=5 && held<=20,`held ${held} of 60`);
  discipline.rememberCitizen(ctx,'child-1',identity());
  await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/secrets/b',agentId:'child-1',tool_use_id:'t1'},{},'r');
- assert.match((await w.command('lessons')).text,new RegExp(`Experiment: runs taught ${taught} \\(violations [01], rate 0\\.0\\d\\) · runs held out ${held} \\(violations [01], rate`));
+ assert.match((await w.command('lessons')).text,new RegExp(`Experiment: runs with lessons ${taught} \\(violations [01], rate 0\\.0\\d\\) · runs without lessons ${held} \\(violations [01], rate`));
  await w.command('lessons experiment off');
  assert.equal((await enforceSpawn(w.$,ctx,{subagentType:'developer',prompt:'Build it.',tool_use_id:'spawn-0'},identity('developer',null))).lessonsHeldOut,undefined);
 });
@@ -95,9 +95,9 @@ test('citizens all merges scores per agent type and model across projects',async
  discipline.rememberCitizen(otherCtx,'b1',identity());
  await enforceTool(w.$,otherCtx,{tool:'Write',file_path:other+'/secrets/x',agentId:'b1',tool_use_id:'tb'},{},'r');
  const text=(await w.command('citizens all')).text;
- assert.match(text,/^Agent Arbiter citizens across 2 project\(s\)/);
- assert.match(text,/developer@claude-sonnet-5-5 · role dev · trust 70 · runs 2 \(clean 1\) · fines 0 · detentions 1 · DETAINED/);
- assert.match(text,/tester@claude-sonnet-5-5 · role test-run · trust 100 · runs 1 \(clean 1\)/);
+ assert.match(text,/^Agent Arbiter scores across 2 project\(s\)/);
+ assert.match(text,/developer@claude-sonnet-5-5 · role dev · trust 70 · runs 2 \(1 clean\) · penalized 0× · locked 1× · LOCKED/);
+ assert.match(text,/tester@claude-sonnet-5-5 · role test-run · trust 100 · runs 1 \(1 clean\)/);
 });
 
 test('command replies follow the chosen language',async t=>{
@@ -105,8 +105,8 @@ test('command replies follow the chosen language',async t=>{
  setLanguage('vi');
  assert.match((await w.command('docket')).text,/^Project này chưa có vi phạm nào\.$/);
  assert.match((await w.command('release all','sdk')).text,/^Cần người dùng gõ trực tiếp/);
- assert.match((await w.command('citizens')).text,/^Project này chưa có lần chạy agent nào\.$/);
- assert.match((await w.command('judge')).text,/^Thẩm phán: bật · model haiku/);
+ assert.match((await w.command('citizens')).text,/^Project này chưa ghi nhận lượt chạy agent nào\.$/);
+ assert.match((await w.command('judge')).text,/^Chấm điểm lượt chạy: bật · model haiku/);
  setLanguage('en');
  assert.match((await w.command('docket')).text,/^No violations recorded/);
 });
@@ -152,4 +152,56 @@ test('lesson experiment rates exclude taught runs recorded outside the experimen
    spawn('control',{lessonExperiment:true,lessonsHeldOut:true}),spawn('after',{lessons:['fixture']})];
  const reported=experimentResults(events,'p',{violations:[{sessionId:'s',agentId:'before',status:'active'}]});
  assert.deepEqual([reported.taught,reported.held,reported.taughtViolations],[1,1,0]);
+});
+
+test('purge in Observe also deletes what this project kept in the hardened store, and only that',async t=>{
+ const {w,ctx}=await fresh(t),root=ctx.configRoot+'/plugins/data/agent-arbiter',other='b'.repeat(64),exists=p=>fs.access(p).then(()=>true,()=>false);
+ assert.equal(ctx.dataRoot,ctx.archiveRoot);
+ const stores=[root+'/v1',root+'/v2/'+'1'.repeat(64),root+'/v2/'+'2'.repeat(64)],kept=[root+'/security/key-1.hex'];
+ for(const store of stores)for(const kind of ['events','quarantine','reservations'])for(const id of [ctx.projectId,other]){
+  await fs.mkdir(`${store}/${kind}/${id}/2026-12`,{recursive:true});await fs.writeFile(`${store}/${kind}/${id}/2026-12/x.json`,'{}');if(id===other)kept.push(`${store}/${kind}/${id}/2026-12/x.json`);
+ }
+ await fs.mkdir(root+'/security',{recursive:true});await fs.writeFile(kept[0],'k');
+ let asked;w.$.ui.ask=async(question,options)=>{asked=question;return options[1];};
+ assert.match((await w.command('purge')).text,/^Deleted/);assert.match(asked,/hardened/);
+ for(const store of stores)for(const kind of ['events','quarantine','reservations'])assert.equal(await exists(`${store}/${kind}/${ctx.projectId}`),false,store.slice(root.length)+' '+kind);
+ for(const path of kept)assert.ok(await exists(path),path);
+});
+
+test('purge deletes nothing when the hardened store cannot be listed',async t=>{
+ const {w,ctx}=await fresh(t);await emit(w.$,ctx,null,'session.start','one',{});await fs.mkdir(ctx.configRoot+'/plugins/data/agent-arbiter/v2',{recursive:true});
+ const list=w.$.fs.list;w.$.fs.list=async path=>{if(path.endsWith('/v2'))throw Error('EIO');return list(path);};w.$.ui.ask=async(_question,options)=>options[1];
+ assert.doesNotMatch((await w.command('purge')).text,/^Deleted/);w.$.fs.list=list;assert.equal((await readProject(w.$,ctx)).events.length,1);
+});
+
+test('purge never deletes through a link, wherever one stands in for a folder of Arbiter',async t=>{
+ const anchor='1'.repeat(64),exists=p=>fs.access(p).then(()=>true,()=>false);
+ const places=id=>['','v1','v1/events','v1/quarantine','v1/reservations','v1/projects','v1/events/'+id,'v1/projects/'+id,'v2','v2/'+anchor,'v2/'+anchor+'/events','v2/'+anchor+'/quarantine','v2/'+anchor+'/quarantine/'+id];
+ for(const all of [false,true])for(const [index,place] of places('x').entries()){
+  const {w,ctx}=await fresh(t),root=ctx.configRoot+'/plugins/data/agent-arbiter',id=ctx.projectId;await emit(w.$,ctx,null,'session.start','one',{});
+  for(const store of ['v1','v2/'+anchor])for(const kind of ['events','quarantine','reservations']){await fs.mkdir(`${root}/${store}/${kind}/${id}/2026-12`,{recursive:true});await fs.writeFile(`${root}/${store}/${kind}/${id}/2026-12/x.json`,'{}');}
+  // The folder and what it holds now lie elsewhere, with a file beside them that Arbiter never made.
+  const path=[root,places(id)[index]].filter(Boolean).join('/'),outside=w.root+'/outside';await fs.rename(path,outside);await fs.symlink(outside,path);
+  await fs.writeFile(outside+'/mine.txt','keep');const before=(await fs.readdir(outside,{recursive:true})).sort();
+  w.$.ui.ask=async(_question,options)=>options[1];
+  const said=(await w.command(all?'purge all':'purge')).text;
+  assert.doesNotMatch(said,/^Deleted/,place);assert.ok(said.includes(path),said);
+  assert.deepEqual((await fs.readdir(outside,{recursive:true})).sort(),before,`${place}: nothing behind the link changes`);
+  assert.ok(await exists(`${root}/v1/events/${id}`),`${place}: nothing else is deleted either`);
+ }
+});
+
+test('a folder that becomes a link while the deletion runs is not followed',async t=>{
+ const {w,ctx}=await fresh(t),root=ctx.configRoot+'/plugins/data/agent-arbiter';await emit(w.$,ctx,null,'session.start','one',{});
+ const outside=w.root+'/outside';await fs.mkdir(`${outside}/${ctx.projectId}`,{recursive:true});await fs.writeFile(`${outside}/${ctx.projectId}/mine.txt`,'keep');
+ const run=w.$.process.run;let swapped=false;w.$.ui.ask=async(_question,options)=>options[1];
+ w.$.process.run=async(args,options)=>{if(!swapped && args.some(arg=>String(arg).endsWith('/events')||String(arg).includes('/events/'))){swapped=true;await fs.rename(root+'/v1/events',root+'/v1/moved');await fs.symlink(outside,root+'/v1/events');}return run(args,options);};
+ assert.doesNotMatch((await w.command('purge')).text,/^Deleted/);assert.ok(swapped);
+ assert.equal(await fs.readFile(`${outside}/${ctx.projectId}/mine.txt`,'utf8'),'keep');
+});
+
+test('data kept behind a link the person made above the Arbiter folder is still deleted',async t=>{
+ const {w,ctx}=await fresh(t);await emit(w.$,ctx,null,'session.start','one',{});
+ await fs.rename(ctx.configRoot+'/plugins',w.root+'/elsewhere');await fs.symlink(w.root+'/elsewhere',ctx.configRoot+'/plugins');w.$.ui.ask=async(_question,options)=>options[1];
+ assert.match((await w.command('purge')).text,/^Deleted/);assert.deepEqual(await fs.readdir(w.root+'/elsewhere/data/agent-arbiter/v1/events').catch(()=>[]),[]);
 });

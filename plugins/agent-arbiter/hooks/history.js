@@ -50,13 +50,58 @@ export function checkKind(command) {
 const onlyDescribes = words => words.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word));
 const joined = words => words.map(word => word.replace(/\s/g, '_') || '_').join(' ');
 
-// The kind of check a line such as cd app && npm test 2>&1 is certain to have run, and
-// passed, once the whole line succeeded. Tests come before the other kinds.
-export function chainedCheck(command) {
-  if (typeof command !== 'string' || command.length > 20000) return null;
+// The kinds of check a line such as cd app && npm test 2>&1 is certain to have run, and
+// passed, once the whole line succeeded; empty when that is not certain of any.
+export function chainedChecks(command) {
+  if (typeof command !== 'string' || command.length > 20000) return [];
   const kinds = (andChain(command) ?? []).filter(words => !onlyDescribes(words)).map(joined)
     .filter(part => part.length <= MAX_PART).map(part => checkPart(part)?.kind).filter(Boolean);
-  return kinds.includes('test') ? 'test' : kinds[0] ?? null;
+  return [...new Set(kinds)];
+}
+
+// What test runners printed about their own runs, as [passed, failed] pairs with null for a
+// number not shown. A pipe to tail or grep hides the exit status of a test but leaves this
+// line. It is text the command printed, so it is evidence of a result and no proof of one.
+const MAX_RUNS = 8, MAX_OUTPUT = 200000, MAX_LINE = 300;
+const ITEMS = String.raw`(\d+ [a-z]+(?:, \d+ [a-z]+)*)`;
+const PYTEST = new RegExp(`^(?:=+ )?${ITEMS} in \\d[\\d.]*s\\b`);
+const counted = (text, word) => Number(new RegExp(`\\b(\\d+) ${word}\\b`).exec(text)?.[1] ?? 0);
+const labelled = (text, word) => Number(new RegExp(`\\b${word}: (\\d+)`).exec(text)?.[1] ?? 0);
+export function testCounts(reply) {
+  const result = reply?.result;
+  const output = typeof result === 'string' ? result : typeof result?.stdout === 'string' ? `${result.stdout}\n${result.stderr ?? ''}` : reply?.text;
+  if (typeof output !== 'string') return [];
+  const runs = [];
+  for (const raw of output.slice(-MAX_OUTPUT).split('\n')) {
+    if (raw.length > MAX_LINE) continue;
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    let match;
+    // node --test and Bun print one number a line, the passed ones first.
+    if ((match = /^(?:[ℹ#] (pass|fail|cancelled) (\d+)|(\d+) (pass|fail))$/.exec(line))) {
+      const kind = match[1] ?? match[4], number = Number(match[2] ?? match[3]), last = runs.at(-1);
+      if (kind === 'pass') runs.push([number, null]);
+      else if (kind === 'cancelled') { if (number && last) last[1] = (last[1] ?? 0) + number; }
+      else if (last && last[1] === null) last[1] = number;
+      else runs.push([null, number]);
+    // Pest, Jest and Vitest; pytest; Cargo.
+    } else if ((match = /^Tests:?\s+(\d+ (?:passed|failed|skipped|todo|risky|warnings?|incomplete|deprecated)\b.*)$/.exec(line) ?? PYTEST.exec(line) ??
+        /^test result: (?:ok|FAILED)\. (\d+ passed; \d+ failed;)/.exec(line))) {
+      if (/\d (?:passed|failed|errors?)\b/.test(match[1])) runs.push([counted(match[1], 'passed'), counted(match[1], 'failed') + counted(match[1], 'errors?')]);
+    } else if ((match = /^OK \((\d+) tests?, \d+ assertions?\)/.exec(line))) runs.push([Number(match[1]), 0]);
+    else if ((match = /^Tests: (\d+), Assertions: \d+/.exec(line))) {
+      const failed = labelled(line, 'Failures') + labelled(line, 'Errors');
+      runs.push([Math.max(0, Number(match[1]) - failed - labelled(line, 'Skipped') - labelled(line, 'Incomplete')), failed]);
+    }
+  }
+  return runs.slice(-MAX_RUNS);
+}
+
+// The pairs in words, or '' when they are not such pairs, as in a damaged record.
+export function countsText(runs) {
+  const number = value => value === null || Number.isSafeInteger(value) && value >= 0;
+  if (!Array.isArray(runs) || !runs.length || runs.length > MAX_RUNS ||
+    !runs.every(run => Array.isArray(run) && run.length === 2 && run.every(number) && run.some(value => value !== null))) return '';
+  return runs.map(([passed, failed]) => [passed === null ? '' : passed + ' passed', failed === null ? '' : failed + ' failed'].filter(Boolean).join(', ')).join('; ');
 }
 
 // Each literal word stays one word: whitespace inside a quoted argument must not
@@ -190,8 +235,50 @@ const topTools = calls => Object.entries(calls.reduce((counts, event) => {
   return counts;
 }, {})).sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1)).map(([tool, count]) => ({ tool, count }));
 
+// One model can be named with a date or a context size after it.
+const modelKey = model => model.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
+const MAIN_WORK = new Set(['tool.request', 'spawn.request', 'spawn.result', 'turn.complete']);
+
+// The main thread cut where its model changes, oldest first, and the period of each of its
+// events. A turn's model is the one its completion names. A turn still open has currentModel
+// when the caller knows it, or else the last model recorded.
+function mainPeriods(main, currentModel) {
+  const models = new Map(main.filter(event => event.kind === 'turn.complete' && event.data.turnId)
+    .map(event => [event.data.turnId, event.data.model ?? null]));
+  const latest = main.findLast(event => MAIN_WORK.has(event.kind) && event.data.turnId)?.data.turnId;
+  if (currentModel && latest && !models.has(latest)) models.set(latest, currentModel);
+  // A spawn names no turn: it belongs to the turn of what follows it.
+  const turns = new Map();
+  let turn = null;
+  for (let index = main.length - 1; index >= 0; index--) {
+    const { kind, data } = main[index];
+    if (kind === 'session.start') turn = null;
+    if (!MAIN_WORK.has(kind)) continue;
+    if (kind === 'turn.complete') turn = { id: data.turnId ?? null, model: data.model ?? null };
+    else if (data.turnId && data.turnId !== turn?.id) turn = { id: data.turnId, model: models.get(data.turnId) ?? null };
+    turns.set(main[index], turn);
+  }
+  const periods = [], periodOf = new Map();
+  let known = null, open = null;
+  for (const event of main) {
+    if (event.kind === 'session.start') { known = event.data.model ?? known; open = null; }
+    if (!MAIN_WORK.has(event.kind)) continue;
+    const own = turns.get(event) ?? open, model = own?.model ?? known, last = periods.at(-1);
+    open = event.kind === 'turn.complete' ? null : own;
+    known = model;
+    if (!last || (last.model && model && modelKey(last.model) !== modelKey(model))) periods.push({ model, turns: 0, calls: 0 });
+    else last.model ??= model;
+    const period = periods.at(-1);
+    if (event.kind === 'turn.complete') period.turns += 1;
+    if (event.kind === 'tool.request') period.calls += 1;
+    periodOf.set(event, periods.length - 1);
+  }
+  return { periods: periods.length ? periods : [{ model: currentModel ?? known, turns: 0, calls: 0 }], periodOf };
+}
+
 // discipline: the reduced discipline state (or null); reviews: reduceReviews output.
-export function sessionTimeline(events, projectId, sessionId, { discipline = null, reviews = [], now = Date.now(), includeProgress = true } = {}) {
+// currentModel: the main agent's model now, for the session that is open.
+export function sessionTimeline(events, projectId, sessionId, { discipline = null, reviews = [], now = Date.now(), includeProgress = true, currentModel = null } = {}) {
   const list = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId && event.sessionId === sessionId && event.data).sort(byTime);
   if (!list.length) return null;
   const requests = new Map(list.filter(event => event.kind === 'spawn.request').map(event => [event.data.spawnAttemptId, event]));
@@ -204,6 +291,7 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       spawns.set(child, { first: spawns.get(child)?.first ?? event, latest: event });
     }
   }
+  const { periods, periodOf } = mainPeriods(byAgent.get(null) ?? [], currentModel);
   const agents = [...spawns].map(([agentId, { first, latest }]) => {
     const own = byAgent.get(agentId) ?? [], request = requests.get(first.data.spawnAttemptId);
     const lastStart = requests.get(latest.data.spawnAttemptId)?.occurredAt ?? latest.occurredAt;
@@ -219,6 +307,7 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       : now - lastSeen < STALE_MS ? 'running' : 'unfinished';
     return {
       agentId, parentAgentId: request && request.agentId !== first.agentId ? undefined : first.agentId,
+      period: periodOf.get(request ?? first) ?? null,
       name, startedAt, endedAt: end?.occurredAt ?? null, status,
       model: end?.data.model ?? latest.data.citizen?.resolvedModel ?? first.data.citizen?.resolvedModel ?? null,
       role: first.data.profile?.runRole ?? roleOf(name), difficulty: first.data.profile?.difficulty ?? null,
@@ -232,20 +321,17 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
         item.findings.filter(finding => ['open', 'confirmed'].includes(finding.state)).map(finding => ({ ref: finding.ref, state: finding.state, severity: finding.severity, claim: finding.claim }))),
     };
   });
-  const main = byAgent.get(null) ?? [];
-  const start = list.find(event => event.kind === 'session.start');
   return {
     sessionId, startedAt: list[0].occurredAt, endedAt: list.at(-1).occurredAt,
-    main: { model: start?.data.model ?? main.findLast(event => event.kind === 'turn.complete')?.data.model ?? null,
-      turns: main.filter(event => event.kind === 'turn.complete').length, calls: main.filter(event => event.kind === 'tool.request').length },
-    agents,
+    periods, agents,
     ...(includeProgress ? { metrics: sessionMetrics(list), checks: verificationHistory(list) } : {}),
   };
 }
 
 // Parent rows precede their descendants; the UI can repeat the ancestors when
 // a page starts in the middle of a branch. Unlinked records get their own root.
-export function agentTreeRows(agents) {
+// periods: the main agent's, one tree each; among several, one without agents keeps a row.
+export function agentTreeRows(agents, periods = []) {
   const ordered = [...agents].sort((left, right) => right.startedAt - left.startedAt);
   const ids = new Set(ordered.map(agent => agent.agentId)), children = new Map(), missing = [];
   for (const agent of ordered) {
@@ -257,17 +343,22 @@ export function agentTreeRows(agents) {
     }
   }
   const rows = [], visited = new Set();
-  const visit = (siblings, ancestors, group) => {
+  const visit = (siblings, ancestors, group, period = null) => {
     siblings.forEach((agent, index) => {
       if (visited.has(agent.agentId)) return;
       visited.add(agent.agentId);
-      const row = { agent, ancestors, group, nextSibling: index < siblings.length - 1 };
+      const row = { agent, ancestors, group, period, nextSibling: index < siblings.length - 1 };
       rows.push(row);
       const descendants = (children.get(agent.agentId) ?? []).filter(child => !visited.has(child.agentId));
-      visit(descendants, [...ancestors, row], group);
+      visit(descendants, [...ancestors, row], group, period);
     });
   };
-  visit(children.get(null) ?? [], [], 'main');
+  const roots = children.get(null) ?? [];
+  for (let period = 0; period < Math.max(1, periods.length); period++) {
+    const own = roots.filter(agent => (agent.period ?? 0) === period);
+    if (own.length) visit(own, [], 'main', period);
+    else if (periods.length > 1) rows.push({ agent: null, ancestors: [], group: 'main', period, nextSibling: false });
+  }
   visit(missing, [], 'missing');
   // A malformed cycle has no recorded root. Show it after the known branches.
   visit(ordered.filter(agent => !visited.has(agent.agentId)), [], 'missing');

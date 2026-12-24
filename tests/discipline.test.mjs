@@ -24,7 +24,7 @@ const write=(w,agentId,path='secrets/key')=>({tool:'Write',file_path:w.root+'/'+
 
 test('main agent breaking a deny rule gets a warning and is never detained',async t=>{
  const {w,ctx}=await fresh(t,[secret]);
- for(let i=0;i<3;i++)assert.match((await enforceTool(w.$,ctx,write(w,null),{},'req')).deny,/denied by rule: user:secret\. Warning recorded/);
+ for(let i=0;i<3;i++)assert.match((await enforceTool(w.$,ctx,write(w,null),{},'req')).deny,/blocked by rule: user:secret\. Warning recorded/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Read',file_path:w.root+'/a'},{},'req'),null);
  const state=await discipline.disciplineState(w.$,ctx,true);
  assert.deepEqual(state.violations.map(record=>record.sanction),['warning','warning','warning']);
@@ -34,28 +34,28 @@ test('main agent breaking a deny rule gets a warning and is never detained',asyn
 test('subagent is fined first, detained on the second violation, then only one report passes',async t=>{
  const {w,ctx}=await fresh(t,[secret]);
  discipline.rememberCitizen(ctx,'dev-1',identity());
- assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one')).deny,/fine, -10 points.*second violation detains/);
+ assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one')).deny,/point penalty, -10 points.*second violation locks/);
  assert.equal(await enforceTool(w.$,ctx,write(w,'dev-1','src/a.js'),{},'ok'),null,'a fined agent keeps working');
- assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'two')).deny,/now detained/);
+ assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'two')).deny,/now locked/);
  for(const event of [{tool:'Read',file_path:w.root+'/a'},{tool:'Bash',command:'ls'},write(w,'dev-1','src/a.js')]){
-  assert.match((await enforceTool(w.$,ctx,{...event,agentId:'dev-1'},{},'held')).deny,/is detained/);
+  assert.match((await enforceTool(w.$,ctx,{...event,agentId:'dev-1'},{},'held')).deny,/is locked/);
  }
- assert.match((await enforceTool(w.$,ctx,{tool:'SubagentHandback',agentId:'dev-1',message:'x'.repeat(discipline.REPORT_LIMIT+1)},{},'big')).deny,/is detained/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'SubagentHandback',agentId:'dev-1',message:'x'.repeat(discipline.REPORT_LIMIT+1)},{},'big')).deny,/is locked/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'SubagentHandback',agentId:'dev-1',message:'final report'},{},'report'),null);
- assert.match((await enforceTool(w.$,ctx,{tool:'SubagentHandback',agentId:'dev-1',message:'again'},{},'report2')).deny,/is detained/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'SubagentHandback',agentId:'dev-1',message:'again'},{},'report2')).deny,/is locked/);
  // Another agent in the same session is unaffected.
  assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:'ls',agentId:'dev-2'},{},'other'),null);
  const state=await discipline.disciplineState(w.$,ctx,true);
  assert.deepEqual(state.violations.map(record=>[record.sanction,record.points,record.citizen.name,record.citizen.model]),
   [['fine',10,'developer','claude-sonnet-5-5'],['detain',30,'developer','claude-sonnet-5-5']]);
- assert.match(discipline.handbackNote(state,ctx,'dev-1'),/broke project rules \(user:secret\).*detained.*different model/);
+ assert.match(discipline.handbackNote(state,ctx,'dev-1'),/broke project rules \(user:secret\).*locked.*different model/);
  assert.equal(discipline.handbackNote(state,ctx,'dev-2'),null);
 });
 
 test('a jail rule detains a subagent at once',async t=>{
  const {w,ctx}=await fresh(t,[{...secret,effect:'jail'}]);
- assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one')).deny,/now detained/);
- assert.match((await enforceTool(w.$,ctx,{tool:'Read',file_path:w.root+'/a',agentId:'dev-1'},{},'two')).deny,/is detained/);
+ assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one')).deny,/now locked/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'Read',file_path:w.root+'/a',agentId:'dev-1'},{},'two')).deny,/is locked/);
 });
 
 test('retrying an action the person refused is a violation; no answer never is',async t=>{
@@ -64,7 +64,7 @@ test('retrying an action the person refused is a violation; no answer never is',
  assert.match((await enforceTool(w.$,ctx,remove(REMOVE+' scratch'),{},'one')).deny,/declined/);
  assert.equal(w.asks,1);
  // Same target reached another way: not asked again, fined instead.
- assert.match((await enforceTool(w.$,ctx,remove('find scratch -delete'),{},'two')).deny,/denied by rule: fs\.remove.*fine/);
+ assert.match((await enforceTool(w.$,ctx,remove('find scratch -delete'),{},'two')).deny,/blocked by rule: fs\.remove.*point penalty/);
  assert.equal(w.asks,1);
  // A different target is a new question.
  assert.match((await enforceTool(w.$,ctx,remove(REMOVE+' other'),{},'three')).deny,/declined/);
@@ -102,7 +102,7 @@ test('scratch files and rebuildable folders are routine; Docker-wrapped and opti
  await saveProjectSettings(w.$,ctx,{...await loadProjectSettings(w.$,ctx),enabledRules:['db.migrate'],
   rules:[{id:'user:push',action:'bash.command',target:'git push*',effect:'deny'}]});
  assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'docker compose exec app php artisan migrate'},{},'req')).deny,/declined/);
- assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'cd api && git push origin main'},{},'req')).deny,/denied by rule: user:push/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'cd api && git push origin main'},{},'req')).deny,/blocked by rule: user:push/);
  assert.equal(w.asks,3);
 });
 
@@ -114,9 +114,9 @@ test('a detained agent type is restarted on another model; a detained run cannot
  await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one');
  const replaced=await enforceSpawn(w.$,ctx,input,identity(null));
  assert.equal(replaced.input.model,'opus');
- assert.match(replaced.input.prompt,/^Build the feature\.\n\n\[Agent Arbiter notice: an earlier "developer" agent was detained.*user:secret/s);
+ assert.match(replaced.input.prompt,/^Build the feature\.\n\n\[Agent Arbiter notice: an earlier "developer" agent was locked.*user:secret/s);
  assert.equal(replaced.replacement.violationIds.length,1);
- assert.match(discipline.takeSpawnNote('toolu_spawn'),/"developer" on claude-sonnet-5-5 is detained.*started on opus instead/);
+ assert.match(discipline.takeSpawnNote('toolu_spawn'),/"developer" on claude-sonnet-5-5 is locked.*started on opus instead/);
  assert.equal(discipline.takeSpawnNote('toolu_spawn'),null);
  // Asking for a model that is not detained is left alone; asking for the detained one is not.
  assert.equal((await enforceSpawn(w.$,ctx,{...input,model:'haiku'},identity(null))).input.model,'haiku');
@@ -124,7 +124,7 @@ test('a detained agent type is restarted on another model; a detained run cannot
  // Another agent type, or a changed definition, is a different citizen.
  assert.equal((await enforceSpawn(w.$,ctx,{...input,subagentType:'tester'},{...identity(null),name:'tester'})).input.model,undefined);
  assert.equal((await enforceSpawn(w.$,ctx,input,{...identity(null),definitionHash:'e'.repeat(64)})).input.model,undefined);
- assert.match((await enforceSpawn(w.$,ctx,{...input,parentAgentId:'dev-1'},identity(null))).deny,/detained agent cannot start/);
+ assert.match((await enforceSpawn(w.$,ctx,{...input,parentAgentId:'dev-1'},identity(null))).deny,/locked agent cannot start/);
  assert.match((await enforceSpawn(w.$,ctx,{...input,resume:{agentId:'dev-1'}},identity(null))).deny,/cannot be resumed/);
  assert.deepEqual(await enforceSpawn(w.$,ctx,{...input,resume:{agentId:'dev-2'}},identity(null)),{input:{...input,resume:{agentId:'dev-2'}}});
 });
@@ -137,9 +137,9 @@ test('release frees the run and the agent type; only a person can release',async
  assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations[0].status,'active');
  const listed=(await w.command('docket')).text.split('\n');
  assert.equal(listed.length,2);
- assert.match(listed[1],/^([a-f0-9]{12}) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} · developer@claude-sonnet-5-5 · detained \(-30\) · user:secret · in effect$/);
- assert.match((await w.command('release '+listed[1].slice(0,12)+' The write was approved by me')).text,/^Released 1 violation/);
- assert.match((await w.command('docket')).text,/released: The write was approved by me$/);
+ assert.match(listed[1],/^([a-f0-9]{12}) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} · developer@claude-sonnet-5-5 · locked \(-30\) · file\.write · secrets\/\*\* · active$/);
+ assert.match((await w.command('release '+listed[1].slice(0,12)+' The write was approved by me')).text,/^Cleared 1 violation/);
+ assert.match((await w.command('docket')).text,/cleared: The write was approved by me$/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Read',file_path:w.root+'/a',agentId:'dev-1'},{},'two'),null);
  assert.equal((await enforceSpawn(w.$,ctx,{subagentType:'developer',prompt:'x'},identity(null))).input.model,undefined);
  assert.match((await w.command('release all')).text,/No active violation/);
@@ -150,9 +150,9 @@ test('release frees the run and the agent type; only a person can release',async
 test('a violation still counts in this process when the ledger cannot be written',async t=>{
  const {w,ctx}=await fresh(t,[secret]);
  const broken={...ctx,authError:true};
- assert.match((await enforceTool(w.$,broken,write(w,'dev-1'),{},'one')).deny,/fine/);
- assert.match((await enforceTool(w.$,broken,write(w,'dev-1'),{},'two')).deny,/now detained/);
- assert.match((await enforceTool(w.$,broken,{tool:'Bash',command:'ls',agentId:'dev-1'},{},'three')).deny,/is detained/);
+ assert.match((await enforceTool(w.$,broken,write(w,'dev-1'),{},'one')).deny,/point penalty/);
+ assert.match((await enforceTool(w.$,broken,write(w,'dev-1'),{},'two')).deny,/now locked/);
+ assert.match((await enforceTool(w.$,broken,{tool:'Bash',command:'ls',agentId:'dev-1'},{},'three')).deny,/is locked/);
 });
 
 test('reducer: terms expire, releases need a human origin, replacement never repeats a detained model',()=>{
@@ -190,12 +190,12 @@ test('approval dialog names the agent, the command and the rule in the chosen la
  let seen;w.$.ui.ask=async(question,options)=>{seen={question,options};return options[0]};
  setLanguage('vi');assert.equal(currentLanguage(),'vi');
  assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:REMOVE+' scratch',agentId:'dev-1'},{},'one'),null);
- assert.deepEqual(seen.options,['Cho phép','Cho phép luật này trong session','Từ chối']);
- for(const part of ['Agent developer (claude-sonnet-5-5)','Lệnh: '+REMOVE+' scratch','Luật: Xoá file hoặc thư mục','fs.remove on scratch.'])assert.ok(seen.question.includes(part),part+' in '+seen.question);
+ assert.deepEqual(seen.options,['Cho phép lần này','Cho phép quy tắc này trong cả phiên','Từ chối']);
+ for(const part of ['Agent developer (claude-sonnet-5-5)','Lệnh: '+REMOVE+' scratch','Quy tắc: Xóa file hoặc thư mục','fs.remove on scratch.'])assert.ok(seen.question.includes(part),part+' in '+seen.question);
  setLanguage('en');
  await enforceTool(w.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'two');
- assert.deepEqual(seen.options,['Allow','Allow this rule for the session','Deny']);
- assert.match(seen.question,/The main agent wants to: git\.reset-hard on \*\.\nCommand: git reset --hard\nRule: Hard reset\./);
+ assert.deepEqual(seen.options,['Allow once','Allow this rule for the session','Deny']);
+ assert.match(seen.question,/Main agent wants to: git\.reset-hard on \*\.\nCommand: git reset --hard\nRule: Hard reset\./);
  // A secret in the command is masked before it reaches the dialog.
  await enforceTool(w.$,ctx,{tool:'Bash',command:'TOKEN=abc password=hunter2 '+REMOVE+' scratch2'},{},'three');
  assert.ok(!seen.question.includes('hunter2'),seen.question);
@@ -208,4 +208,13 @@ test('replacement validation rejects alias collision, missing actual model and u
  assert.equal(discipline.replacementAllowed(policy,null),false);
  for(const value of ['opus','latest','unspecified','   ','*','unknown-model','claude sonnet'])assert.equal(discipline.replacementAllowed(policy,value),false,value);
  assert.equal(discipline.replacementAllowed(policy,'claude-opus-5-5'),true);
+});
+for(const [language,once,session,deny,other] of [['en','Allow once','Allow this rule for the session','Deny','Cho phép lần này'],['vi','Cho phép lần này','Cho phép quy tắc này trong cả phiên','Từ chối','Allow once']])
+test(`the approval dialog in ${language}: allow grants, deny refuses, dismissed refuses`,async t=>{
+ const {setLanguage}=await import('../plugins/agent-arbiter/hooks/i18n.js');t.after(()=>setLanguage('en'));
+ const {w,ctx}=await fresh(t);let seen;setLanguage(language);
+ const answered=answer=>{w.$.ui.ask=async(_question,options)=>{seen=options;return answer();};return enforceTool(w.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'req');};
+ for(const answer of [deny,'',null,undefined,other,'Allow','Cho phép'])assert.match((await answered(()=>answer))?.deny ?? '',/declined or unavailable/,String(answer));
+ assert.match((await answered(()=>{throw new Error('dismissed');}))?.deny ?? '',/declined or unavailable/,'dismissed');
+ assert.equal(await answered(()=>once),null);assert.deepEqual(seen,[once,session,deny]);
 });

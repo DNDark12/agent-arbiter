@@ -32,8 +32,8 @@ test('native ledger IO failure permits ordinary file edits and preserves protect
  world(on,false,[],()=>({}),()=>true);let ran=0
  on('tool.call',{tool:'Write'},()=>{ran++;return {result:'normal result'}})
  expect((await $.tool.call({tool:'Write',file_path:'/fixture/a.js',content:'x'})).deny).toBeUndefined()
- // Claude settings ask (nobody answers here); Arbiter data is denied by rule.
+ // Claude settings ask (nobody answers here); Arbiter data is blocked by rule.
  expect((await $.tool.call({tool:'Write',file_path:'/fixture/.claude/settings.json',content:'x'})).deny).toContain('approval requires an interactive session')
- expect((await $.tool.call({tool:'Write',file_path:'/fixture-home/.claude/plugins/data/agent-arbiter/v1/events/x.json',content:'x'})).deny).toContain('denied by rule: file.arbiter')
+ expect((await $.tool.call({tool:'Write',file_path:'/fixture-home/.claude/plugins/data/agent-arbiter/v1/events/x.json',content:'x'})).deny).toContain('blocked by rule: file.arbiter')
  expect(ran).toBe(1)
 })

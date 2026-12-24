@@ -7,6 +7,8 @@ export function masterIsEnabled() { return masterEnabled; }
 export function emergencyStopped() { return emergencyOff; }
 export function setEmergencyOff(value) { emergencyOff = value === true; }
 export function courtDisabled() { return !masterEnabled || emergencyOff; }
+// Whether a model may be asked about reviews now: every switch that stops it counts.
+export const judging = settings => !courtDisabled() && settings.mode !== 'off' && Boolean(settings.judge);
 export function enforcementArmed() { return enforcedSessions.size > 0 && !emergencyOff; }
 export function resetEnforcement(ctx) {
   emergencyOff = false;

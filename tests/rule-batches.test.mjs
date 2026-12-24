@@ -4,8 +4,8 @@ import * as fs from 'node:fs/promises';
 import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit } from '../plugins/agent-arbiter/hooks/events.js';
-import { autoApproveRules, classifyReview, pendingRuleBatches, decideRuleBatch, repeatRulePenalties } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { autoApproveRules, classifyReview, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, publishRuleSelections, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
 import { withProjectLock, updateProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
@@ -561,6 +561,29 @@ test('confirmed project rules are saved without the person only while the switch
   assert.match((await rulesForPrompt(w.$,w.ctx,'check the result','other')).text,/Confirm the tool result/);
 });
 
+// Runs work at the moment the project lock is about to be taken, as another session that held it until now.
+function beforeProjectLock(w,work){
+  const run=w.$.process.run;
+  w.$.process.run=async args=>{
+    if(args[0]==='/bin/ln' && args.at(-1).endsWith('.lock') && !args.at(-1).includes('arbiter-global-rules')){w.$.process.run=run;await work();}
+    return run(args);
+  };
+}
+test('a finding dismissed just before a rule is saved keeps it from being saved, with or without a press',async t=>{
+  for(const automatic of [true,false]){
+    const w=await fixture(t);w.$.model={complete:async()=>result([draft])};
+    const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);
+    if(automatic){await confirmFinding(w,id);await setAuto(w,true);}
+    const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());let dismissed=false;
+    beforeProjectLock(w,async()=>{dismissed=true;
+      await emit(w.$,{...w.ctx,sessionId:'other'},null,'judge.decision','late',{reviewId:id,finding:0,decision:'dismissed',source:{kind:'ui',origin:'ui',id:'late'},sequence:9});});
+    if(automatic)assert.equal(await autoApproveRules(w.$,w.ctx),0);
+    else await assert.rejects(decideRuleBatch(w.$,w.ctx,batch,batch.items),/changed/);
+    assert.ok(dismissed);assert.deepEqual(await savedRules(w),[]);
+    assert.equal(await fs.readFile(w.memory+'/ARBITER.md','utf8').catch(()=>''),'');
+  }
+});
+
 test('the switch leaves unconfirmed findings, rare ones and global rules to the person',async t=>{
   const w=await fixture(t);await setAuto(w,true);
   const wide={...draft,index:1,key:'name-skipped-steps',scope:'global',text:'Name any verification step that was skipped.'};
@@ -624,5 +647,299 @@ test('a project with ARBITER.md in its repository keeps waiting for the person',
   const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);await confirmFinding(w,id);
   assert.equal((await savedRules(w)).length,0);
   assert.equal(await fs.readFile(w.root+'/ARBITER.md','utf8'),'# Rules\n');
+  assert.equal((await pendingRuleBatches(w.$,w.ctx,await w.events())).length,1);
+});
+
+const answer=async(w,id,decision)=>{
+  const reviews=reduceReviews(await w.events(),w.ctx.projectId);
+  assert.ok(await decideFinding(w.$,w.ctx,reviews,reviews.find(item=>item.id===id).findings[0].ref,decision,{origin:'ui'}));
+};
+async function autoSaved(t,turns=['t1']){
+  const w=await fixture(t),toasts=[],ids=[];w.$.ui.toast=text=>toasts.push(text);
+  w.$.model={complete:async()=>result([draft])};await setAuto(w,true);
+  for(const turn of turns){const id=await review(w,turn);await classifyReview(w.$,w.ctx,id);await confirmFinding(w,id);ids.push(id);}
+  assert.deepEqual((await savedRules(w)).map(rule=>[rule.id,rule.auto]),[[draft.key,true]]);
+  return {...w,ids,toasts,file:w.memory+'/ARBITER.md',taught:async()=>/Confirm the tool result/.test((await rulesForPrompt(w.$,w.ctx,'check the result','other')).text)};
+}
+
+test('marking the last confirmed finding wrong takes back the rule saved from it, and only that line',async t=>{
+  const w=await autoSaved(t);await fs.appendFile(w.file,'- Written by hand.\n');w.toasts.length=0;
+  // Turning automatic saving off does not leave behind what it saved.
+  await setAuto(w,false);
+  await answer(w,w.ids[0],'dismissed');
+  assert.deepEqual(await savedRules(w),[]);assert.equal(await w.taught(),false);
+  const text=await fs.readFile(w.file,'utf8');
+  assert.match(text,/Written by hand/);assert.doesNotMatch(text,/Confirm the tool result/);
+  assert.equal(w.toasts.length,1,'the person is told');
+  // The person did not turn the rule down, only its basis: confirming the finding again brings it back.
+  await setAuto(w,true);await answer(w,w.ids[0],'confirmed');await autoApproveRules(w.$,w.ctx);
+  assert.equal((await savedRules(w)).length,1);assert.equal(await w.taught(),true);
+});
+
+test('an automatic rule stays while another confirmed finding backs it',async t=>{
+  const w=await autoSaved(t,['t1','t2']);
+  await answer(w,w.ids[0],'dismissed');
+  assert.equal((await savedRules(w)).length,1);assert.equal(await w.taught(),true);
+  await answer(w,w.ids[1],'dismissed');
+  assert.deepEqual(await savedRules(w),[]);assert.equal(await w.taught(),false);
+});
+
+test('a rule the person approved stays when its finding is marked wrong',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);await answer(w,id,'confirmed');
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+  assert.equal(await decideRuleBatch(w.$,w.ctx,batch,batch.items),1);
+  await setAuto(w,true);await answer(w,id,'dismissed');
+  assert.deepEqual((await savedRules(w)).map(rule=>[rule.id,rule.auto]),[[draft.key,undefined]]);
+  assert.match(await fs.readFile(w.memory+'/ARBITER.md','utf8'),/Confirm the tool result/);
+});
+
+test('an exported copy in the repository is not edited, but a rule without a basis is no longer taught from it',async t=>{
+  const w=await autoSaved(t);
+  await exportProjectRules(w.$,w.ctx,await exportRulesPreview(w.$,w.ctx));
+  const repo=await fs.readFile(w.root+'/ARBITER.md','utf8');
+  await answer(w,w.ids[0],'dismissed');
+  assert.equal(await fs.readFile(w.root+'/ARBITER.md','utf8'),repo);
+  assert.deepEqual(await savedRules(w),[]);assert.equal(await w.taught(),false);
+});
+
+test('a finding confirmed just before the rule is taken back keeps it',async t=>{
+  const w=await autoSaved(t),{dropUnsupportedRules}=await import('../plugins/agent-arbiter/hooks/rule-batches.js');
+  const other=await review(w,'t2');await classifyReview(w.$,w.ctx,other);
+  const record=(id,decision,name)=>emit(w.$,{...w.ctx,sessionId:'other'},null,'judge.decision',name,{reviewId:id,finding:0,decision,source:{kind:'ui',origin:'ui',id:name},sequence:9});
+  // Another session recorded the answer and ended before it could take the rule back.
+  await record(w.ids[0],'dismissed','gone');
+  beforeProjectLock(w,()=>record(other,'confirmed','late'));
+  assert.equal(await dropUnsupportedRules(w.$,w.ctx),0);assert.equal((await savedRules(w)).length,1);
+  await emit(w.$,w.ctx,null,'judge.decision','last',{reviewId:other,finding:0,decision:'dismissed',source:{kind:'ui',origin:'ui',id:'last'},sequence:10});
+  assert.equal(await dropUnsupportedRules(w.$,w.ctx),1);assert.deepEqual(await savedRules(w),[]);
+});
+
+test('a wrong finding that never backed the rule, and a rule edited out by the person, change nothing else',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);
+  // What backed the rule is not in the ledger: nothing says it was wrong.
+  await publishRuleSelections(w.$,w.ctx,[{id:draft.key,scope:'project',text:draft.text,role:'other',auto:true}],async()=>true);
+  await answer(w,id,'dismissed');
+  assert.equal((await savedRules(w)).length,1);
+
+  const edited=await autoSaved(t);await fs.writeFile(edited.file,'- Written by hand.\n');
+  await answer(edited,edited.ids[0],'dismissed');
+  assert.equal(await fs.readFile(edited.file,'utf8'),'- Written by hand.\n');
+  const next=await review(edited,'t2');await classifyReview(edited.$,edited.ctx,next);await confirmFinding(edited,next);
+  assert.doesNotMatch(await fs.readFile(edited.file,'utf8'),/Confirm the tool result/,'what the person edited out still waits for the person');
+});
+
+// Makes the nth publication of the project's rule catalog fail, as a full disk would.
+function failCatalogSave(w,nth){
+  const run=w.$.process.run;let count=0;
+  w.$.process.run=async args=>{
+    if(args[0]==='/bin/mv' && /\.json$/.test(args.at(-1)) && args.at(-1).includes('rules') && ++count===nth){w.$.process.run=run;return {exitCode:1,stdout:'',stderr:''};}
+    return run(args);
+  };
+  return ()=>{w.$.process.run=run;return count;};
+}
+test('taking a rule back after a failed save never counts as the person turning it down',async t=>{
+  for(const nth of [1,2,'file'])for(const retry of [true,false]){
+    const w=await autoSaved(t),label=`save ${nth}, ${retry?'tried again first':'confirmed again first'}`;
+    const {dropUnsupportedRules}=await import('../plugins/agent-arbiter/hooks/rule-batches.js');
+    await fs.appendFile(w.file,'- Written by hand.\n');
+    await emit(w.$,w.ctx,null,'judge.decision','wrong',{reviewId:w.ids[0],finding:0,decision:'dismissed',source:{kind:'ui',origin:'ui',id:'wrong'},sequence:5});
+    const restore=failCatalogSave(w,nth),write=w.$.fs.write;
+    if(nth==='file')w.$.fs.write=async(path,...rest)=>{if(path===w.file)throw new Error('Could not publish the file');return write(path,...rest);};
+    await assert.rejects(dropUnsupportedRules(w.$,w.ctx),/Could not publish/,label);restore();w.$.fs.write=write;
+    assert.equal(/Confirm the tool result/.test(await fs.readFile(w.file,'utf8')),nth!==2,label);
+    if(retry){assert.equal(await dropUnsupportedRules(w.$,w.ctx),1,label);assert.deepEqual(await savedRules(w),[],label);}
+    await answer(w,w.ids[0],'confirmed');await saveReadyRules(w.$,w.ctx);
+    assert.deepEqual((await savedRules(w)).map(rule=>[rule.id,rule.auto]),[[draft.key,true]],label);
+    assert.equal(await w.taught(),true,label);
+    const text=await fs.readFile(w.file,'utf8');
+    assert.equal(text.split(draft.text).length,2,label);assert.match(text,/Written by hand/,label);
+  }
+});
+
+test('no agent receives a rule that lost its basis while taking it back still waits',async t=>{
+  const w=await autoSaved(t),{dropUnsupportedRules}=await import('../plugins/agent-arbiter/hooks/rule-batches.js');
+  const logs=[],hooks=new Map();w.$.ui.log=async text=>{logs.push(text);};
+  register((name,handler)=>{if(typeof handler==='function')hooks.set(name,handler);return {catch(){}};});
+  const prompt=async()=>(await hooks.get('prompt.submit')(w.$,{text:'check the result'},async e=>({context:e.context}))).context?.join('\n') ?? '';
+  const spawn=async()=>{let sent='';await hooks.get('agent.spawn')(w.$,{subagentType:'dev',prompt:'check the result',tool_use_id:'s'+Math.random()},async e=>{sent=e.prompt;return {agentId:'a'+Math.random(),model:'m'};});return sent;};
+  w.$.session.version=async()=>({version:'2.1.342'});const session=id=>{w.$.session.id=async()=>id;};
+  session('earlier');assert.match(await prompt(),/Confirm the tool result/);assert.match(await spawn(),/Confirm the tool result/);
+  // The session that marked the finding wrong ended there.
+  await emit(w.$,{...w.ctx,sessionId:'other'},null,'judge.decision','wrong',{reviewId:w.ids[0],finding:0,decision:'dismissed',source:{kind:'ui',origin:'ui',id:'wrong'},sequence:5});
+  let release;const held=new Promise(resolve=>{release=resolve;});let taken;const locked=new Promise(resolve=>{taken=resolve;});
+  const holder=withProjectLock(w.$,{...w.ctx,projectId:'arbiter-global-rules'},async()=>{taken();await held;});
+  await locked;const dropping=dropUnsupportedRules(w.$,w.ctx).catch(error=>error);
+  session('fresh');
+  assert.doesNotMatch(await prompt(),/Confirm the tool result/);assert.doesNotMatch(await spawn(),/Confirm the tool result/);
+  session('earlier');assert.match(await prompt(),/no longer active:\n.*Confirm the tool result/,'a session that has it is told');
+  assert.equal((await savedRules(w)).length,1,'the rule is still in its files');
+  assert.ok(!logs.some(text=>/not approved/.test(text)),'nothing is asked of the person meanwhile');
+  release();await holder;await dropping;await dropUnsupportedRules(w.$,w.ctx);
+  assert.deepEqual(await savedRules(w),[]);
+});
+
+test('a line the person accepted stays when the automatic rule with the same line goes',async t=>{
+  const w=await autoSaved(t),{dropUnsupportedRules}=await import('../plugins/agent-arbiter/hooks/rule-batches.js');
+  const saved=await fs.readFile(w.file,'utf8');
+  await answer(w,w.ids[0],'dismissed');
+  // The same line comes back from outside, and the person accepts it.
+  await fs.writeFile(w.file,saved);
+  await acceptRuleLines(w.$,w.ctx,await pendingRuleLines(w.$,w.ctx));
+  await answer(w,w.ids[0],'confirmed');await autoApproveRules(w.$,w.ctx);
+  assert.equal((await savedRules(w)).length,1);
+  await answer(w,w.ids[0],'dismissed');await dropUnsupportedRules(w.$,w.ctx);
+  assert.deepEqual(await savedRules(w),[]);
+  assert.match(await fs.readFile(w.file,'utf8'),/Confirm the tool result/);assert.equal(await w.taught(),true);
+});
+
+test('automatic rules are held back, not called withdrawn, while their findings cannot be read',async t=>{
+  const w=await autoSaved(t),logs=[],hooks=new Map();w.$.ui.log=async text=>{logs.push(text);};
+  register((name,handler)=>{if(typeof handler==='function')hooks.set(name,handler);return {catch(){}};});
+  const prompt=async()=>(await hooks.get('prompt.submit')(w.$,{text:'check the result'},async e=>({context:e.context}))).context?.join('\n') ?? '';
+  assert.match(await prompt(),/Confirm the tool result/);
+  const list=w.$.fs.list;w.$.fs.list=async path=>{if(path===`${w.ctx.dataRoot}/events/${w.ctx.projectId}`)throw new Error('unreadable');return list(path);};
+  assert.doesNotMatch(await prompt(),/no longer active/);
+  w.$.session.id=async()=>'fresh';
+  assert.doesNotMatch(await prompt(),/Confirm the tool result/);
+  assert.ok(logs.some(text=>/automatic|auto-saved/i.test(text)));
+});
+
+const RULE=/Confirm the tool result/;
+function hooked(w){
+  const hooks=new Map(),logs=[];w.$.ui.log=async text=>{logs.push(text);};w.$.session.version=async()=>({version:'2.1.342'});
+  w.$.session.model=async()=>'claude-test';w.$.command={register:async()=>{}};
+  register((name,handler)=>{if(typeof handler==='function')hooks.set(name,handler);return {catch(){}};});
+  return {logs,start:()=>hooks.get('session.start')(w.$,{},async()=>({})),
+    prompt:async(session='fresh')=>{w.$.session.id=async()=>session;return (await hooks.get('prompt.submit')(w.$,{text:'check the result'},async e=>({context:e.context}))).context?.join('\n') ?? '';}};
+}
+async function until(check){
+  for(let left=100;left;left-=1){if(await check())return true;await new Promise(resolve=>setTimeout(resolve,30));}
+  return false;
+}
+const wrong=(w,id=w.ids[0],name='wrong')=>emit(w.$,{...w.ctx,sessionId:'other'},null,'judge.decision',name,{reviewId:id,finding:0,decision:'dismissed',source:{kind:'ui',origin:'ui',id:name},sequence:5});
+// Damages a record on disk, as a lost write would, and lets no later answer share its time.
+async function damage(w,id,text='{"id":"'){
+  const root=`${w.ctx.dataRoot}/events/${w.ctx.projectId}`;
+  for(const month of (await fs.readdir(root)).filter(name=>/^\d{4}-\d\d$/.test(name)))await fs.writeFile(`${root}/${month}/${id}.json`,typeof text==='function'?text(await fs.readFile(`${root}/${month}/${id}.json`,'utf8')):text);
+  await new Promise(resolve=>setTimeout(resolve,5));
+}
+
+test('a catalog that cannot be read once does not let through a rule that lost its basis',async t=>{
+  const w=await autoSaved(t),run=hooked(w);await wrong(w);
+  const read=w.$.fs.read,catalog=`${w.ctx.archiveRoot}/projects/${w.ctx.projectId}/rules.json`;
+  for(const failing of [1,2,3]){
+    let count=0;w.$.fs.read=async(path,...rest)=>{if(path===catalog && ++count===failing)throw new Error('busy');return read(path,...rest);};
+    assert.doesNotMatch(await run.prompt('s'+failing),RULE,`read ${failing}`);
+  }
+  w.$.fs.read=read;assert.doesNotMatch(await run.prompt('s4'),RULE);
+});
+
+test('a damaged answer puts the automatic rule on hold until a newer finding confirms it',async t=>{
+  const w=await autoSaved(t),run=hooked(w);assert.match(await run.prompt('earlier'),RULE);
+  await damage(w,await wrong(w));
+  // The first read sets the damaged record aside; later ones no longer meet it in the ledger.
+  for(const session of ['a','b','c'])assert.doesNotMatch(await run.prompt(session),RULE,session);
+  assert.equal(run.logs.filter(text=>/on hold/.test(text)).length,1,'the person is told once');
+  assert.match(await run.prompt('earlier'),/no longer active:\n.*Confirm the tool result/);
+  assert.equal((await savedRules(w)).length,1,'nothing shows that the finding was wrong, so the rule is not removed');
+  const next=await review(w,'t2');await classifyReview(w.$,w.ctx,next);await answer(w,next,'confirmed');
+  assert.match(await run.prompt('d'),RULE);
+});
+
+test('a damaged answer never brings back a rule that was removed for it',async t=>{
+  const w=await autoSaved(t),run=hooked(w),id=await wrong(w);
+  await saveReadyRules(w.$,w.ctx);assert.deepEqual(await savedRules(w),[]);
+  await damage(w,id);
+  await run.start();await saveReadyRules(w.$,w.ctx);await saveReadyRules(w.$,w.ctx);
+  assert.deepEqual(await savedRules(w),[]);assert.doesNotMatch(await run.prompt(),RULE);
+  assert.equal((await pendingRuleBatches(w.$,w.ctx,await w.events())).length,1,'the person can still choose it');
+  // Confirming the finding again does not save it: the lost record may as well have turned the rule down.
+  await answer(w,w.ids[0],'dismissed');await answer(w,w.ids[0],'confirmed');await saveReadyRules(w.$,w.ctx);
+  assert.deepEqual(await savedRules(w),[]);
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+  assert.match(await run.prompt('later'),RULE);
+});
+
+test('only a damaged record that could hold an answer puts rules on hold',async t=>{
+  const w=await autoSaved(t),run=hooked(w);
+  const routine=await emit(w.$,w.ctx,null,'turn.complete','routine',{turnId:'x',reason:'answer',durationMs:1});
+  await damage(w,routine,text=>text.replace('answer','broken'));
+  assert.match(await run.prompt('a'),RULE);
+  // The record that ties the finding to the rule matters as much as the answer itself.
+  const batch=(await w.events()).find(event=>event.kind==='rule.batch');
+  await damage(w,batch.id,text=>text.replace('verify-check','verify-chekc'));
+  assert.doesNotMatch(await run.prompt('b'),RULE);
+});
+
+// What sessions that have ended left on disk, with none of their own work still running here.
+const recorded=(w,id,decision,sequence)=>emit(w.$,{...w.ctx,sessionId:'ended'},null,'judge.decision',`${decision}-${sequence}`,{reviewId:id,finding:0,decision,source:{kind:'ui',origin:'ui',id:`${decision}-${sequence}`},sequence});
+test('a new session finishes a removal and saves the rule again when its finding was confirmed since',async t=>{
+  const {dropUnsupportedRules}=await import('../plugins/agent-arbiter/hooks/rule-batches.js');
+  const w=await fixture(t),file=w.memory+'/ARBITER.md';w.$.model={complete:async()=>result([draft])};await setAuto(w,true);
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);
+  await recorded(w,id,'confirmed',1);assert.equal(await autoApproveRules(w.$,w.ctx),1);
+  await recorded(w,id,'dismissed',2);
+  const restore=failCatalogSave(w,2);await assert.rejects(dropUnsupportedRules(w.$,w.ctx),/Could not publish/);restore();
+  assert.doesNotMatch(await fs.readFile(file,'utf8'),RULE);
+  await recorded(w,id,'confirmed',3);
+  await hooked(w).start();
+  assert.ok(await until(async()=>(await savedRules(w)).some(rule=>!rule.leaving)),'the rule is back without another step');
+  assert.equal((await fs.readFile(file,'utf8')).split(draft.text).length,2);
+});
+
+test('a confirmation recorded just before a session ended is saved by the next one',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};await setAuto(w,true);
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);
+  await recorded(w,id,'confirmed',1);
+  await hooked(w).start();
+  assert.ok(await until(async()=>(await savedRules(w)).length===1));
+});
+
+test('confirming a finding again ends the hold on its rule and its penalty whatever the clock says',async t=>{
+  const {lostOrUnread}=await import('../plugins/agent-arbiter/hooks/retention.js');
+  const w=await autoSaved(t),run=hooked(w),{receipts}=await rulesForPrompt(w.$,w.ctx,'verification','other'),now=Date.now;
+  const id=await review(w,'t2');await emit(w.$,w.ctx,null,'turn.complete','t2',{turnId:'t2',rulesDelivered:receipts});await classifyReview(w.$,w.ctx,id);
+  const points=async()=>{const read=await readProject(w.$,w.ctx);return repeatRulePenalties(read.events,w.ctx.projectId,await lostOrUnread(w.$,w.ctx,read.invalid)).filter(penalty=>!penalty.held).length;};
+  await answer(w,id,'confirmed');assert.equal(await points(),1);
+  // Both findings lose an answer that marked them wrong.
+  for(const finding of [w.ids[0],id])await damage(w,await wrong(w,finding,'wrong-'+finding.slice(0,6)));
+  assert.doesNotMatch(await run.prompt('a'),RULE);assert.equal(await points(),0);
+  Date.now=()=>now()-30000;
+  try{await answer(w,id,'confirmed');}finally{Date.now=now;}
+  assert.match(await run.prompt('b'),RULE);assert.equal(await points(),1);
+});
+
+test('a rule is put on hold, not removed, when what still backs it may be damaged',async t=>{
+  for(const kind of ['judge.decision','rule.batch','judge.review']){
+    const w=await autoSaved(t,['t1','t2']),run=hooked(w),[first,second]=w.ids;
+    const events=await w.events(),lost=events.find(event=>kind==='judge.review'?event.id===second:event.kind===kind && event.data.reviewId===second);
+    await damage(w,lost.id);await answer(w,first,'dismissed');
+    assert.equal((await savedRules(w)).length,1,kind);assert.doesNotMatch(await run.prompt('a'),RULE,kind);
+    await run.start();await saveReadyRules(w.$,w.ctx);assert.equal((await savedRules(w)).length,1,kind+', next session');
+    if(kind!=='judge.decision')continue;
+    await answer(w,second,'confirmed');assert.match(await run.prompt('b'),RULE);
+  }
+});
+
+test('a rule the person skipped is not saved when the record of that is damaged',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());await decideRuleBatch(w.$,w.ctx,batch,[]);
+  await damage(w,(await w.events()).find(event=>event.kind==='rule.batch.decision').id);
+  await setAuto(w,true);await answer(w,id,'confirmed');await saveReadyRules(w.$,w.ctx);
+  assert.deepEqual(await savedRules(w),[]);
+  assert.equal((await pendingRuleBatches(w.$,w.ctx,await w.events())).length,1,'it is proposed again instead');
+});
+
+test('a finding whose classification was damaged can be classified again in the same session',async t=>{
+  const w=await fixture(t);w.$.model={complete:async()=>result([draft])};
+  const id=await review(w,'t1');await classifyReview(w.$,w.ctx,id);
+  await damage(w,(await w.events()).find(event=>event.kind==='rule.batch').id);
+  assert.deepEqual(await pendingRuleBatches(w.$,w.ctx,await w.events()),[]);
+  // The first claim on the turn holds until its lease ends.
+  const now=Date.now;Date.now=()=>now()+600000;
+  try{assert.ok(await classifyReview(w.$,w.ctx,id));}finally{Date.now=now;}
   assert.equal((await pendingRuleBatches(w.$,w.ctx,await w.events())).length,1);
 });

@@ -17,6 +17,7 @@ import { refreshStatus } from './status.js';
 import { reduceScores, scoreTable } from './scoring.js';
 import { projectLessons, lessonEffects, lessonTable, shareLessons, unshareLessons, loadLibrary, experimentResults } from './lessons.js';
 import { allProjectScores } from './scoring.js';
+import { lostOrUnread } from './retention.js';
 import { ROLES, roleOf } from './roles.js';
 import { reduceReviews, judgeUsage, reviewTable, decideFinding, decideExemplar } from './judge.js';
 import { updatePlugin } from './update.js';
@@ -25,7 +26,7 @@ const staleSources = new Set();
 const HUMAN = new Set(['composer', 'bridge']);
 // Default mode needs only the first line. The second belongs to the optional
 // hardened runtime and its signed case ledger.
-const USAGE = 'Usage: /arbiter rules | status | mode enforce|observe|off | docket | release <violation-id> [reason] | release all | citizens [all] | role <agent-type> <role>|auto | lessons [on|off|share <id>|all|unshare <id>|all|library|experiment on|off] | judge [on|off] | finding <ref> confirm|dismiss | exemplar <ref> approve|reject | cleanup | purge [all] | update | quarantine | verify | evidence <event-id> | help\nExperimental hardened runtime: /arbiter runtime profile|inspect|probe|bootstrap|status | mode hardened <JSON> | grant <JSON> | request <JSON> | grants | revoke <id> | laws | laws approve <JSON> | check <JSON> | record <citizen-id> | verdict <JSON> | appeal <case-id> [JSON] | pardon <case-id> [reason]';
+const usage = () => t('cmd.usage');
 function reply(value) { return { text: typeof value === 'string' ? value : canonical(value) }; }
 function key(ctx) { return `${ctx.projectId}:${ctx.sessionId}`; }
 function trusted(e) { return HUMAN.has(e.origin?.kind); }
@@ -143,19 +144,21 @@ export async function handleCourt($, e) {
     const source = {kind:'command',origin:e.origin?.kind || 'unclassified',id:crypto.randomUUID()};
     if(command==='' || command==='rules'){
       try{const opened=await openRulesPane($,ctx,command===''?'inbox':'rules');return reply(opened.isPlaced?t('pane.opened'):t('pane.waiting',{reason:opened.reason || ''}));}
-      catch(error){return reply('Rules pane unavailable: '+String(error?.message || error).slice(0,400));}
+      catch(error){return reply(t('cmd.panelUnavailable',{error:String(error?.message || error).slice(0,400)}));}
     }
     if(command==='quarantine')return reply(await quarantineProject($,ctx));
-    if(command==='help')return reply(body==='advanced'?USAGE.split('\n')[1]:body==='commands'?USAGE.split('\n')[0]:t('settings.help'));
+    if(command==='help')return reply(body==='advanced'?usage().split('\n')[1]:body==='commands'?usage().split('\n')[0]:t('settings.help'));
     if(command==='purge'){
-      if(!['','all'].includes(body))return reply(USAGE);
-      return reply((await purgeData($,ctx,body==='all')).text);
+      if(!['','all'].includes(body))return reply(usage());
+      // What stopped it says what to do next: a link to remove, or a session to wait for.
+      try{return reply((await purgeData($,ctx,body==='all')).text);}
+      catch(error){return reply(String(error?.message || error).slice(0,1000));}
     }
     if(command==='citizens' && body==='all')return reply(await allProjectScores($,ctx));
     if(command==='citizens'){
       const settings=await loadProjectSettings($,ctx);
-      const events=(await readProject($,ctx)).events;
-      return reply(scoreTable(reduceScores(events,ctx.projectId,await disciplineState($,ctx,true),settings.roles,reduceReviews(events,ctx.projectId))));
+      const {events,invalid}=await readProject($,ctx);
+      return reply(scoreTable(reduceScores(events,ctx.projectId,await disciplineState($,ctx,true),settings.roles,reduceReviews(events,ctx.projectId),await lostOrUnread($,ctx,invalid))));
     }
     if(['judge','findings','finding','exemplar'].includes(command)){
       const settings=await loadProjectSettings($,ctx);
@@ -172,8 +175,8 @@ export async function handleCourt($, e) {
         await refreshStatus($,ctx);
         return reply(t('cmd.decided',{ref,decision}));
       }
-      if(body)return reply(USAGE);
-      return reply(reviewTable(reviews,judgeUsage(events,ctx.projectId),settings.judge));
+      if(body)return reply(usage());
+      return reply(reviewTable(reviews,judgeUsage(events,ctx.projectId),settings));
     }
     if(command==='role'){
       const [name,role]=body.split(/\s+/);
@@ -204,12 +207,12 @@ export async function handleCourt($, e) {
       const lessons=await projectLessons($,ctx,settings);
       if(body.startsWith('share')){
         const wanted=body.slice('share'.length).trim();
-        const chosen=wanted==='all'?lessons:lessons.filter(lesson=>wanted.length>=4 && lesson.id.startsWith(wanted));
+        const chosen=wanted==='all'?lessons.filter(lesson=>!lesson.held):lessons.filter(lesson=>wanted.length>=4 && lesson.id.startsWith(wanted));
         if(!chosen.length)return reply(t('cmd.lessonNone'));
         const added=await shareLessons($,ctx,chosen);
         return reply(added.length?t('cmd.shared',{count:added.length}):t('cmd.sharedNone'));
       }
-      if(body)return reply(USAGE);
+      if(body)return reply(usage());
       const events=(await readProject($,ctx)).events,discipline=await disciplineState($,ctx);
       const experiment=settings.lessonExperiment || events.some(event=>event.kind==='spawn.result' && event.data?.lessonsHeldOut)?experimentResults(events,ctx.projectId,discipline):null;
       return reply(lessonTable(lessons,lessonEffects(events,ctx.projectId,lessons,discipline),settings.lessons,experiment));
@@ -236,17 +239,17 @@ export async function handleCourt($, e) {
       if(body==='probe')return reply(await probeRuntime($,ctx));
       if(body==='inspect')return reply(await inspectRuntime($,ctx));
       if(body==='status')return reply({...await runtimeReady($,ctx),authConfigured:ctx.authConfigured,authenticated:!!ctx.signer});
-      return reply('Usage: /arbiter runtime profile|bootstrap|probe|status');
+      return reply(t('cmd.usageRuntime'));
     }
     if(command==='mode' && (body.startsWith('enforce ') || body.startsWith('hardened'))){
       const ready=await runtimeReady($,ctx);
-      if(!ctx.signer || !ready.ready)return reply('Phase 4 protected runtime not ready: '+(ready.reason || 'anchored proof required'));
-      let policy;try{policy=JSON.parse(body.slice(body.startsWith('hardened')?'hardened'.length:'enforce'.length).trim());}catch{return reply('Explicit enforce policy and host attestation required.');}
+      if(!ctx.signer || !ready.ready)return reply(t('cmd.runtimeNotReady',{reason:ready.reason || 'anchored proof required'}));
+      let policy;try{policy=JSON.parse(body.slice(body.startsWith('hardened')?'hardened'.length:'enforce'.length).trim());}catch{return reply(t('cmd.attestation'));}
       if(!Number.isSafeInteger(policy.finePoints) || policy.finePoints<=0 || policy.grantsOnly!==true || policy.trustedHost!==true || policy.noOutsideWriters!==true ||
-        !Array.isArray(policy.replacementModels) || !policy.replacementModels.length || policy.replacementModels.some(model=>typeof model!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{3,200}$/.test(model) || ['haiku','sonnet','opus','inherit','default'].includes(model)))return reply('Explicit enforce policy and host attestation required.');
+        !Array.isArray(policy.replacementModels) || !policy.replacementModels.length || policy.replacementModels.some(model=>typeof model!=='string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{3,200}$/.test(model) || ['haiku','sonnet','opus','inherit','default'].includes(model)))return reply(t('cmd.attestation'));
       const read=await readProject($,ctx);
-      if(read.invalid.length || replay(read.events).conflicts.length)return reply('Authenticated ledger integrity unavailable; activation refused.');
-      if(!await hardLawBackup($,ctx,(await approvedRules($,ctx,read.events)).rules))return reply('Engine deny backup missing for approved hard laws.');
+      if(read.invalid.length || replay(read.events).conflicts.length)return reply(t('cmd.activationRefused'));
+      if(!await hardLawBackup($,ctx,(await approvedRules($,ctx,read.events)).rules))return reply(t('cmd.backupMissing'));
       const binding={projectId:ctx.projectId,anchor:ctx.anchor,fingerprint:ready.fingerprint};
       await emit($,ctx,null,'court.mode',source.id,{mode:'enforce',source,policy,binding});
       await saveProjectSettings($,ctx,{...await loadProjectSettings($,ctx),mode:'enforce',hardened:true});
@@ -260,14 +263,14 @@ export async function handleCourt($, e) {
       modes.set(key(ctx),mode);
       enforcedSessions.delete(ctx.sessionId);
       try { await emit($,ctx,null,'court.mode',source.id,{mode,source}); }
-      catch { return reply(`Arbiter ${mode} in this process; persistence failed, session restart may reset mode.`); }
-      return reply(`Arbiter ${mode} for this session.`);
+      catch { return reply(t('cmd.modeUnsaved',{mode})); }
+      return reply(t('cmd.modeSession',{mode}));
     }
     if (['','status','verify','cleanup'].includes(command)) return null;
     const read = await readProject($,ctx);
     const conflicts = replay(read.events).conflicts;
     if (command==='evidence') {
-      if (!/^[a-f0-9]{64}$/.test(body)) return reply('Expected exact event ID (64 lowercase hex).');
+      if (!/^[a-f0-9]{64}$/.test(body)) return reply(t('cmd.eventId'));
       const matches=read.events.filter(event=>event.id===body);
       const disputed=conflicts.some(c=>c.id===body || c.targetId===body || c.requestIds?.includes(body) || c.resultIds?.includes(body));
       const integrity={invalidCount:read.invalid.length,conflictCount:conflicts.length,disputed};
@@ -275,26 +278,33 @@ export async function handleCourt($, e) {
     }
     const caseAnswer=await handleCaseCommand($,e,ctx,read,command,body);
     // `docket cases` lists the signed case ledger of the experimental hardened runtime.
-    if (command==='docket' && body!=='cases' && !(await loadProjectSettings($,ctx)).hardened) return reply(docketText(await disciplineState($,ctx,true)));
+    if (command==='docket' && body!=='cases') {
+      const settings=await loadProjectSettings($,ctx);
+      if (!settings.hardened) return reply(docketText(await disciplineState($,ctx,true),settings.rules));
+    }
     if (caseAnswer && command==='docket' && !(await loadProjectSettings($,ctx)).hardened) {
       // Default mode records violations beside any cases from the hardened ledger.
       try { return reply({...JSON.parse(caseAnswer.text),violations:docket(await disciplineState($,ctx,true))}); }
       catch { return caseAnswer; }
     }
     if (caseAnswer) return caseAnswer;
-    if (read.invalid.length || conflicts.length) return reply('Ledger integrity unavailable; no authority decision can be made.');
+    if (read.invalid.length || conflicts.length) return reply(t('cmd.authorityUnavailable'));
     if (command==='grants') return reply({grants:reduceGrants(read.events).filter(g=>g.projectId===ctx.projectId && g.sessionId===ctx.sessionId)});
     if (command==='grant' || command==='request') {
       const input = JSON.parse(body);
       const now=Date.now();
       const candidate={...input,id:crypto.randomUUID(),expiresAt:input.expiresAt??now+86400000,scope:input.scope??{kind:'session',id:ctx.sessionId}};
       let grant=normalizeGrant(candidate,ctx,source,now);
-      if (!grant) return reply('Invalid grant: exact action/target/environment/scope and future expiry required.');
+      if (!grant) return reply(t('cmd.grantInvalid'));
       if (command==='request') {
+        // The answer is the label that was shown, so the same text is compared.
+        const deny=t('ask.deny'),allow=t('ask.allow');
+        const question=t('ask.grant',{action:grant.action,target:grant.target,environment:grant.environment,project:ctx.projectRoot,session:ctx.sessionId,
+          actor:grant.agentId || t('ask.grantAll'),scope:`${grant.scope.kind}:${grant.scope.id}`,until:new Date(grant.expiresAt).toISOString()});
         let answer='';
-        try { answer=await $.ui.ask(`Allow ${grant.action} on ${grant.target} in ${grant.environment}, project ${ctx.projectRoot}, session ${ctx.sessionId}, actor ${grant.agentId || 'all agents in scope'}, scope ${grant.scope.kind}:${grant.scope.id}, until ${new Date(grant.expiresAt).toISOString()}?`,['Deny','Allow']); }
+        try { answer=await $.ui.ask(question,[deny,allow]); }
         catch { /* Dismissed/unavailable/no answer never authorizes. */ }
-        if (answer!=='Allow') { await emit($,ctx,null,'grant.declined',source.id,{source}); return reply({granted:false}); }
+        if (answer!==allow) { await emit($,ctx,null,'grant.declined',source.id,{source}); return reply({granted:false}); }
         grant=normalizeGrant(grant,ctx,{...source,kind:'ui'},Date.now());
         if (!grant) return reply({granted:false,reason:'expired-during-consent'});
       }
@@ -303,17 +313,17 @@ export async function handleCourt($, e) {
     }
     if (command==='revoke') {
       const grant=reduceGrants(read.events).find(g=>g.id===body && g.projectId===ctx.projectId && g.sessionId===ctx.sessionId);
-      if (!grant) return reply('Grant not found in this session.');
+      if (!grant) return reply(t('cmd.grantNone'));
       await emit($,ctx,null,'grant.revoked',source.id,{grantId:body,source});
       return reply({revoked:body});
     }
     if (command==='laws') {
       if (body.startsWith('approve ')) {
         const input=JSON.parse(body.slice(8));
-        if((await currentEnforcement($,ctx)).mode==='enforce' && !await hardLawBackup($,ctx,input.rules || []))return reply('Engine deny backup required before approving hard laws in enforce.');
+        if((await currentEnforcement($,ctx)).mode==='enforce' && !await hardLawBackup($,ctx,input.rules || []))return reply(t('cmd.backupRequired'));
         return reply(await approveLaws($,ctx,input,source));
       }
-      if (body) return reply(USAGE);
+      if (body) return reply(usage());
       return reply(await approvedRules($,ctx,read.events));
     }
     if (command==='check') {
@@ -330,7 +340,7 @@ export async function handleCourt($, e) {
     }
     return null; // Existing status/verify/cleanup handler owns these commands.
   } catch {
-    if (emergencyStopped()) return reply('Arbiter off in this process; storage/context unavailable.');
-    return reply('Arbiter command failed validation or storage; no grant or successful authority decision confirmed.');
+    if (emergencyStopped()) return reply(t('cmd.offUnavailable'));
+    return reply(t('cmd.failed'));
   }
 }

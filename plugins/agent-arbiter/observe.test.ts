@@ -138,7 +138,7 @@ test('startup registers the court command and verify reads the observed project'
   expect(w.events().filter(e => e.kind === 'session.start')).toHaveLength(1)
   const result = await $.command.run({ command: 'arbiter', args: 'verify' })
   expect(result.text).toContain('Events: 1')
-  expect(result.text).toContain('Invalid: 0')
+  expect(result.text).toContain('Corrupt: 0')
   expect(w.warnings).toHaveLength(0)
 })
 

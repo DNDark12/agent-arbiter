@@ -6,13 +6,14 @@ import { roleOf } from './roles.js';
 import { readProject } from './events.js';
 import { reduceReviews } from './judge.js';
 import { repeatRulePenalties } from './rule-batches.js';
+import { lostOrUnread } from './retention.js';
 
 const runKey = (sessionId, agentId) => `${sessionId}:${agentId}`;
 const BASE_TRUST = 100;
 const USAGE = { inputTokens: 'input_tokens', outputTokens: 'output_tokens',
   cacheReadTokens: 'cache_read_input_tokens', cacheWriteTokens: 'cache_creation_input_tokens' };
-const COUNTERS = ['runs', 'cleanRuns', 'interruptedRuns', 'warnings', 'fines', 'detentions', 'points', 'ruleRepeatPoints',
-  ...Object.keys(USAGE), 'usageTurns', 'durationMs', 'reviews', 'openFindings'];
+const COUNTERS = ['runs', 'cleanRuns', 'interruptedRuns', 'warnings', 'fines', 'detentions', 'points', 'ruleRepeatPoints', 'ruleRepeatHeld',
+  ...Object.keys(USAGE), 'usageTurns', 'durationMs', 'reviews', 'undetermined', 'openFindings'];
 const emptyCounters = () => Object.fromEntries(COUNTERS.map(field => [field, 0]));
 const scoreAverage = (sum, count) => count ? Math.round(sum / count) : null;
 const sortRows = (left, right) => left.name.localeCompare(right.name) || left.kind.localeCompare(right.kind) ||
@@ -49,8 +50,9 @@ function finishRow({ groups, ...row }) {
 
 // discipline: the state from reduceDiscipline. overrides: roles the person set.
 // reviews: the judge's reviews from reduceReviews; a review with a dismissed
-// finding is withdrawn and does not count toward quality.
-export function reduceScores(events, projectId, discipline, overrides = {}, reviews = []) {
+// finding is withdrawn and does not count toward quality. losses: from lostOrUnread; points for
+// repeating a rule wait while a damaged record may have withdrawn the finding behind them.
+export function reduceScores(events, projectId, discipline, overrides = {}, reviews = [], losses = []) {
   const rows = new Map(), runs = new Map(), mainTurns = new Map(), requests = new Map(), sessionMain = new Map();
   const rowFor = summary => {
     const kind = summary.kind === 'main' ? 'main' : 'subagent';
@@ -116,10 +118,11 @@ export function reduceScores(events, projectId, discipline, overrides = {}, revi
     if (record.sanction === 'fine') row.fines += 1;
     if (record.sanction === 'detain') { row.detentions += 1; if (record.status === 'active') row.detained = true; }
   }
-  for (const penalty of repeatRulePenalties(list, projectId)) {
+  for (const penalty of repeatRulePenalties(list, projectId, losses)) {
     const run = penalty.agentId && runs.get(runKey(penalty.sessionId, penalty.agentId));
     const row = penalty.agentId ? run?.row : mainTurns.get(runKey(penalty.sessionId, penalty.turnId));
     if (!row) continue;
+    if (penalty.held) { row.ruleRepeatHeld += penalty.points; continue; }
     row.points += penalty.points;
     row.ruleRepeatPoints += penalty.points;
     if (run) run.strikes += 1;
@@ -130,7 +133,12 @@ export function reduceScores(events, projectId, discipline, overrides = {}, revi
       (review.citizen?.definition ? rowFor(review.citizen) : null);
     if (!row) continue;
     row.openFindings += review.findings.filter(finding => finding.state === 'open').length;
-    if (review.disputed || review.quality === null) continue;
+    if (review.disputed) continue;
+    if (review.quality === null) {
+      // Judged, with nothing left to score. Another agent's complaint is no review of its own.
+      if (!review.plaintiff) row.undetermined += 1;
+      continue;
+    }
     row.reviews += 1;
     addQualityGroup(row.groups, review.role, review.difficulty, 1, review.quality);
   }
@@ -156,7 +164,7 @@ export function scoreTable(rows) {
       t('tbl.scoreRow', { ...row, who, clean: row.cleanRuns }) + (row.detained ? t('tbl.detained') : '');
     const quality = scoreQuality(row);
     return `${line}${row.openFindings ? t('tbl.findingsOpen', { count: row.openFindings }) : ''}\n  ` +
-      [scoreUsage(row), ...(quality.length ? quality : [t('pane.qualityNone')])].join('\n  ');
+      [scoreUsage(row), ...(quality.length ? quality : [t(row.undetermined ? 'pane.qualityUndetermined' : 'pane.qualityNone')])].join('\n  ');
   })].join('\n');
 }
 
@@ -167,10 +175,11 @@ export async function allProjectScoreRows($, ctx) {
   if (await $.fs.exists(base)) {
     for (const entry of await $.fs.list(base)) {
       if (entry.kind !== 'dir' || entry.isLink || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
-      let events;
-      try { events = (await readProject($, { ...ctx, projectId: entry.name, dataRoot: ctx.archiveRoot, signer: null, authConfigured: false, authError: false })).events; }
+      const project = { ...ctx, projectId: entry.name, dataRoot: ctx.archiveRoot, signer: null, authConfigured: false, authError: false };
+      let events, invalid;
+      try { ({ events, invalid } = await readProject($, project)); }
       catch { continue; }
-      const rows = reduceScores(events, entry.name, reduceDiscipline(events, entry.name), {}, reduceReviews(events, entry.name));
+      const rows = reduceScores(events, entry.name, reduceDiscipline(events, entry.name), {}, reduceReviews(events, entry.name), await lostOrUnread($, project, invalid));
       if (rows.length) projects += 1;
       for (const row of rows) {
         const key = `${row.kind}\u0000${row.name}\u0000${row.model ?? ''}`;

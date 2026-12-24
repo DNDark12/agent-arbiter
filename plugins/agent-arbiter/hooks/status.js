@@ -3,7 +3,7 @@
 import { disciplineState } from './discipline.js';
 import { readProjectShared } from './events.js';
 import { reduceReviews, judgeUsage, PENDING_DAYS } from './judge.js';
-import { loadProjectSettings } from './project-rules.js';
+import { autoReviews, loadProjectSettings } from './project-rules.js';
 import { t } from './i18n.js';
 import { sessionTimeline } from './history.js';
 import {replay} from './ledger.js';
@@ -18,24 +18,26 @@ export async function diagnostics($,ctx,failures=0) {
   const read=await readProjectShared($,ctx),state=replay(read.events),settings=await loadProjectSettings($,ctx);
   return {mode:courtDisabled()?'off':settings.mode,events:state.eventCount,runs:state.runs.length,calls:state.toolCalls.length,
     invalid:read.invalid.length,conflicts:state.conflicts.length,parts:read.parts.length,
-    ...statusCounts(await disciplineState($,ctx,true,true),reduceReviews(read.events,ctx.projectId)),failures};
+    ...statusCounts(await disciplineState($,ctx,true,true),reduceReviews(read.events,ctx.projectId),Date.now(),settings),failures};
 }
 
 // decided counts the decisions made on reviews still in their waiting window,
 // so pending and decided share one total: the reviews that asked for a decision.
-export function statusCounts(discipline, reviews, now = Date.now()) {
+// Nothing is pending for the person while a model settles the findings.
+export function statusCounts(discipline, reviews, now = Date.now(), settings = { autoReviews: false }) {
   const recent = reviews.filter(review => now - review.at < PENDING_DAYS * DAY_MS);
   const held = discipline.violations.filter(record => record.sanction === 'detain' && record.status === 'active');
   return { detainee: held.at(-1)?.citizen?.name ?? null, detained: new Set(discipline.violations.filter(record => record.sanction === 'detain' && record.status === 'active')
       .map(record => `${record.sessionId}:${record.agentId}`)).size,
     // An exemplar candidate is a suggestion the person may take or leave: it never counts as a wait.
-    pending: reviews.reduce((sum, review) => sum + review.findings.filter(finding => finding.state === 'open').length, 0),
+    pending: autoReviews(settings) ? 0 : reviews.reduce((sum, review) => sum + review.findings.filter(finding => finding.state === 'open').length, 0),
     decided: recent.reduce((sum, review) => sum + review.findings.filter(finding => ['confirmed', 'dismissed'].includes(finding.state)).length +
       (['approved', 'rejected'].includes(review.exemplar.state) ? 1 : 0), 0) };
 }
 
 // A short sound when something new waits; the person turns it off in /config.
 let soundsOn = true;
+export const soundsEnabled = () => soundsOn;
 export function setSounds(enabled) { soundsOn = enabled !== false; }
 export function chime($, name) {
   if (!soundsOn) return;
@@ -75,7 +77,7 @@ export async function refreshStatus($, ctx) {
       detainedRecords = discipline.violations.filter(record => record.sanction === 'detain' && record.status === 'active');
       agents = sessionTimeline(events, ctx.projectId, ctx.sessionId, { discipline, reviews, now, includeProgress: false })?.agents ?? [];
       if (settings.checklist) checklist = checklistOf(events, ctx.sessionId, now);
-      counts = { ...statusCounts(discipline, reviews, now), judgedToday: judgeUsage(events, ctx.projectId, now).today,
+      counts = { ...statusCounts(discipline, reviews, now, settings), judgedToday: judgeUsage(events, ctx.projectId, now).today,
         violations: discipline.violations.filter(record => record.status === 'active').length };
     }
     // A scan started before a spawn can finish after the scan that saw it.

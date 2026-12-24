@@ -4,13 +4,13 @@
     "name": "DNDark"
   },
   "metadata": {
-    "description": "Agent Arbiter: rules, approvals, discipline, scores, lessons and an advisory judge for Claude Code agents."
+    "description": "Agent Arbiter: safety rules, approvals, accountability, scores, lessons and run reviews for Claude Code agents."
   },
   "plugins": [
     {
       "name": "agent-arbiter",
       "source": "./plugins/agent-arbiter",
-      "description": "Rules, approvals, discipline, scores, lessons and an advisory judge for Claude Code agents.",
+      "description": "Safety rules, approvals, violation tracking, scores, lessons and run reviews for Claude Code agents.",
       "displayName": "Agent Arbiter"
     }
   ]

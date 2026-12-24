@@ -1,12 +1,13 @@
 // Domain operations shared by commands and the native pane. Callers enforce
 // provenance: this module never manufactures a human command origin.
-import {updateProjectSettings,resetProjectRules} from './project-rules.js';
+import {updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUSY} from './project-rules.js';
 import {forgetCaches} from './events.js';
 import {resetDiscipline} from './discipline.js';
+import {resetJudge} from './judge.js';
 import {resetEnforcement,setMasterEnabled} from './control-state.js';
-import {refreshStatus,setSounds} from './status.js';
+import {forgetSnapshots,refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
-import {purgeManagedRuleFiles} from './rule-files.js';
+import {purgeManagedRuleFiles,withRuleLock} from './rule-files.js';
 import {forgetActivity} from './notes.js';
 
 export async function changeProjectMode($,ctx,mode) {
@@ -37,21 +38,95 @@ export async function changeGlobalConfig($,key,value) {
   return result.value;
 }
 
+const PROJECT=/^[a-f0-9]{64}$/;
+// Deletes names in one of Arbiter's own folders and never through a link: it steps into the folder, sees
+// that it stands where its name says, and deletes from there. $1 is the folder Claude keeps plugin
+// data in, which the person may have placed elsewhere. A session that is writing can add a file to a
+// folder just as it goes, so a folder that is left is tried again.
+const REMOVE=`cd -P -- "$1" || exit 1
+base=$(pwd -P); folder=$2; shift 2
+if [ -n "$folder" ]; then
+  [ -e "./$folder" ] || [ -L "./$folder" ] || exit 0
+  cd -P -- "./$folder" || exit 1
+  [ "$(pwd -P)" = "$base/$folder" ] || exit 3
+fi
+for name in "$@"; do
+  /bin/rm -rf -- "./$name" 2>/dev/null || /bin/rm -rf -- "./$name" 2>/dev/null || /bin/rm -rf -- "./$name" || exit 1
+done`;
+const linkFound=path=>new Error(t('cmd.purgeLink',{path}));
+async function present($,path) {
+  if (!await $.fs.exists(path)) return false;
+  if ((await $.fs.stat(path)).isLink) throw linkFound(path);
+  return true;
+}
+// The folders in a folder of Arbiter's own that are named after a project or an anchor.
+async function namedFolders($,path) {
+  if (!await present($,path)) return [];
+  const named=(await $.fs.list(path)).filter(entry=>PROJECT.test(entry.name)),link=named.find(entry=>entry.isLink);
+  if (link) throw linkFound(`${path}/${link.name}`);
+  return named.filter(entry=>entry.kind==='dir').map(entry=>entry.name);
+}
+function withProjectLocks($,ctx,ids,work) {
+  return ids.length ? withProjectLock($,{...ctx,projectId:ids[0]},({held})=>withProjectLocks($,{...ctx,held},ids.slice(1),work)) : work(ctx);
+}
+
+// Every link among Arbiter's folders stops the deletion before anything is deleted: what lies
+// behind one is not Arbiter's to delete, and to pass over it would report data as gone that is not.
+async function purgePlan($,ctx,root,all) {
+  await present($,root);
+  const kinds=['events','quarantine','reservations'],id=ctx.projectId;
+  // The project's records lie in the standard store and in one per hardened anchor, whichever mode
+  // is on now. quarantine: damaged records set aside. reservations: slots held for replacements.
+  const stores=['v1',...(await namedFolders($,`${root}/v2`)).map(anchor=>`v2/${anchor}`)],ids=new Set([id]);
+  await present($,`${root}/v1`);
+  for (const store of stores) for (const kind of kinds) for (const name of await namedFolders($,`${root}/${store}/${kind}`)) if (all) ids.add(name);
+  for (const name of await namedFolders($,`${root}/v1/projects`)) if (all) ids.add(name);
+  return {ids:[...ids].sort(),ledgers:all?stores.map(store=>[store,kinds]):stores.flatMap(store=>kinds.map(kind=>[`${store}/${kind}`,[id]]))};
+}
+
 export async function purgeData($,ctx,all=false) {
-  const root=`${ctx.configRoot}/plugins/data/agent-arbiter`,scope=t(all?'cmd.purgeAll':'cmd.purgeProject');
+  const data=`${ctx.configRoot}/plugins/data`,root=`${data}/agent-arbiter`,scope=t(all?'cmd.purgeAll':'cmd.purgeProject'),own=`v1/projects/${ctx.projectId}`;
   let answer='';
   try { answer=await $.ui.ask(t('cmd.purgeAsk',{scope}),[t('cmd.purgeNo'),t('cmd.purgeYes')]); } catch { /* No answer authorizes nothing. */ }
   if (answer!==t('cmd.purgeYes')) return {deleted:false,text:t('cmd.purgeCancelled')};
-  const targets=all?[root]:[`${ctx.archiveRoot}/events/${ctx.projectId}`,`${ctx.archiveRoot}/projects/${ctx.projectId}`,
-    ...(ctx.dataRoot!==ctx.archiveRoot?[`${ctx.dataRoot}/events/${ctx.projectId}`]:[])];
-  if (!/^[a-f0-9]{64}$/.test(ctx.projectId) || targets.some(path=>!(path===root || path.startsWith(root+'/')) || path.includes('/../'))) throw new Error('Unexpected Arbiter data path');
-  const skipped=await purgeManagedRuleFiles($,ctx,all);
-  const result=await $.process.run(['/bin/rm','-rf','--',...targets]);
-  forgetCaches();resetDiscipline();
-  if (result.exitCode!==0) throw new Error(t('cmd.purgeFailed',{error:`exit ${result.exitCode}`}));
+  if (!PROJECT.test(ctx.projectId) || ctx.archiveRoot!==`${root}/v1`) throw new Error('Unexpected Arbiter data path');
+  const {ids,ledgers}=await purgePlan($,ctx,root,all);
+  const remove=async (folder,names)=>{
+    const {exitCode}=await $.process.run(['/bin/sh','-c',REMOVE,'sh',data,folder,...names]);
+    if (exitCode===3) throw linkFound(`${data}/${folder}`);
+    if (exitCode!==0) throw new Error(t('cmd.purgeFailed',{error:`exit ${exitCode}`}));
+  };
+  // Every lock is taken before anything changes, so a busy project leaves all as it was. The ledger goes
+  // first: a session that took over a lock meanwhile finds nothing a rule could rest on, and what
+  // it saved before is still in the catalog that says which lines are Arbiter's. The project's own
+  // folder goes last, except the lock in it, which stays until it is released.
+  const erase=async ({held})=>{
+    await held();
+    for (const [folder,names] of ledgers) await remove(`agent-arbiter/${folder}`,names);
+    await held();
+    const kept=await purgeManagedRuleFiles($,ctx,all);
+    await held();
+    if (all) await remove('',['agent-arbiter']);
+    else {
+      await remove(`agent-arbiter/${own}`,(await $.fs.list(`${root}/${own}`)).map(entry=>entry.name).filter(name=>name!=='preferences.json.lock'));
+      await held();
+    }
+    return kept;
+  };
+  let skipped;
+  try {
+    // Whoever took a lock over may have written since: once it is done, all of it is deleted again.
+    for (let attempt=0;!skipped;attempt+=1) {
+      let begun=false;
+      try { skipped=await withRuleLock($,ctx,ctx=>withProjectLocks($,ctx,ids,ctx=>{begun=true;return erase(ctx);})); }
+      catch (error) { if (error?.code!==PROJECT_LOCK_BUSY || !begun || attempt>=2) throw error; }
+    }
+  } finally { forgetCaches();resetDiscipline();resetJudge();forgetSnapshots(); }
+  if (!all) await $.process.run(['/bin/rmdir',`${root}/${own}`]); // Fails when another session wrote there since.
   forgetActivity(ctx,all);
   resetEnforcement(all?null:ctx);
   try { $.ui.status(undefined); } catch { /* Best effort. */ }
+  await refreshStatus($,ctx); // The band counts again: nothing it showed is left.
   const summary=t('cmd.purged',{scope});
   return {deleted:true,text:skipped.length
     ? summary+'\n'+t('cmd.purgeRulesSkipped',{files:skipped.join(', ')}) : summary};

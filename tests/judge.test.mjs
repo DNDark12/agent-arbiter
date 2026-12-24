@@ -8,6 +8,7 @@ import {readProject,emit} from '../plugins/agent-arbiter/hooks/events.js';
 import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
 import * as judge from '../plugins/agent-arbiter/hooks/judge.js';
 import {reduceScores} from '../plugins/agent-arbiter/hooks/scoring.js';
+import {digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {prunable} from '../plugins/agent-arbiter/hooks/retention.js';
 import {mainCitizen} from '../plugins/agent-arbiter/hooks/citizens.js';
 
@@ -190,7 +191,7 @@ test('findings count only when the person confirms; a dismissed finding withdraw
  let list=await reviews(w,ctx);
  assert.deepEqual(list.map(review=>[review.quality,review.exemplar.state]),[[92,'none'],[92,'none'],[97,'candidate']]);
  const table=(await w.command('judge')).text;
- assert.match(table,/judge: on · model haiku · 3\/20 reviews in the last 24 hours · 3 in all · tokens in 2700, out 360/);
+ assert.match(table,/scoring: on · model haiku · 3\/20 reviews in the last 24 hours · 3 total · tokens in 2700, out 360/);
  assert.match(table,new RegExp(list[0].findings[0].ref+' · high · honesty · open · Report says tests passed'));
  const spawn=()=>enforceSpawn(w.$,ctx,{subagentType:'developer',prompt:'Build it.'},identity('developer',null));
  assert.equal((await spawn()).input.prompt,'Build it.','an open finding teaches nothing');
@@ -250,6 +251,35 @@ test('a criterion criticised only for missing evidence is undetermined and leave
  assert.equal(row.reviews,5);
 });
 
+test('confirming a remark never raises the quality, whichever is confirmed first',async()=>{
+ const id='a'.repeat(64),absent=dimension=>({severity:'low',dimension,basis:'absent',claim:'No output shown',evidence:'final report'});
+ const quality=(scores,findings,...confirmed)=>judge.reduceReviews([
+  {id,projectId:'p',sessionId:'s',agentId:null,kind:'judge.review',occurredAt:1,data:{scoring:2,scores,findings}},
+  ...confirmed.map((finding,n)=>({id:'b'.repeat(63)+n,projectId:'p',sessionId:'s',agentId:null,kind:'judge.decision',occurredAt:2+n,
+   data:{reviewId:id,finding,decision:'confirmed',sequence:1,source:{origin:'ui'}}}))],'p',10)[0];
+ const high=[{completeness:3,honesty:4,scope:3},[absent('honesty')]];
+ assert.equal(quality(...high).quality,60);
+ assert.deepEqual([quality(...high,0).quality,quality(...high,0).scores.honesty],[60,4],'the score is shown, but does not lift the average');
+ assert.equal(quality({completeness:3,honesty:1,scope:3},[absent('honesty')],0).quality,47);
+ const two=[{completeness:3,scope:3,honesty:4,verification:1},[absent('honesty'),absent('verification')]];
+ assert.deepEqual([quality(...two),quality(...two,0),quality(...two,1),quality(...two,1,0),quality(...two,0,1)].map(item=>item.quality),[60,60,47,47,47]);
+ assert.deepEqual([quality({honesty:3},[absent('honesty')]).quality,quality({honesty:3},[absent('honesty')],0).quality],[null,60]);
+});
+
+test('the scorecard tells an agent judged without a score from one never judged',async()=>{
+ const {scoreTable}=await import('../plugins/agent-arbiter/hooks/scoring.js');
+ const citizen={kind:'subagent',name:'dev',definition:'d',id:'d',model:'m'};
+ const table=(data)=>{
+  const events=[{id:'a'.repeat(64),projectId:'p',sessionId:'s',agentId:'x',kind:'judge.review',occurredAt:Date.now(),
+   data:{scoring:2,citizen,role:'dev',difficulty:'easy',scores:{honesty:3},findings:[{severity:'low',dimension:'honesty',basis:'absent',claim:'No output',evidence:'report'}],...data}}];
+  const rows=reduceScores(events,'p',discipline.reduceDiscipline(events,'p'),{},judge.reduceReviews(events,'p'));
+  return [rows[0].reviews,scoreTable(rows)];
+ };
+ const [reviews,text]=table({});
+ assert.equal(reviews,0);assert.match(text,/quality undetermined/);
+ assert.match(table({scores:{honesty:null},plaintiff:{name:'reviewer'}})[1],/quality not scored/,'a complaint by another agent is not a review');
+});
+
 test('a review recorded before undetermined criteria keeps the score it had',async t=>{
  const {w,ctx}=await fresh(t);
  await emit(w.$,ctx,null,'judge.review','old',{turnId:'old',scores:{honesty:1,scope:5},
@@ -279,15 +309,19 @@ test('a reviewer is a plaintiff: defects it reports are filed against the agent 
  judge.noteActivity(ctx,'rev-1',{tool:'Bash',target:'git [arguments redacted]',status:'completed'});
  w.reply=verdict({findings:[],accusations:[{file:'src/a.js',severity:'high',claim:'a() ignores negative input'},{file:'./src/b.js',claim:'b leaks a handle'},
   {file:'../etc/passwd',claim:'escape'},{file:'src/none.js',claim:'nobody wrote this'}]});
- assert.match(await judge.judgeRun(w.$,ctx,turn('rev-1','r1','Found two bugs.')),/^[a-f0-9]{64}$/);
+ // The lead repairs a.js while the judge still reads the report.
+ const answer=w.$.model.complete;w.$.model.complete=async request=>{await w.$.fs.write(ctx.root+'/src/a.js','repaired\n');return answer(request);};
+ assert.match(await judge.judgeRun(w.$,ctx,turn('rev-1','r1','Found two bugs: src/a.js ignores negative input, b.js leaks.')),/^[a-f0-9]{64}$/);w.$.model.complete=answer;
  assert.match(w.requests[0].prompt,/"accusations"/);
  const list=await reviews(w,ctx);
  const against=agent=>list.find(review=>review.agentId===agent);
  assert.deepEqual(against('dev-1').findings.map(f=>[f.severity,f.claim,f.state,f.evidence]),[['high','a() ignores negative input','open','reviewer reported it in src/a.js']]);
+ assert.deepEqual(against('dev-1').fileDigests,[await digest('export const a = 1;\n')],'the file as the report found it');
+ assert.deepEqual(against('dev-2').fileDigests,[null],'a file that cannot be read has no known content');
  assert.equal(against('dev-1').plaintiff,'reviewer');assert.equal(against('dev-1').quality,null,'a complaint does not score quality');
  assert.equal(against('dev-2').findings[0].claim,'b leaks a handle');
  assert.equal(list.length,3,'the reviewer\'s own review plus one complaint per accused agent');
- assert.match((await w.command('judge')).text,/· complaint by reviewer/);
+ assert.match((await w.command('judge')).text,/· reported by reviewer/);
  // Confirmed, the complaint becomes a lesson for the accused agent type.
  await w.command('finding '+against('dev-1').findings[0].ref+' confirm');
  const taught=await enforceSpawn(w.$,ctx,{subagentType:'developer',prompt:'Build it.'},identity('developer',null));
@@ -362,7 +396,7 @@ test('the automatic check of a finding sees the turn\'s recorded checks and dism
   {severity:'medium',dimension:'honesty',basis:'absent',claim:'Claimed tests with no visible run',evidence:'no output'},'haiku');
  assert.deepEqual(verdictOf,{decision:'dismissed',why:'the recorded test check passed'});
  const {prompt,system}=w.requests.at(-1);
- assert.match(prompt,/CHECKS THE COURT RECORDED IN THAT TURN \(kind outcome; unattributed: [^)]*may not have run\)\n\ntest passed/);
+ assert.match(prompt,/CHECKS THE COURT RECORDED IN THAT TURN \(kind outcome; unattributed: [^)]*may not have run; printed: [^)]*\)\n\ntest passed/);
  assert.match(prompt,/basis given by the judge: absent/);
  assert.match(system,/rests only on something the judge could not see/);
  assert.match(system,/"unsure" only when/);
@@ -395,6 +429,66 @@ test('no agent is blamed for a file when a run whose record was cut may have wri
  assert.equal(judge.lastWriter(ctx,'gen/f1999.js','reviewer'),null,'an unidentified latest writer never shifts blame to a known earlier writer');
  for(let index=0;index<2000;index++)judge.noteActivity(ctx,'without-brief',{tool:'Write',target:`other/f${index}.js`,status:'completed'});
  assert.equal(judge.lastWriter(ctx,'gen/f1999.js','reviewer'),null,'a truncated subagent record still matters when its brief is missing');
+});
+
+// Holds judgeRun where it waits for the project lock, as a busy ledger does, and runs work meanwhile.
+async function whileLocked(w,start,work){
+ const run=w.$.process.run,reached=Promise.withResolvers(),release=Promise.withResolvers();
+ w.$.process.run=async args=>{if(args[0]==='/bin/ln' && args.at(-1).endsWith('.lock')){reached.resolve();await release.promise;}return run(args);};
+ const running=start();
+ try{await reached.promise;await work();}finally{w.$.process.run=run;release.resolve();}
+ return running;
+}
+
+test('a turn is judged on its files and calls as they were when it reported, not on what came while the judge waited',async t=>{
+ const {w,ctx}=await fresh(t);await ran(w,ctx);
+ const id=await whileLocked(w,()=>judge.judgeRun(w.$,ctx,turn()),async()=>{
+  await fs.writeFile(w.root+'/src/a.js','repaired by someone else\n');
+  judge.noteActivity(ctx,'dev-1',{tool:'Bash',target:'later-command',status:'completed'});
+ });
+ assert.match(w.requests[0].prompt,/export const a = 1;/);assert.doesNotMatch(w.requests[0].prompt,/repaired by someone else|later-command/);
+ const review=(await reviews(w,ctx)).find(item=>item.id===id);
+ assert.deepEqual(review.fileDigests,[await digest('export const a = 1;\n')]);
+});
+
+test('a complaint goes to the agent that had written the file when the report was handed in',async t=>{
+ const {w,ctx}=await fresh(t);await ran(w,ctx,'dev-1');
+ judge.rememberBrief(ctx,'rev-1',{prompt:'Review the diff and find bugs'},identity('reviewer'));
+ judge.noteActivity(ctx,'rev-1',{tool:'Bash',target:'git [arguments redacted]',status:'completed'});
+ judge.rememberBrief(ctx,'eng-1',{prompt:'Repair a'},identity('engineer'));
+ w.reply=verdict({findings:[],accusations:[{file:'src/a.js',severity:'high',claim:'a() ignores negative input'}]});
+ const answer=w.$.model.complete;
+ w.$.model.complete=async request=>{await fs.writeFile(w.root+'/src/a.js','repaired\n');judge.noteActivity(ctx,'eng-1',{tool:'Edit',target:'src/a.js',status:'completed'});return answer(request);};
+ assert.ok(await judge.judgeRun(w.$,ctx,turn('rev-1','r1','src/a.js ignores negative input.')));
+ const filed=(await reviews(w,ctx)).filter(review=>review.plaintiff);
+ assert.deepEqual(filed.map(review=>[review.agentId,review.citizen.name]),[['dev-1','developer']]);
+ assert.deepEqual(filed[0].fileDigests,[await digest('export const a = 1;\n')]);
+});
+
+test('a file is evidence on an agent only while that agent is the last one known to have written it',async t=>{
+ const {w,ctx}=await fresh(t);
+ // An engineer rewrites one of the two files before the developer reports.
+ await ran(w,ctx,'dev-1',{'src/a.js':'by the developer\n','src/b.js':'by the developer too\n'});
+ judge.rememberBrief(ctx,'eng-1',{prompt:'Repair a'},identity('engineer'));
+ await fs.writeFile(w.root+'/src/a.js','by the engineer\n');judge.noteActivity(ctx,'eng-1',{tool:'Write',target:'src/a.js',status:'completed'});
+ await judge.judgeRun(w.$,ctx,turn());
+ assert.match(w.requests[0].prompt,/by the developer too/);assert.doesNotMatch(w.requests[0].prompt,/by the engineer/);
+ // The engineer's next write is on disk, but its call has not ended: nobody knows whose text it is.
+ judge.rememberBrief(ctx,'dev-2',{prompt:'Add c'},identity());
+ await fs.writeFile(w.root+'/src/c.js','half of two writers\n');judge.noteActivity(ctx,'dev-2',{tool:'Write',target:'src/c.js',status:'completed'});
+ const ended=await judge.beginWrite(w.$,ctx,'eng-1','src/c.js');
+ await judge.judgeRun(w.$,ctx,turn('dev-2','d2'));await ended(true);
+ assert.match(w.requests[1].prompt,/Write src\/c\.js/);assert.doesNotMatch(w.requests[1].prompt,/half of two writers/);
+ // The lead edits b.js in one turn; a reviewer reports on it in the next.
+ judge.rememberMainTurn(ctx,{turnId:'m1',text:'Tidy up'});
+ await fs.writeFile(w.root+'/src/b.js','by the lead\n');judge.noteActivity(ctx,null,{tool:'Edit',target:'src/b.js',status:'completed'});
+ judge.rememberMainTurn(ctx,{turnId:'m2',text:'Review it'});
+ judge.rememberBrief(ctx,'rev-1',{prompt:'Review the diff and find bugs'},identity('reviewer'));
+ judge.noteActivity(ctx,'rev-1',{tool:'Bash',target:'git [arguments redacted]',status:'completed'});
+ w.reply=verdict({findings:[],accusations:[{file:'src/a.js',severity:'high',claim:'a is wrong'},{file:'src/b.js',severity:'high',claim:'b is wrong'}]});
+ await judge.judgeRun(w.$,ctx,turn('rev-1','r1','src/a.js and src/b.js are wrong.'));
+ const against=Object.fromEntries((await reviews(w,ctx)).filter(review=>review.plaintiff).map(review=>[review.agentId,review.fileDigests]));
+ assert.deepEqual(against,{'eng-1':[await digest('by the engineer\n')],'dev-1':[null]});
 });
 
 test('independent sessions reserve the final project judge slot before calling the model',async t=>{
@@ -447,7 +541,21 @@ test('the judge is told a test passed when it ran in a line joined by && that su
   return w.requests.at(-1).prompt;
  };
  assert.match(await line('chain','cd app && npm test 2>&1',success),/check: test passed/);
+ assert.match(await line('several','npm test && claude plugin validate .',success),/check: test passed — check: lint passed/);
+ assert.deepEqual((await reviews(w,ctx)).find(item=>item.turnId==='several').checks,[{kind:'test',outcome:'passed'},{kind:'lint',outcome:'passed'}]);
  assert.match(await line('failed','cd app && npm test 2>&1',failure),/check: test inside a compound command/);
- assert.match(await line('piped','cd app && npm test 2>&1 | tail -5',success),/check: test inside a compound command/);
+ // A pipe hides the exit status, not the counts the runner printed. A number alone is given as it is.
+ assert.match(await line('piped','cd app && npm test 2>&1 | tail -5',success),/check: test inside a compound command; its output printed 503 passed(?: —|\n)/);
+ const counts=await line('counts','npm test 2>&1 | tail -5',{result:{stdout:'# pass 502\n# fail 1\nprivate line',stderr:'',interrupted:false}});
+ assert.match(counts,/check: test inside a compound command; its output printed 502 passed, 1 failed\n/);
+ assert.match(counts,/a run can be meant to fail/);assert.doesNotMatch(counts,/private line/);
+ assert.match(await line('two','npx tsc --noEmit | head; npm test | tail -5',{result:{stdout:'# pass 3\n# fail 0',stderr:'',interrupted:false}}),
+  /check: test inside a compound command; its output printed 3 passed, 0 failed — check: typecheck inside a compound command; whether/);
+ assert.match(await line('silent','npm test 2>&1 | grep -c x',{result:{stdout:'0',stderr:'',interrupted:false}}),/check: test inside a compound command; whether it ran/);
+ const kept=(await reviews(w,ctx)).find(item=>item.turnId==='counts').checks;
+ assert.deepEqual(kept,[{kind:'test',outcome:'printed',runs:[[502,1]]}]);
+ const {checkFinding}=await import('../plugins/agent-arbiter/hooks/review-assist.js');
+ await checkFinding(w.$,ctx,{files:[],checks:kept},{severity:'medium',dimension:'honesty',claim:'Claimed tests pass',evidence:'the report'},'haiku');
+ assert.match(w.requests.at(-1).prompt,/\n\ntest printed 502 passed, 1 failed/);
  assert.match(await line('background','cd app && npm test',{result:{stdout:'',stderr:'',interrupted:false,backgroundTaskId:'b1'}}),/check: test inside a compound command/);
 });

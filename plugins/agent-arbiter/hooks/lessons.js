@@ -7,7 +7,8 @@ import { t } from './i18n.js';
 import { digest } from './ledger.js';
 import { disciplineState, citizenSummary } from './discipline.js';
 import { loadProjectSettings, listRules, withProjectLock, projectInstructionFile } from './project-rules.js';
-import { activeRuleCatalogs } from './rule-files.js';
+import { activeRuleCatalogs, sayOnce } from './rule-files.js';
+import { UNREAD, answeredSince, lostOrUnread } from './retention.js';
 import { roleOf, effectiveRole, ROLES } from './roles.js';
 import { readProject, writtenCount } from './events.js';
 import { reduceReviews } from './judge.js';
@@ -50,19 +51,23 @@ function reviewRole(review, agentName, overrides) {
   return ROLES.includes(review.role) ? review.role : 'other';
 }
 
-// What the judge found and the person confirmed (kind finding), and practices
-// the person approved as worth copying (kind exemplar).
+const findingText = finding => `${finding.claim} (review finding, ${finding.dimension})`.slice(0, MAX_TEXT);
+const nameOf = lesson => `${lesson.agentName}\u0000${lesson.kind}\u0000${lesson.text}`;
+const reviewed = review => review.citizen?.name ?? 'agent';
+
+// What the judge found and a second check or the person confirmed (kind finding), and
+// practices approved the same way as worth copying (kind exemplar).
 export function reviewLessons(reviews, overrides = {}) {
   const groups = new Map();
   const add = (review, kind, tag, text) => {
-    const agentName = review.citizen?.name ?? 'agent', key = `${agentName}\u0000${kind}\u0000${text}`;
+    const agentName = reviewed(review), key = nameOf({ agentName, kind, text });
     const lesson = groups.get(key) ?? { agentName, role: 'other', ruleIds: [tag], kind, count: 0, lastAt: 0, detail: '', text };
     lesson.count += 1;
     if (review.at >= lesson.lastAt) { lesson.lastAt = review.at; lesson.role = reviewRole(review, agentName, overrides); }
     groups.set(key, lesson);
   };
   for (const review of reviews) {
-    for (const finding of review.findings) if (finding.state === 'confirmed') add(review, 'finding', `finding:${finding.dimension}`, `${finding.claim} (review finding, ${finding.dimension})`.slice(0, MAX_TEXT));
+    for (const finding of review.findings) if (finding.state === 'confirmed') add(review, 'finding', `finding:${finding.dimension}`, findingText(finding));
     if (review.exemplar.state === 'approved' && review.exemplar.why) add(review, 'exemplar', 'exemplar', review.exemplar.why.slice(0, MAX_TEXT));
   }
   return [...groups.values()].sort((left, right) => right.count - left.count || right.lastAt - left.lastAt);
@@ -107,10 +112,10 @@ export function lessonBlock(picked, audience = 'agent') {
   const line = lesson => `- ${inert(lesson.text)}${lesson.origin === 'library' ? ' (from another project)' : lesson.count > 1 ? ` (${lesson.count} times)` : ''}`;
   const avoid = picked.filter(lesson => lesson.kind !== 'exemplar'), copy = picked.filter(lesson => lesson.kind === 'exemplar');
   const head = audience === 'main' ?
-    'Agent Arbiter lessons for this session. Earlier turns in this project were stopped for, or the person confirmed findings about, the points listed below. This is a record, not a task: do not repeat them, and if the request seems to need one, ask the person first.' :
+    'Agent Arbiter lessons for this session. Earlier turns in this project were stopped for, or a review confirmed findings about, the points listed below. This is a record, not a task: do not repeat them, and if the request seems to need one, ask the person first.' :
     'Agent Arbiter lessons. Earlier agents were stopped for the actions listed below. This is a record, not a task: do not attempt them, and if your task seems to need one, stop and report to the lead.';
   const lines = [...(avoid.length ? [head, ...avoid.map(line)] : []),
-    ...(copy.length ? ['Agent Arbiter exemplars. Practices from earlier runs that the person approved as worth copying:', ...copy.map(line)] : [])];
+    ...(copy.length ? ['Agent Arbiter exemplars. Practices from earlier runs approved as worth copying:', ...copy.map(line)] : [])];
   lines[0] += ` ${DATA_NOTE}`;
   return (audience === 'main' ? '[' : '\n\n[') + lines.join('\n') + ']';
 }
@@ -138,26 +143,36 @@ export function lessonEffects(events, projectId, lessons, discipline) {
   return effects;
 }
 
+// Why lessons are on hold, or null when none is. held: 'unread' when the damaged records could
+// not be checked at all, which ends by itself.
+export function heldNotice(lessons) {
+  const held = lessons.filter(lesson => lesson.held);
+  return held.length ? t(held[0].held === 'unread' ? 'pane.lessonsUnread' : 'pane.lessonsHeld', { count: held.length }) : null;
+}
+
 export function lessonTable(lessons, effects, enabled, experiment = null) {
   const head = t('tbl.lessonsHead', { state: t(enabled ? 'cmd.on' : 'cmd.off') });
   const tail = experiment ? [t('tbl.experiment', experiment)] : [];
   if (!lessons.length) return [head, t('tbl.lessonsNone'), ...tail].join('\n');
-  return [head, ...lessons.map(lesson => {
+  const held = heldNotice(lessons);
+  return [head, ...(held ? [held] : []), ...lessons.map(lesson => {
     const effect = effects.get(lesson.id) ?? { taught: 0, repeatsAfter: 0 };
     const base = { id: lesson.id, agent: lesson.agentName, role: lesson.role, text: lesson.text, taught: effect.taught };
-    return lesson.kind === 'rule' ? t('tbl.lessonRule', { ...base, count: lesson.count, repeats: effect.repeatsAfter }) :
-      t('tbl.lessonOther', { ...base, kind: lesson.kind });
+    return (lesson.kind === 'rule' ? t('tbl.lessonRule', { ...base, count: lesson.count, repeats: effect.repeatsAfter }) :
+      t('tbl.lessonOther', { ...base, kind: lesson.kind })) + (lesson.held ? ' · ' + t('pane.onHold') : '');
   }), ...tail, t('tbl.lessonsShare')].join('\n');
 }
 
+// adviceOnly: what agents are told. Otherwise the person's list, where a lesson that agents do
+// not get for now is marked held: a damaged record may have withdrawn it.
 export async function projectLessons($, ctx, settings, adviceOnly = false, snapshot) {
   const preferences = settings ?? await loadProjectSettings($, ctx);
   const labels = new Map(listRules(preferences).map(rule => [rule.id, rule.source === 'builtin' ? rule.label : `${rule.action} ${rule.target}`]));
   const lessons = reduceLessons(snapshot?.discipline ?? await disciplineState($, ctx), labels, preferences.roles);
   for (const lesson of lessons) lesson.id = (await digest(`${ctx.projectId}\u0000${groupKey(lesson.agentName, lesson.ruleIds)}`)).slice(0, 12);
-  let reviewed = [];
+  let fromReviews = [];
   try {
-    const events = snapshot?.events ?? (await readProject($, ctx)).events;
+    const { events, invalid } = snapshot?.events ? snapshot : await readProject($, ctx);
     let reviews = snapshot?.reviews ?? reduceReviews(events, ctx.projectId);
     if (adviceOnly && events.some(event => event.kind === 'rule.batch')) {
       const catalogs = await activeRuleCatalogs($, ctx).catch(() => null);
@@ -168,11 +183,39 @@ export async function projectLessons($, ctx, settings, adviceOnly = false, snaps
         reviews = reviews.map(review => ({ ...review, findings: review.findings.filter(finding => !alreadyCovered.has(`${review.id}:${finding.index}`)) }));
       }
     }
-    reviewed = reviewLessons(reviews, preferences.roles);
+    const all = reviewLessons(reviews, preferences.roles), losses = snapshot?.losses ?? (all.length ? await lostOrUnread($, ctx, invalid) : []);
+    if (!losses.length) fromReviews = all;
+    else {
+      const since = answeredSince(events, losses);
+      const certain = reviewLessons(reviews.map(review => ({ ...review, findings: review.findings.filter(finding => since(finding.decisionId)),
+        exemplar: since(review.exemplar.decisionId) ? review.exemplar : { ...review.exemplar, state: 'none' } })), preferences.roles);
+      const told = new Set(certain.map(nameOf)), held = all.filter(lesson => !told.has(nameOf(lesson)));
+      for (const lesson of held) lesson.held = losses === UNREAD ? 'unread' : true;
+      if (adviceOnly && held.length) sayOnce($, ['lessons', ctx.projectId, losses.map(loss => loss.key)], heldNotice(held));
+      fromReviews = adviceOnly ? certain : all;
+    }
   }
   catch { /* Rule lessons still apply when reviews cannot be read. */ }
-  for (const lesson of reviewed) lesson.id = (await digest(`${ctx.projectId}\u0000${lesson.agentName}\u0000${lesson.kind}\u0000${lesson.text}`)).slice(0, 12);
-  return [...lessons, ...reviewed];
+  for (const lesson of fromReviews) lesson.id = (await digest(`${ctx.projectId}\u0000${lesson.agentName}\u0000${lesson.kind}\u0000${lesson.text}`)).slice(0, 12);
+  return [...lessons, ...fromReviews];
+}
+
+// One reading of the ledger for everything that is asked of it before an agent is taught.
+async function teachingRecord($, ctx) {
+  const { events, invalid } = await readProject($, ctx);
+  return { events, losses: await lostOrUnread($, ctx, invalid), reviews: reduceReviews(events, ctx.projectId), discipline: await disciplineState($, ctx, true, false, events) };
+}
+
+// The shared lessons this project gets. In the project a lesson came from, its own record says
+// whether the lesson stands, so a copy never brings back one that was withdrawn or is on hold.
+// After a loss, a review missing from the record may be the damaged one.
+function sharedLessons(library, ctx, record) {
+  if (!record) return library.filter(entry => entry.sourceProjectId !== ctx.projectId);
+  const known = new Set(record.reviews.flatMap(review => [
+    ...review.findings.map(finding => nameOf({ agentName: reviewed(review), kind: 'finding', text: findingText(finding) })),
+    nameOf({ agentName: reviewed(review), kind: 'exemplar', text: review.exemplar.why.slice(0, MAX_TEXT) })]));
+  return library.filter(entry => entry.sourceProjectId !== ctx.projectId ||
+    !known.has(nameOf(entry)) && (entry.kind === 'rule' || !record.losses.length));
 }
 
 function libraryPath(ctx) {
@@ -235,7 +278,8 @@ export async function teachSpawn($, ctx, policy, identity) {
   const settings = await loadProjectSettings($, ctx);
   const summary = citizenSummary(identity);
   if (!settings.lessons || !summary) return policy;
-  const picked = lessonsFor(await projectLessons($, ctx, settings, true), await loadLibrary($, ctx), summary.name, effectiveRole(summary.name, input.prompt, settings.roles));
+  const record = await teachingRecord($, ctx).catch(() => null);
+  const picked = lessonsFor(await projectLessons($, ctx, settings, true, record), sharedLessons(await loadLibrary($, ctx), ctx, record), summary.name, effectiveRole(summary.name, input.prompt, settings.roles));
   if (!picked.length) return policy;
   // The control group: with the experiment on, one run in five gets no lessons.
   if (settings.lessonExperiment && parseInt((await digest(`${input.tool_use_id ?? crypto.randomUUID()}`)).slice(0, 8), 16) % 5 === 0) {
@@ -249,20 +293,38 @@ const LESSON_KINDS = ['discipline.violation', 'discipline.released', 'judge.deci
 let libraryWrites = 0;
 const lessonVersion = () => writtenCount(LESSON_KINDS) + libraryWrites;
 
-// What the main agent reads beside a prompt. sent: what this session already
-// holds ({ key, version }), or null. Returns { sent }, the session's new memo,
-// with text and lessons only when there is something new to tell. While this
-// process wrote nothing that changes a lesson, the ledger is not read again: a
-// change made in another session reaches this one at its next session. The
-// lesson experiment holds out subagent runs only.
+// What the main agent is told when lessons it was given no longer stand.
+const withdrawnBlock = texts => `[Agent Arbiter lessons withdrawn. The review results behind the lines below, given earlier in this session, were withdrawn or can no longer be confirmed: stop relying on them. This lifts no rule and permits nothing by itself. ${DATA_NOTE}\n${texts.map(text => `- ${inert(text)}`).join('\n')}]`;
+
+// What the main agent reads beside a prompt. sent: what this session already holds, or null:
+// key and version of the last lessons, and the lessons from reviews it was given (id to text),
+// told while they stand and withdrawn once it heard that they don't. Returns { sent }, the
+// session's new memo, with text when there is something to tell and lessons when some are
+// taught. While this process wrote nothing that changes a lesson, a new lesson from another
+// session waits for the next session, and the ledger is read only to see whether one that was
+// told no longer stands, or one that was withdrawn stands again. The lesson experiment holds
+// out subagent runs only.
 export async function teachMain($, ctx, sent = null, ruleSignature) {
   const settings = await loadProjectSettings($, ctx);
   if (!settings.lessons) return { sent };
-  const version = lessonVersion();
-  if (sent && sent.version === version && sent.ruleSignature === ruleSignature) return { sent };
-  const picked = mainLessons(await projectLessons($, ctx, settings, true), await loadLibrary($, ctx));
-  const lessons = picked.map(lesson => lesson.id), memo = { key: lessons.join(','), version, ruleSignature };
-  return !picked.length || memo.key === (sent?.key ?? '') ? { sent: memo } : { sent: memo, text: lessonBlock(picked, 'main'), lessons };
+  const version = lessonVersion(), told = Object.entries(sent?.told ?? {}), before = sent?.withdrawn ?? {};
+  const changed = !sent || sent.version !== version || sent.ruleSignature !== ruleSignature;
+  if (!changed && !told.length && !Object.keys(before).length) return { sent };
+  const record = await teachingRecord($, ctx).catch(() => null);
+  const all = record ? await projectLessons($, ctx, settings, false, record) : [];
+  // What cannot be checked now is neither taught nor called withdrawn: the next prompt looks again.
+  const unread = !record || all.some(lesson => lesson.held === 'unread');
+  const standing = new Set(all.filter(lesson => !lesson.held).map(lesson => lesson.id));
+  const unsure = new Set(all.filter(lesson => lesson.held === 'unread').map(lesson => lesson.id));
+  const gone = new Map(record ? told.filter(([id]) => !standing.has(id) && !unsure.has(id)) : []), kept = Object.fromEntries(told.filter(([id]) => !gone.has(id)));
+  const key = (sent?.key ?? '').split(',').filter(id => !gone.has(id)).join(','), notice = gone.size ? withdrawnBlock([...gone.values()]) : '';
+  const withdrawn = { ...before, ...Object.fromEntries(gone) };
+  if (!changed && !Object.keys(before).some(id => standing.has(id))) return notice ? { sent: { ...sent, key, told: kept, withdrawn }, text: notice } : { sent };
+  const picked = mainLessons(await projectLessons($, ctx, settings, true, record), sharedLessons(await loadLibrary($, ctx), ctx, record));
+  const lessons = picked.map(lesson => lesson.id), memo = { key: lessons.join(','), version: unread ? null : version, ruleSignature, told: kept, withdrawn };
+  for (const lesson of picked) if (lesson.origin === 'own' && lesson.kind !== 'rule') { kept[lesson.id] = lesson.text; delete withdrawn[lesson.id]; }
+  const fresh = picked.length > 0 && memo.key !== key, text = [notice, fresh ? lessonBlock(picked, 'main') : ''].filter(Boolean).join('\n\n');
+  return { sent: memo, ...(text && { text }), ...(fresh && { lessons }) };
 }
 
 // Promotion: the person turns a lesson into a standing project instruction, one

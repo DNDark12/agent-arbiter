@@ -109,20 +109,20 @@ test('preference publication failure preserves the previous complete settings',a
 });
 
 test('commit, push and migrate rules are off until switched on and toggle through their own list',async()=>{
- const {listRules,matchRules,toggleBuiltin}=await rules();
+ const {listRules,matchRules,switchBuiltin}=await rules();
  let settings={};
  for(const id of ['git.commit','git.push','db.migrate']){
   assert.equal(listRules(settings).find(rule=>rule.id===id).enabled,false,id);
   assert.equal(matchRules([{action:id,target:'*'}],settings).effect,'allow',id);
  }
- settings=toggleBuiltin(settings,'git.commit');
+ settings=switchBuiltin(settings,'git.commit',true);
  assert.deepEqual(settings.enabledRules,['git.commit']);
  assert.equal(matchRules([{action:'git.commit',target:'*'}],settings).effect,'ask');
- assert.deepEqual(toggleBuiltin(settings,'git.commit').enabledRules,[]);
+ assert.deepEqual(switchBuiltin(settings,'git.commit',false).enabledRules,[]);
  // A default-on rule still switches through disabledRules.
- assert.deepEqual(toggleBuiltin({},'fs.remove').disabledRules,['fs.remove']);
- assert.deepEqual(toggleBuiltin(toggleBuiltin({},'fs.remove'),'fs.remove').disabledRules,[]);
- assert.throws(()=>toggleBuiltin({},'unknown'));
+ assert.deepEqual(switchBuiltin({},'fs.remove',false).disabledRules,['fs.remove']);
+ assert.deepEqual(switchBuiltin(switchBuiltin({},'fs.remove',false),'fs.remove',true).disabledRules,[]);
+ assert.throws(()=>switchBuiltin({},'unknown',true));
 });
 
 test('command-pattern rules match whole command lines, wildcard across slashes',async()=>{
@@ -173,4 +173,34 @@ test('two sessions changing rules at once both keep their change; a stale lock i
  await fs.writeFile(path+'.lock','x');const old=new Date(Date.now()-60000);await fs.utimes(path+'.lock',old,old);
  await add(9);
  assert.ok((await loadProjectSettings($,ctx)).rules.some(rule=>rule.id==='user:r9'));
+});
+
+test('a session that lost its lock neither writes nor frees the lock of the one that took it',async t=>{
+ const {loadProjectSettings,updateProjectSettings,withProjectLock}=await rules();const {$,ctx,path}=await fixture(t),lock=path+'.lock';
+ $.fs.stat=async p=>{const s=await fs.stat(p);return {kind:'file',mtimeMs:s.mtimeMs,isLink:false}};
+ const run=$.process.run;let held=0,most=0,second=null;
+ const inside=async()=>{held++;most=Math.max(most,held);await new Promise(resolve=>setTimeout(resolve,40));held--;};
+ // The first stops just before it publishes its change, and long enough for its lock to look abandoned.
+ $.process.run=async args=>{
+  if(!second && args[0]==='/bin/mv' && args.at(-1)===path){
+   const old=new Date(Date.now()-60000);await fs.utimes(lock,old,old);
+   const taken=Promise.withResolvers();second=withProjectLock($,ctx,async()=>{taken.resolve();await inside();});await taken.promise;
+   throw Error('the process stopped here');
+  }
+  return run(args);
+ };
+ await assert.rejects(updateProjectSettings($,ctx,latest=>({...latest,mode:'off'})));
+ assert.ok(await fs.readFile(lock,'utf8'),'the lock of the second session stands');
+ await Promise.all([second,withProjectLock($,ctx,inside)]);assert.equal(most,1,'one at a time');
+ // It wakes up to find the lock taken before it wrote: its change is refused, not laid over the other.
+ $.process.run=run;let meanwhile=null;const write=$.fs.write;
+ $.fs.write=async(file,...rest)=>{
+  if(!meanwhile && file.endsWith('.part')){const old=new Date(Date.now()-60000);await fs.utimes(lock,old,old);meanwhile=updateProjectSettings($,ctx,latest=>({...latest,judge:true}));await meanwhile;}
+  return write(file,...rest);
+ };
+ await assert.rejects(updateProjectSettings($,ctx,latest=>({...latest,lessons:false})),{code:'ARBITER_PROJECT_LOCK_BUSY'});$.fs.write=write;
+ assert.deepEqual([(await loadProjectSettings($,ctx)).judge,(await loadProjectSettings($,ctx)).lessons],[true,true],'the change made meanwhile stands');
+ // A lock that is merely old, and whose holder is at work, is waited for.
+ const first=withProjectLock($,ctx,async()=>{const old=new Date(Date.now()-60000);await fs.utimes(lock,old,old);await inside();});
+ await new Promise(resolve=>setTimeout(resolve,5));await Promise.all([first,withProjectLock($,ctx,inside)]);assert.equal(most,1);
 });

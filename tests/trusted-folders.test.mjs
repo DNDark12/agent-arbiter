@@ -219,7 +219,7 @@ test('a trusted folder waives only the built-in question: a custom rule on a pat
   {id:'user:ask-drafts',action:'file.external',target:notes+'/drafts/**',effect:'ask'}]});
  assert.equal(await write(w,ctx,notes+'/a.md'),null);
  assert.equal(w.asked.length,0,'the trusted folder itself needs no question');
- assert.match((await write(w,ctx,notes+'/private/key.md')).deny,/denied by rule: user:deny-secret/);
+ assert.match((await write(w,ctx,notes+'/private/key.md')).deny,/blocked by rule: user:deny-secret/);
  await write(w,ctx,notes+'/drafts/a.md');
  assert.equal(w.asked.length,1,'a custom ask rule still asks');
  assert.match(w.asked[0].question,/user:ask-drafts|drafts/);
@@ -309,7 +309,7 @@ test('a refused unread removal counts against the same command only',async t=>{
  assert.match((await bash(w,ctx,'rm -rf $Y','agent-1')).result.deny,/declined/,'another command is a new question');
  assert.match((await bash(w,ctx,'rm -rf $X','agent-1')).result.deny,/Violation recorded/,'the refused command again is a violation');
  assert.match((await bash(w,ctx,'rm -rf old','agent-1')).result.deny,/declined/);
- assert.match((await bash(w,ctx,'rm -rf ./old','agent-1')).result.deny,/Violation|detained/,'the same known target another way still is');
+ assert.match((await bash(w,ctx,'rm -rf ./old','agent-1')).result.deny,/Violation|locked/,'the same known target another way still is');
 });
 
 test('work in a worktree under .claude is ordinary; the Claude settings in it are not',async t=>{

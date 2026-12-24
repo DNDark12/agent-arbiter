@@ -31,12 +31,12 @@ test('production Bash destructive operations ask; decline never executes',async 
  assert.equal(asks,5);
 });
 test('outside project and Claude settings ask, Arbiter data is denied, ordinary files allow',async t=>{
- const w=await fresh(t);let asks=0;w.$.ui.ask=async()=>{asks++;return 'Allow'};const ctx=await observationContext(w.$);
+ const w=await fresh(t);let asks=0;w.$.ui.ask=async()=>{asks++;return 'Allow once'};const ctx=await observationContext(w.$);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:'/opt/court-test-outside/a'},{},'req'),null);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/.claude/settings.json'},{},'req'),null);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Edit',file_path:w.root+'/.claude/agents/dev.md'},{},'req'),null);
  assert.equal(asks,3);
- assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path:ctx.archiveRoot+'/projects/x/preferences.json'},{},'req')).deny,/denied by rule: file\.arbiter/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path:ctx.archiveRoot+'/projects/x/preferences.json'},{},'req')).deny,/blocked by rule: file\.arbiter/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/src/a.js'},{},'req'),null);
  assert.equal(asks,3);
 });
@@ -46,7 +46,7 @@ test('headless sessions block protected writes without sending a synthetic quest
  $.plugin.name='agent-arbiter';
  $.session.surfaces=async()=>[];
  let synthetic=0,runs=0;
- $.ui.ask=async()=>{synthetic++;return 'Allow';};
+ $.ui.ask=async()=>{synthetic++;return 'Allow once';};
  const hooks=new Map(),origin={plugin:'engine',tier:'core'};
  register((name,handler)=>{
   if(typeof handler==='function')hooks.set(name,handler);
@@ -77,7 +77,7 @@ test('custom rules and builtin toggles change production decisions immediately',
  const edit={tool:'Edit',file_path:w.root+'/src/a.js'};
  assert.equal(await enforceTool(w.$,ctx,edit,{},'one'),null);
  await saveProjectSettings(w.$,ctx,{...settings,rules:[{id:'user:test',action:'file.write',target:'src/**',effect:'deny'}],disabledRules:['git.reset-hard']});
- assert.match((await enforceTool(w.$,ctx,edit,{},'two')).deny,/denied by rule/);
+ assert.match((await enforceTool(w.$,ctx,edit,{},'two')).deny,/blocked by rule/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'three'),null);assert.equal(asks,0);
  await saveProjectSettings(w.$,ctx,settings);
  assert.equal(await enforceTool(w.$,ctx,edit,{},'four'),null);
@@ -95,12 +95,12 @@ test('global settings JSON and destructive ancestor paths are protected',async t
  for(const e of [{tool:'Write',file_path:w.root+'/home/.claude.json'},{tool:'Bash',command:'rm -rf .claude'}]){
   assert.match((await enforceTool(w.$,ctx,e,{},'one'))?.deny || '',/declined/);
  }
- assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'rm -rf '+ctx.pluginRoot},{},'one'))?.deny || '',/denied by rule: .*file\.arbiter/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:'rm -rf '+ctx.pluginRoot},{},'one'))?.deny || '',/blocked by rule: .*file\.arbiter/);
 });
 test('approval never transfers to a symlink target changed while the dialog is open',async t=>{
  const w=await fresh(t),ctx=await observationContext(w.$);const fs=await import('node:fs/promises');
  await fs.mkdir(w.root+'/one');await fs.mkdir(w.root+'/two');await fs.symlink(w.root+'/one',w.root+'/link');
- w.$.ui.ask=async()=>{await fs.unlink(w.root+'/link');await fs.symlink(w.root+'/two',w.root+'/link');return 'Allow'};
+ w.$.ui.ask=async()=>{await fs.unlink(w.root+'/link');await fs.symlink(w.root+'/two',w.root+'/link');return 'Allow once'};
  const {loadProjectSettings,saveProjectSettings}=await import('../plugins/agent-arbiter/hooks/project-rules.js');
  await saveProjectSettings(w.$,ctx,{...await loadProjectSettings(w.$,ctx),rules:[{id:'user:ask',action:'file.write',target:'**',effect:'ask'}]});
  assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/link/a.js'},{},'one')).deny,/changed|retry/);
@@ -109,7 +109,7 @@ test('approval never transfers to a symlink target changed while the dialog is o
 test('a git worktree of the same repository is inside the project; a forged worktree entry is not',async t=>{
  const fs=await import('node:fs/promises'),{join}=await import('node:path'),{tmpdir}=await import('node:os');
  const {saveProjectSettings}=await import('../plugins/agent-arbiter/hooks/project-rules.js');
- const w=await fresh(t);let asks=0;w.$.ui.ask=async()=>{asks++;return 'Allow'};
+ const w=await fresh(t);let asks=0;w.$.ui.ask=async()=>{asks++;return 'Allow once'};
  const tree=await fs.realpath(await fs.mkdtemp(join(tmpdir(),'arbiter-worktree-'))),forged=await fs.realpath(await fs.mkdtemp(join(tmpdir(),'arbiter-forged-')));
  t.after(()=>Promise.all([tree,forged].map(path=>fs.rm(path,{recursive:true,force:true}))));
  const git=await fs.realpath(w.root)+'/.git';
@@ -132,6 +132,6 @@ test('Claude settings, agent definitions and Arbiter data are protected in any l
  assert.equal(asks,3);
  const upper=ctx.archiveRoot.replace(/agent-arbiter/i,'Agent-Arbiter');
  assert.notEqual(upper,ctx.archiveRoot);
- assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path:upper+'/projects/x/preferences.json',content:'x'},{},'req')).deny,/denied by rule: file\.arbiter/);
+ assert.match((await enforceTool(w.$,ctx,{tool:'Write',file_path:upper+'/projects/x/preferences.json',content:'x'},{},'req')).deny,/blocked by rule: file\.arbiter/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/src/Settings.json',content:'x'},{},'req'),null);
 });
