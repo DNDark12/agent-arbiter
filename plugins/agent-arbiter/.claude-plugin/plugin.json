@@ -1,7 +1,7 @@
 {
   "name": "agent-arbiter",
   "displayName": "Agent Arbiter",
-  "version": "1.7.12",
+  "version": "1.7.13",
   "description": "Control risky actions, track violations and agent scores, save lessons, and score runs for Claude Code agents.",
   "author": {
     "name": "DNDark",
