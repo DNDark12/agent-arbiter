@@ -3,7 +3,7 @@
 // kept: violations, releases, reviews, the person's decisions, and which agent
 // ran as which citizen. A routine record a kept one cites as evidence stays too.
 // The hardened (signed) ledger is never pruned: its cases must stay provable.
-import { damagedRecords, noteUpkeep, readProject } from './events.js';
+import { damagedRecords, invalidateProjectScan, noteUpkeep, readProject } from './events.js';
 
 export const RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -104,6 +104,8 @@ export async function pruneProject($, ctx, now = Date.now()) {
     const result = await $.process.run(['/bin/rm', '-f', ...paths]);
     if (result.exitCode === 0) removed += paths.length;
   }
+  // The folder of an earlier month changed: what the band and the panel share still lists them.
+  if (old.length) invalidateProjectScan(ctx);
   return { removed, parts: read.removed, kept: read.events.length - removed };
 }
 

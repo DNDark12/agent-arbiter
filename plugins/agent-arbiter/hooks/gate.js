@@ -1,5 +1,5 @@
 import {analyzeBash} from './bash-risk.js';
-import {loadProjectSettings,matchRules,COMMAND_ACTION,trustableFolder,trustFolder,updateProjectSettings} from './project-rules.js';
+import {gateSettings,matchRules,ruleApplies,COMMAND_ACTION,trustableFolder,trustFolder,updateProjectSettings} from './project-rules.js';
 import {disciplineState,runRecord,recordViolation,rememberRefusal,refusedBefore,actionKeys,takeReport,citizenOf,REPORT_LIMIT,replacementHeld,replacementPending} from './discipline.js';
 import {t,ruleLabel} from './i18n.js';
 import {refreshStatus} from './status.js';
@@ -14,7 +14,7 @@ import {sentencing} from './sentencing.js';
 import {reduceCases} from './cases.js';
 import {recordHardLaw} from './court.js';
 import {actorSentence,stopForHandover} from './prison.js';
-import {worktreeRoots} from './forensics.js';
+import {worktreeRoots,namesCommit} from './forensics.js';
 import {beginWait,noteDecision} from './notes.js';
 
 const block=reason=>({deny:'Agent Arbiter: '+reason});
@@ -212,13 +212,6 @@ function protectedKind(path,ctx,subtree=false,patterns=true){
   }
   return null;
 }
-let lastContext=null;
-export function fallbackTool(event){
-  if(['Read','Grep','Glob','AskUserQuestion','SubagentHandback','TaskStop'].includes(event.tool))return null;
-  if(event.tool==='Bash')return analyzeBash(event.command,lastContext?.root || '/').actions.length?block('sensitive command could not be checked; retry after inspecting Arbiter status.'):null;
-  const path=absolutePath(event.file_path || event.notebook_path,lastContext?.root || '/');
-  return path && lastContext && (protectedKind(path,lastContext) || !within(path,lastContext.root))?block('sensitive write could not be checked.'):null;
-}
 // The protected file names a copy into a folder can land on. A wildcard counts
 // as each name it can match, because the files it stands for are not known here.
 const PROTECTED_NAMES=['ARBITER.md','CLAUDE.md','settings.json','settings.local.json','settings.local.json.bak','.claude.json','.claude',...CLAUDE_FOLDERS];
@@ -269,6 +262,7 @@ async function readCommand($,command,cwd,home){
 // null when the file system cannot say where it lands.
 async function placeOf($,ctx,input,{subtree=false,patterns=true,trees}){
   const lexical=absolutePath(input,ctx.root),resolved=await resolvedPath($,input,ctx.root);
+  if(!lexical)return {resolved:null,kind:null,base:null};
   if(!resolved)return {resolved:null,kind:protectedKind(lexical,ctx,subtree,patterns),base:null};
   let kind=protectedKind(lexical,ctx,subtree,patterns) || protectedKind(resolved,ctx,subtree,patterns);
   let base=within(resolved,ctx.root)?ctx.root:null;
@@ -321,6 +315,19 @@ function receivedFiles(landings,index,looped,removed){
   return landings.some(({at,path,names})=>(looped || at<index) && (path===null || within(path,area) ||
     within(removed,path) && names.some(name=>{const next=removed.slice(path.length+1).split('/')[0];return PATTERN.test(next) || nameMatches(name,next);})));
 }
+// What goes away at this path. A link goes by itself, and what it leads to stays, unless it is entered: link/
+// Whether this is a folder a build recreates, or lies in one.
+const rebuilt=(path,base)=>base!==null && path!==base && path.slice(base.length+1).split('/').some(name=>REGENERABLE.has(name));
+async function leaving($,ctx,input,entered,{resolved,base},how,trees){
+  const cut=input.lastIndexOf('/'),name=input.slice(cut+1);
+  if(name && name!=='..'){
+    let link=false;
+    try{link=(await $.fs.stat(input,{resolve:true})).isLink===true;}catch{ /* A wildcard, or not there. */ }
+    const parent=link && !entered?await placeOf($,ctx,input.slice(0,cut) || '/',{trees}):null;
+    if(parent?.resolved)return takes((parent.resolved==='/'?'':parent.resolved)+'/'+name,parent.base,{itself:true});
+  }
+  return takes(resolved,base,how);
+}
 async function defaultActions($,ctx,event){
   let actions=[];
   const shell=event.tool==='Bash';
@@ -342,7 +349,23 @@ async function defaultActions($,ctx,event){
   for(const item of linking)if(actions.some(other=>other!==item && other.action==='file.write'))result.push(...await linkedPlaces($,ctx,item,trees));
   // Removing a path below a new link empties the folder it leads to.
   const throughLink=path=>linking.length>0 && (path.split('/').includes('..') || actions.some(item=>item.from?.length) || linking.some(item=>fold(path).startsWith(fold(item.target)+'/')));
-  for(const [index,{pathHint,into:names=[],tree,from=[],moved,links:_,taken,open,rest='',remote,...item}] of actions.entries()){
+  for(const [index,{pathHint,into:names=[],tree,from=[],moved,links:_,taken,open,rest='',remote,entered=false,hard=false,untracked=false,only=null,removes=false,...item}] of actions.entries()){
+    if(item.action==='git.discard' && item.target.startsWith('/')){
+      result.push(item);
+      const {resolved,base}=await placeOf($,ctx,item.target,{subtree:true,trees});
+      if(resolved)result.push(await leaving($,ctx,item.target,entered,{resolved,base},{discard:true,untracked},trees));
+      continue;
+    }
+    // Perhaps a branch, perhaps a path: customWrites finds out, for a rule that covers the path.
+    if(item.action==='git.checkout'){
+      const {target,name,folder,path=false}=item;
+      if(!folder || !PATTERN.test(name) && !await $.fs.exists(target))continue;
+      const place=await placeOf($,ctx,target,{subtree:true,trees});
+      if(!place.resolved)continue;
+      const taken=await leaving($,ctx,target,entered,place,{discard:true},trees);
+      result.push({...taken,gone:{...taken.gone,checkout:{name,folder,path}}});
+      continue;
+    }
     if(item.action!=='file.write' && item.action!=='fs.remove'){result.push(item);continue;}
     const removal=item.action==='fs.remove';
     // A move takes its source away and a hard link shares it: outside, both are writes there.
@@ -351,6 +374,11 @@ async function defaultActions($,ctx,event){
       const taking=await takenAway($,ctx,source);
       for(const path of new Set([...taking,source])){
         const {resolved,kind,base}=await placeOf($,ctx,path,{subtree:true,trees});
+        if(path===source && resolved){
+          // Moving a folder a build recreates is as routine as removing it.
+          const routine=!hard && !kind && rebuilt(resolved,base);
+          result.push(hard?takes(resolved,base):await leaving($,ctx,path,entered && entered.includes(path),{resolved,base},{routine},trees));
+        }
         // A wildcard that takes none of the protected files is judged by its place alone.
         if(kind && taking.includes(path))result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved ?? path});
         else if(!base && !TEMP_ROOTS.some(root=>(resolved ?? '').startsWith(root+'/')))result.push({action:'file.external',target:resolved ?? '*'});
@@ -377,7 +405,8 @@ async function defaultActions($,ctx,event){
     }
     const inside=base!==null;
     if(!kind && open && inside && claudeRest(rest,names,tree))kind='claude';
-    const temporary=!inside && TEMP_ROOTS.some(root=>resolved.startsWith(root+'/'));
+    // Putting something into /tmp itself is as temporary as below it; removing /tmp is not.
+    const temporary=!inside && TEMP_ROOTS.some(root=>resolved.startsWith(root+'/') || !removal && resolved===root);
     const into=new Set(names.flatMap(copiedNames).map(name=>absolutePath(name,resolved)));
     item.target=resolved;
     if(inside)item.relativeTarget=resolved.slice(base.length+1) || '.';
@@ -387,6 +416,9 @@ async function defaultActions($,ctx,event){
     const routine=!kind && removal && (disposable || inside && resolved!==base && REGENERABLE.has(name)) &&
       !receivedFiles(landings,index,looped,resolved) && !throughLink(input);
     result.push({...item,...(routine?{safe:true}:{})});
+    if(removal)result.push(await leaving($,ctx,input,entered,{resolved,base},{routine:routine || !kind && rebuilt(resolved,base),only},trees));
+    // The shell writes to, or removes, each file its wildcard stands for, but no folder.
+    else if(shell && PATTERN.test(name))result.push(takes(resolved,base,{flat:true,routine:removes && !kind && rebuilt(resolved,base)}));
     if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved});
     else if(!inside && !temporary)result.push({action:'file.external',target:resolved,
       // A copy can bring one of these folders by name into a folder that is trusted.
@@ -397,6 +429,101 @@ async function defaultActions($,ctx,event){
     }
   }
   return result;
+}
+// What is moved away, removed or put back by Git is written too, for the person's own rules about
+// writes. The built-in rules have actions of their own for it.
+const takes=(target,base,how={})=>({action:'file.write',target,...(base===null?{}:{relativeTarget:target.slice(base.length+1) || '.'}),gone:{base,...how}});
+const SEARCH_LIMIT=5000;
+const TOO_MANY=Symbol('more files than are searched'),PERHAPS=Symbol('the command does not say');
+// What a folder holds, read once for all the rules of one pass.
+async function folderEntries($,folder,listed){
+  if(!listed.has(folder)){
+    let entries=[];
+    try{entries=await $.fs.list(folder);}catch{ /* A file, or gone. */ }
+    listed.set(folder,entries);
+  }
+  return listed.get(folder);
+}
+// Whether a path below this folder can still fit the pattern, given as its parts: *.md names files of one folder only.
+function reachesBelow(parts,folder){
+  const names=folder==='/'?['']:folder.split('/');
+  for(const [index,name] of names.entries()){
+    const part=parts[index];
+    if(part===undefined)return false;
+    if(part.includes('**'))return true;
+    if(part!==name && !(part.includes('*') && new RegExp('^'+part.split('*').map(text=>text.replace(/[.+?^${}()|[\]\\]/g,'\\$&')).join('.*')+'$','s').test(name)))return false;
+  }
+  return parts.length>names.length;
+}
+// A file below what is taken that this rule names, or null. A place the rule spells out is looked up;
+// for a name such as **/*.pem the folder is searched, up to SEARCH_LIMIT entries for each rule.
+// flat: the entries of one folder, all of them.
+async function takenFile($,{target,gone:{base,discard,routine,flat,itself,untracked,only}},rule,listed){
+  if(itself)return null;
+  if(!rule.target.startsWith('/') && base===null && !rule.target.startsWith('**'))return null;
+  const parts=(rule.target.startsWith('/')?rule.target:(base ?? '')+'/'+rule.target).split('/'),wild=parts.findIndex(part=>part.includes('*'));
+  const head=(wild<0?parts:parts.slice(0,wild)).join('/') || '/',inside=within(target,head);
+  const spelled=head!=='/' && head!==base;
+  // Git touches only files it tracks and a rebuildable folder holds nothing of the person's own:
+  // there only a place the rule spells out counts, and for Git not when it is told to go over everything.
+  const everything=discard && (base===null || within(base,target));
+  if(!inside && (everything || !touches(target,head,true,true)) || (discard || routine) && !spelled)return null;
+  if(!inside && flat && (wild>=0 || head.split('/').length!==target.split('/').length))return null;
+  // git clean leaves what Git tracks, so what a rule names may well stay.
+  if(!inside && !await $.fs.exists(head))return null;
+  if(!inside && untracked)return PERHAPS;
+  const named=name=>!only?.name || nameMatches(only.name.fold?only.name.pattern.toLowerCase():only.name.pattern,only.name.fold?name.toLowerCase():name);
+  if(wild<0)return inside || !named(head.slice(head.lastIndexOf('/')+1))?null:head;
+  if(!only?.name && (!inside || target===head) && parts.slice(wild).join('/')==='**')return parts.join('/');
+  const cut=target.lastIndexOf('/'),pattern=target.slice(cut+1),some=inside && PATTERN.test(pattern);
+  const folders=[inside?some?target.slice(0,cut) || '/':target:head],first=folders[0];
+  if(!reachesBelow(parts,first))return null;
+  let seen=0;
+  for(const folder of folders){
+    for(const entry of await folderEntries($,folder,listed)){
+      if(some && folder===first && !wildcardMatches(pattern,entry.name))continue;
+      if(!flat && ++seen>SEARCH_LIMIT)return TOO_MANY;
+      const path=(folder==='/'?'':folder)+'/'+entry.name;
+      if((!flat && !only || entry.kind!=='dir') && named(entry.name) && ruleApplies(rule,{action:'file.write',target:path,...(base===null?{}:{relativeTarget:path.slice(base.length+1)})}))return untracked?PERHAPS:path;
+      if(!flat && entry.kind==='dir' && !entry.isLink && entry.name!=='.git' && (!REGENERABLE.has(entry.name) || parts.slice(wild).join('/')==='**') && reachesBelow(parts,path))folders.push(path);
+    }
+  }
+  return null;
+}
+// listed: the folders read so far in this pass. unsearched: what was too large to search to the end, with
+// the rule that may cover something in it.
+async function customWrites($,actions,settings,listed=new Map()){
+  const rules=(settings.rules ?? []).filter(rule=>rule.action==='file.write'),result=[],unsearched=[];
+  for(const item of actions){
+    if(!item.gone){result.push(item);continue;}
+    if(!rules.length)continue;
+    const {gone,...own}=item,open=rules.filter(rule=>!ruleApplies(rule,own));
+    const found=[],unsure=[];
+    for(const rule of open){
+      const target=await takenFile($,item,rule,listed);
+      if(target===TOO_MANY || target===PERHAPS || target!==null && gone.only?.unread)unsure.push({...own,rule,...(target!==TOO_MANY && {filtered:true})});
+      else if(target!==null)found.push({action:'file.write',target,...(gone.base===null?{}:{relativeTarget:target.slice(gone.base.length+1) || '.'})});
+    }
+    if(gone.checkout && (open.length===rules.length && !found.length && !unsure.length || !gone.checkout.path && await namesCommit($,gone.checkout.folder,gone.checkout.name)))continue;
+    result.push(own,...found);unsearched.push(...unsure);
+  }
+  return {actions:result,unsearched};
+}
+// The rules' decision. A search that did not finish proves nothing against the agent: whatever
+// the rule's effect, the person is asked.
+function decide({actions,unsearched},settings,exempt){
+  const decision=matchRules(actions,settings,exempt);
+  if(decision.effect==='deny' || !unsearched.length)return {...decision,unsearched:[]};
+  const {rules,matched}=decision;
+  return {...decision,effect:'ask',unsearched,
+    rules:[...rules,...new Set(unsearched.map(item=>item.rule).filter(rule=>!rules.some(other=>other.id===rule.id)))],
+    matched:[...matched,...unsearched.filter((item,index)=>unsearched.findIndex(other=>other.target===item.target)===index).map(({rule:_,filtered:__,...item})=>item)
+      .filter(item=>!matched.some(other=>other.action===item.action && other.target===item.target))]};
+}
+function unsearchedText(unsearched){
+  const text=(key,items)=>[...new Set(items.map(item=>item.relativeTarget ?? item.target))].map(folder=>'\n'+t(key,{folder:redact(folder),
+    rules:[...new Set(items.filter(item=>(item.relativeTarget ?? item.target)===folder).map(item=>ruleLabel(item.rule)))].join('; ').slice(0,300)})).join('');
+  return text('ask.unsearched',unsearched.filter(item=>!item.filtered))+text('ask.filtered',unsearched.filter(item=>item.filtered));
 }
 
 // Where an outside write needs no question: this project's own Claude memory
@@ -482,7 +609,6 @@ async function violate($,ctx,event,decision,receipt,reason,requestId){
   return sanctionMessage(record,decision.rules);
 }
 async function enforceDefault($,ctx,event,state,requestId){
-  lastContext=ctx;
   if(state.mode!=='enforce')return null;
   const actor=event.agentId || null;
   let discipline=null;
@@ -495,14 +621,16 @@ async function enforceDefault($,ctx,event,state,requestId){
       return block('this agent is locked after breaking project rules. Every tool call is refused. Send one short final report to the lead.');
     }
   }
-  const actions=await defaultActions($,ctx,event);
-  if(!actions.length)return null;
-  const settings=await loadProjectSettings($,ctx);
+  const found=await defaultActions($,ctx,event);
+  if(!found.length)return null;
+  const {settings,problem}=await gateSettings($,ctx),custom=await customWrites($,found,settings);
   const consent=await sessionFolders($,ctx);
-  const decision=matchRules(actions,settings,trustWaiver(ctx,settings,consent));
+  const decision=decide(custom,settings,trustWaiver(ctx,settings,consent));
   if(decision.effect==='allow')return null;
-  // Unread targets are all written '*': only the same command is the same action again.
-  const keys=await actionKeys(decision.matched.map(item=>item.target==='*' && FILE_ACTION.test(item.action)?{...item,target:'*\u0000'+event.command}:item));
+  // An action without a named target is written '*', whatever it does: another sudo, publish or reset
+  // may be a different thing, so only the same command is the same action again.
+  const same=String(event.command ?? event.file_path ?? event.notebook_path ?? '').trim().replace(/\s+/g,' ');
+  const keys=await actionKeys(decision.matched.map(item=>item.target==='*'?{...item,target:'*\u0000'+same}:item));
   const receipt={effect:decision.effect,ruleIds:decision.rules.map(r=>r.id),detail:describe(decision.matched),quietDetail:describe(decision.matched,true),actionKeys:keys};
   if(decision.effect==='deny'){
     await recordDecision($,ctx,event,receipt,'denied-by-rule');
@@ -515,19 +643,21 @@ async function enforceDefault($,ctx,event,state,requestId){
     return violate($,ctx,event,decision,receipt,'retry-after-refusal',requestId);
   }
   // An answer for the session covers places the person could see. A write whose place
-  // nothing shows is asked about each time.
-  const unseen=decision.matched.some(item=>item.target==='*' && ['file.external','file.protected'].includes(item.action));
+  // nothing shows is asked about each time, and so is a folder that may hold what a rule blocks.
+  const unseen=decision.matched.some(item=>item.target==='*' && ['file.external','file.protected'].includes(item.action)) ||
+    decision.unsearched.some(item=>item.rule.effect!=='ask');
   if(!unseen && sessionAllowed(ctx,decision.rules)){await recordDecision($,ctx,event,receipt,'session-allow');return null;}
   if(!await hasApprovalSurface($)){
     await recordDecision($,ctx,event,receipt,'unanswered');
     return approvalUnavailable();
   }
-  const folder=folderOffer(ctx,decision);
+  // A choice that cannot be saved is not offered.
+  const folder=problem?null:folderOffer(ctx,decision);
   const labels={deny:t('ask.deny'),once:t('ask.once'),...(unseen?{}:{session:t('ask.session')}),...(folder?{folder:t('ask.folder',{folder})}:{})};
   const citizen=actor && discipline?citizenOf(discipline,ctx,actor):null;
   const who=actor?t('actor.agent',{name:citizen?citizen.name+(citizen.model?' ('+citizen.model+')':''):actor}):t('actor.main');
   const command=typeof event.command==='string'?t('ask.command',{command:redact(event.command).slice(0,300)}):'';
-  const question=t('ask.question',{actor:who,detail:receipt.detail,command,rules:decision.rules.map(ruleLabel).join('; ')});
+  const question=t('ask.question',{actor:who,detail:receipt.detail,command,rules:decision.rules.map(ruleLabel).join('; ')})+unsearchedText(decision.unsearched);
   let answer='';
   const settle=beginWait($,ctx,actor,event.tool_use_id || crypto.randomUUID(),'approval');
   // Allow first: the common answer is one keystroke. Skip or dismiss still never grants.
@@ -540,11 +670,13 @@ async function enforceDefault($,ctx,event,state,requestId){
     return block('approval declined or unavailable; no penalty recorded.');
   }
   const current=await currentEnforcement($,ctx);
-  const freshSettings=await loadProjectSettings($,ctx);
-  const freshActions=await defaultActions($,ctx,event);
-  if(canonical(freshActions)!==canonical(actions))return block('action target changed while approval was pending; retry.');
-  const fresh=matchRules(freshActions,freshSettings,trustWaiver(ctx,freshSettings,await sessionFolders($,ctx)));
-  if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny'))return block('rule or mode changed while approval was pending; retry.');
+  const {settings:freshSettings}=await gateSettings($,ctx);
+  // Under the rules of the question, only a change of what the command touches makes a difference.
+  const freshFound=await defaultActions($,ctx,event),listed=new Map();
+  if(canonical(await customWrites($,freshFound,settings,listed))!==canonical(custom))return block('action target changed while approval was pending; retry.');
+  const fresh=decide(await customWrites($,freshFound,freshSettings,listed),freshSettings,trustWaiver(ctx,freshSettings,await sessionFolders($,ctx)));
+  const asked=new Set(decision.unsearched.map(canonical)),unasked=fresh.unsearched.some(item=>item.rule.effect!=='ask' && !asked.has(canonical(item)));
+  if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny' || unasked))return block('rule or mode changed while approval was pending; retry.');
   if(actor && current.mode==='enforce' && runRecord(await disciplineState($,ctx),ctx.sessionId,actor).detained)return block('agent locked while approval was pending.');
   if(labels.session && answer===labels.session){
     if(!sessionAllows.has(consentScope(ctx)))sessionAllows.set(consentScope(ctx),new Set());
@@ -555,6 +687,28 @@ async function enforceDefault($,ctx,event,state,requestId){
     try{await updateProjectSettings($,ctx,latest=>trustFolder(latest,folder,ctx));}catch{ /* Approved once only. */ }
   }
   await recordDecision($,ctx,event,receipt,'approved');return null;
+}
+
+// For a call that could not be checked as usual, judged by its words alone: what a rule would stop
+// or ask about is blocked, everything else goes on. ctx is the one this session last had here;
+// without one there is no telling which folder is the project.
+const NO_PROJECT={root:'/the-project',projectRoot:'/the-project'};
+const lexicalHost=root=>({session:{cwd:async()=>root},fs:{stat:async path=>({kind:'dir',isLink:false,realPath:path}),
+  exists:async()=>true,list:async()=>[],read:async()=>{throw new Error('No disk');}}});
+export async function fallbackTool(event,ctx=null){
+  if(!['Bash','Write','Edit','MultiEdit','NotebookEdit'].includes(event.tool))return null;
+  const settings=ctx?.preferences ?? {},place=ctx ?? NO_PROJECT;
+  if((settings.mode ?? 'enforce')!=='enforce')return null;
+  let decision;
+  try{
+    const host=lexicalHost(place.root);
+    let {actions}=await customWrites(host,await defaultActions(host,place,event),settings);
+    if(!ctx)actions=actions.flatMap(item=>item.action!=='file.external' || item.target==='*'?[item]:
+      /\/plugins\/data\/agent-arbiter(?:\/|$)/i.test(item.target)?[{...item,action:'file.arbiter'}]:CLAUDE_REST.test(item.target)?[{...item,action:'file.protected'}]:[]);
+    decision=matchRules(actions,settings,trustWaiver(place,settings));
+  }catch{return null;} // A command that cannot be read is no reason to stop it.
+  if(decision.effect==='allow' || decision.effect==='ask' && ctx && sessionAllowed(ctx,decision.rules))return null;
+  return block(event.tool==='Bash'?'sensitive command could not be checked; retry after inspecting Arbiter status.':'sensitive write could not be checked.');
 }
 
 async function recordDecision($,ctx,event,receipt,outcome){

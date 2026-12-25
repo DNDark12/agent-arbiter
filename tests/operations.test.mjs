@@ -5,7 +5,7 @@ import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {enforceTool} from '../plugins/agent-arbiter/hooks/gate.js';
 import {enforceSpawn} from '../plugins/agent-arbiter/hooks/spawn.js';
-import {loadProjectSettings,saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
+import {loadProjectSettings,saveProjectSettings,updateProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {refreshStatus} from '../plugins/agent-arbiter/hooks/status.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
@@ -50,6 +50,7 @@ test('purge asks first, deletes only this project, or every project with all; on
  assert.match((await w.command('purge')).text,/Nothing was deleted/);
  assert.ok(await exists(`${ctx.archiveRoot}/events/${ctx.projectId}`));
  let asked;w.$.ui.ask=async(question,options)=>{asked=question;return options[1];};
+ await updateProjectSettings(w.$,ctx,latest=>({...latest,autoReviews:false}));assert.ok(await exists(`${ctx.archiveRoot}/projects/${ctx.projectId}/auto-reviews.json`));
  assert.match((await w.command('purge')).text,/^Deleted Agent Arbiter data for this project\./);
  assert.match(asked,/cannot be undone/);
  assert.equal(await exists(`${ctx.archiveRoot}/events/${ctx.projectId}`),false);
@@ -109,6 +110,25 @@ test('command replies follow the chosen language',async t=>{
  assert.match((await w.command('judge')).text,/^Chấm điểm lượt chạy: bật · model haiku/);
  setLanguage('en');
  assert.match((await w.command('docket')).text,/^No violations recorded/);
+});
+
+test('a mode command says which mode this project is in now, and quarantine says what it set aside',async t=>{
+ const {w,ctx}=await fresh(t);t.after(()=>setLanguage('en'));
+ const modes={'mode observe':['observe','Mode for this project: Observe.','Chế độ của Project: Chỉ ghi nhận.'],
+  'mode enforce':['enforce','Mode for this project: Enforce.','Chế độ của Project: Đang bảo vệ.'],
+  off:['off','Mode for this project: Off.','Chế độ của Project: Tắt.'],'mode off':['off','Mode for this project: Off.','Chế độ của Project: Tắt.']};
+ for(const [args,[mode,...answers]] of Object.entries(modes))for(const [index,language] of ['en','vi'].entries()){
+  setLanguage(language);
+  assert.equal((await w.command(args)).text,answers[index]);
+  assert.equal((await loadProjectSettings(w.$,ctx)).mode,mode);
+ }
+ setLanguage('en');
+ assert.equal((await w.command('quarantine')).text,'Isolated 0 corrupt record(s); 0 unresolved conflict(s).');
+ const month=`${ctx.dataRoot}/events/${ctx.projectId}/2026-12`;await fs.mkdir(month,{recursive:true});
+ await fs.writeFile(`${month}/${'c'.repeat(64)}.json`,'damaged');
+ const [said,folder,...rest]=(await w.command('quarantine')).text.split('\n');
+ assert.equal(said,'Isolated 1 corrupt record(s); 0 unresolved conflict(s).');
+ assert.deepEqual([(await fs.readdir(folder)).some(name=>name.startsWith('c'.repeat(64))),rest],[true,[]]);
 });
 
 test('all-project main scores total usage and keep role and difficulty groups distinct',async t=>{

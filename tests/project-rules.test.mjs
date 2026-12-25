@@ -204,3 +204,108 @@ test('a session that lost its lock neither writes nor frees the lock of the one 
  const first=withProjectLock($,ctx,async()=>{const old=new Date(Date.now()-60000);await fs.utimes(lock,old,old);await inside();});
  await new Promise(resolve=>setTimeout(resolve,5));await Promise.all([first,withProjectLock($,ctx,inside)]);assert.equal(most,1);
 });
+
+test('turning Auto-check findings off outlives a session of 1.7.12 that saves the settings without it',async t=>{
+ const {loadProjectSettings,updateProjectSettings,autoReviews}=await rules();const {$,ctx,path}=await fixture(t);
+ const choose=value=>updateProjectSettings($,ctx,latest=>({...latest,autoReviews:value})),now=async()=>autoReviews(await loadProjectSettings($,ctx));
+ // Version 1.7.12 writes back the keys it knows.
+ const older=async()=>{const {autoReviews:_,...known}=JSON.parse(await fs.readFile(path,'utf8'));await fs.writeFile(path,JSON.stringify({...known,mode:'observe'}));};
+ assert.equal(await now(),true);
+ await choose(false);await older();
+ assert.equal(await now(),false);assert.equal((await loadProjectSettings($,ctx)).mode,'observe');
+ await updateProjectSettings($,ctx,latest=>({...latest,judge:false}));await older();assert.equal(await now(),false,'another change keeps it');
+ // On again wins over any older off, wherever that one is kept.
+ await choose(true);await older();assert.equal(await now(),true);
+ await fs.writeFile(path,JSON.stringify({...JSON.parse(await fs.readFile(path,'utf8')),autoReviews:false}));assert.equal(await now(),true);
+ // What cannot be read may have been no, and stays as it is until the person chooses.
+ const file=join(dirname(path),'auto-reviews.json');await fs.writeFile(path,'{"autoReviews":true}');
+ for(const text of ['{"autoRev','{}','[]','{"autoReviews":"no"}']){
+  await fs.writeFile(file,text);assert.equal(await now(),false,text);
+ }
+ await choose(true);assert.equal(await now(),true);
+ assert.deepEqual((await fs.readdir(dirname(path))).sort(),['auto-reviews.json','preferences.json']);
+});
+
+test('an autoReviews choice saved before it had a file of its own still counts and is moved there',async t=>{
+ const {loadProjectSettings,updateProjectSettings,autoReviews}=await rules();const {$,ctx,path}=await fixture(t);
+ await fs.mkdir(dirname(path),{recursive:true});await fs.writeFile(path,JSON.stringify({autoReviews:false}));
+ assert.equal(autoReviews(await loadProjectSettings($,ctx)),false);
+ await updateProjectSettings($,ctx,latest=>({...latest,judge:false}));
+ await fs.writeFile(path,'{"mode":"enforce"}');
+ assert.equal(autoReviews(await loadProjectSettings($,ctx)),false);
+});
+
+test('a save that fails halfway never turns Auto-check findings on',async t=>{
+ const {loadProjectSettings,updateProjectSettings,autoReviews}=await rules();const {$,ctx,path}=await fixture(t),run=$.process.run;
+ const failing=async(value,name)=>{
+  $.process.run=async args=>{if(args[0]==='/bin/mv' && args.at(-1).endsWith(name))throw new Error('disk full');return run(args);};
+  await assert.rejects(updateProjectSettings($,ctx,latest=>({...latest,autoReviews:value})));$.process.run=run;
+  return autoReviews(await loadProjectSettings($,ctx));
+ };
+ assert.equal(await failing(false,'/preferences.json'),false);
+ assert.equal(await failing(true,'/preferences.json'),false);assert.equal(await failing(true,'/auto-reviews.json'),false);
+ assert.ok(!(await fs.readdir(dirname(path))).some(name=>name.includes('.part') || name.includes('.lock')));
+});
+
+test('the gate keeps every valid part of damaged preferences; an ordinary change never writes over them',async t=>{
+ const {gateSettings,loadProjectSettings,updateProjectSettings,resetProjectRules}=await rules();const {$,ctx,path}=await fixture(t);
+ const secret={id:'user:secret',action:'file.write',target:'secrets/**',effect:'deny'};
+ const put=async value=>{await fs.mkdir(dirname(path),{recursive:true});await fs.writeFile(path,typeof value==='string'?value:JSON.stringify(value));};
+ const read=async()=>{const {settings,problem}=await gateSettings($,ctx);return {settings,dropped:problem?.dropped,last:problem?.last};};
+ await put({mode:'observe',judgeModel:'a-later-model',rules:[secret,{...secret,id:'user:new',effect:'quarantine'}],disabledRules:['fs.remove','later.rule'],
+  roles:{dev:'review',ops:'pilot'},trustedFolders:['/opt/shared','/'],soundTheme:'later'});
+ const {settings,dropped}=await read();
+ assert.equal(settings.mode,'observe');assert.deepEqual(settings.rules,[secret]);assert.deepEqual(settings.disabledRules,['fs.remove']);
+ assert.deepEqual(settings.trustedFolders,['/opt/shared']);assert.deepEqual(Object.keys(settings.roles),['dev']);
+ assert.deepEqual(dropped,['disabledRules: later.rule','rules: secrets/**','judgeModel','roles: ops','trustedFolders: /']);
+ // Nothing is sent, and nothing is saved over a value this version does not know.
+ const before=await fs.readFile(path,'utf8');
+ await assert.rejects(loadProjectSettings($,ctx),{code:'ARBITER_INVALID_PREFERENCES'});
+ await assert.rejects(updateProjectSettings($,ctx,latest=>({...latest,mode:'off'})),{code:'ARBITER_INVALID_PREFERENCES'});
+ assert.equal(await fs.readFile(path,'utf8'),before);
+ await resetProjectRules($,ctx);
+ const reset=await loadProjectSettings($,ctx);
+ assert.deepEqual([reset.rules,reset.disabledRules,reset.roles],[[],[],{dev:'review'}]);
+ assert.equal(JSON.parse(await fs.readFile(path,'utf8')).soundTheme,'later','a key of a later version stays');
+ // hardened that cannot be read is not taken for off.
+ await put({mode:'enforce',hardened:'strict'});assert.equal((await read()).settings.hardened,true);
+ // Unreadable as a whole: the last ones read, and without any the defaults.
+ await put({mode:'off',rules:[secret]});await read();
+ await put('{"mode":"of');
+ let broken=await read();assert.deepEqual([broken.settings.mode,broken.settings.rules.length,broken.last],['off',1,true]);
+ ctx.projectId='never-read';await fs.mkdir(join(ctx.archiveRoot,'projects','never-read'));await fs.writeFile(join(ctx.archiveRoot,'projects','never-read','preferences.json'),'[');
+ broken=await read();assert.deepEqual([broken.settings.mode,broken.settings.rules,broken.last],['enforce',[],false]);
+});
+
+test('a session waiting for the lock goes on when a deletion takes its token; no path leaves one behind',async t=>{
+ const {updateProjectSettings,withProjectLock,loadProjectSettings}=await rules();const {$,ctx,path}=await fixture(t),folder=dirname(path),run=$.process.run;
+ $.fs.stat=async p=>{const s=await fs.stat(p);return {kind:'file',mtimeMs:s.mtimeMs,isLink:false}};
+ await updateProjectSettings($,ctx,latest=>({...latest,mode:'observe'}));
+ let waiting,waits=0;const waiter={...$,clock:{sleep:async()=>{waits++;await new Promise(resolve=>setTimeout(resolve,1));}}};
+ await withProjectLock($,ctx,async()=>{
+  waiting=updateProjectSettings(waiter,ctx,latest=>({...latest,judge:false}));waiting.catch(()=>{});
+  while(waits<5)await new Promise(resolve=>setTimeout(resolve,1));
+  for(const name of await fs.readdir(folder))if(name!=='preferences.json.lock')await fs.rm(join(folder,name));
+  // The deletion took longer than anyone waits for a lock, had the token been there all along.
+ });
+ await waiting;
+ const saved=await loadProjectSettings($,ctx);assert.deepEqual([saved.mode,saved.judge],['enforce',false]);
+ assert.deepEqual((await fs.readdir(folder)).sort(),['preferences.json']);
+ // The folder is gone with everything in it when the lock is tried for the last time, and the work writes nothing.
+ let taken=false;
+ $.process.run=async args=>{
+  if(!taken && args[0]==='/bin/ln'){taken=true;await fs.rm(ctx.archiveRoot,{recursive:true});}
+  return run(args);
+ };
+ assert.equal(await withProjectLock($,ctx,async()=>'done'),'done');
+ await assert.rejects(fs.stat(ctx.archiveRoot),{code:'ENOENT'});
+ // An error and a lock that is never released leave the holder's lock and nothing else.
+ $.process.run=async args=>{if(args[0]==='/bin/ln')throw new Error('no such tool');return run(args);};
+ await assert.rejects(withProjectLock($,ctx,async()=>{}),/no such tool/);assert.deepEqual(await fs.readdir(folder),[]);
+ $.process.run=run;const write=$.fs.write;
+ $.fs.write=async(...args)=>{await write(...args);throw new Error('half written');};
+ await assert.rejects(withProjectLock($,ctx,async()=>{}),/half written/);assert.deepEqual(await fs.readdir(folder),[]);
+ $.fs.write=write;await fs.writeFile(path+'.lock','another');$.clock.sleep=async()=>{};
+ await assert.rejects(withProjectLock($,ctx,async()=>{}),{code:'ARBITER_PROJECT_LOCK_BUSY'});
+ assert.deepEqual(await fs.readdir(folder),['preferences.json.lock']);
+});

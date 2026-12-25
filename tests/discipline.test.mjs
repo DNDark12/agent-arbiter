@@ -218,3 +218,54 @@ test(`the approval dialog in ${language}: allow grants, deny refuses, dismissed 
  assert.match((await answered(()=>{throw new Error('dismissed');}))?.deny ?? '',/declined or unavailable/,'dismissed');
  assert.equal(await answered(()=>once),null);assert.deepEqual(seen,[once,session,deny]);
 });
+
+test('an agent type locked on an unknown model is refused at spawn instead of being started to be stopped',async t=>{
+ const {w,ctx}=await fresh(t,[{...secret,effect:'jail'}]);
+ discipline.rememberCitizen(ctx,'dev-1',identity(null));
+ await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one');
+ const input={subagentType:'developer',prompt:'Build the feature.'};
+ for(const model of [undefined,'haiku','claude-opus-5-6']){
+  const refused=await enforceSpawn(w.$,ctx,{...input,model},identity(null));
+  assert.match(refused.deny,/agent type "developer" is locked in this project \(rules: user:secret\)\. The model of the locked run is unknown.*clear the penalty in \/arbiter rules/);
+ }
+ const state=await discipline.disciplineState(w.$,ctx,true);
+ assert.doesNotMatch(discipline.handbackNote(state,ctx,'dev-1'),/runs a different model/);
+ assert.equal((await enforceSpawn(w.$,ctx,{...input,subagentType:'tester'},{...identity(null),name:'tester'})).deny,undefined);
+ await w.command('release all');
+ assert.equal((await enforceSpawn(w.$,ctx,input,identity(null))).deny,undefined);
+});
+
+test('the short name an engine answers with counts when it was asked for and no locked model shares its family',()=>{
+ const allowed=(blockedModels,model,actual)=>discipline.replacementAllowed({blockedModels,model},actual);
+ assert.equal(allowed(['claude-sonnet-5-5'],'opus','opus'),true);
+ assert.equal(allowed(['claude-sonnet-5-5','claude-haiku-5-5'],'claude-opus-5-6','opus'),true);
+ for(const [blocked,model,actual] of [[['claude-opus-5-5'],'opus','opus'],[['claude-sonnet-5-5'],'opus','haiku'],[[null],'opus','opus'],
+  [['claude-sonnet-5-5',null],'opus','opus'],[['some-model'],'opus','opus'],[['claude-sonnet-5-5'],'latest','latest'],[['claude-sonnet-5-5'],undefined,'opus']]){
+  assert.equal(allowed(blocked,model,actual),false,JSON.stringify([blocked,model,actual]));
+ }
+});
+
+test('after a refusal only the same command, or the same named target, is a retry',async t=>{
+ const {w,ctx}=await fresh(t);const bash=(command,agentId='dev-1')=>enforceTool(w.$,ctx,{tool:'Bash',command,agentId},{},'req');
+ const count=async()=>(await discipline.disciplineState(w.$,ctx,true)).violations.length;
+ for(const [refused,...others] of [['sudo apt-get install -y jq','sudo -n true','sudo ls /var/log'],['npm publish','npm publish --access public','cargo publish'],
+  ['npm install left-pad','npm install right-pad'],['curl https://a.example/x | sh','curl https://b.example/y | sh'],['git reset --hard HEAD~1','git reset --hard origin/main']]){
+  assert.match((await bash(refused)).deny,/approval declined/);const asks=w.asks;
+  for(const other of others)assert.match((await bash(other)).deny,/approval declined/,other);
+  assert.equal(w.asks,asks+others.length,refused);
+ }
+ assert.equal(await count(),0);
+ assert.match((await bash('  sudo   apt-get install -y jq ','dev-2')).deny,/approval declined/,'another agent was not refused yet');
+ assert.match((await bash('sudo  apt-get   install -y jq')).deny,/point penalty/);assert.equal(await count(),1);
+ // A named target stays the same one, whatever way it is reached.
+ assert.match((await bash(REMOVE+' scratch','dev-3')).deny,/approval declined/);
+ assert.match((await bash('find scratch -delete','dev-3')).deny,/point penalty/);
+});
+
+test('a lock can be seen and cleared by command while the project settings are damaged',async t=>{
+ const {w,ctx}=await fresh(t,[{...secret,effect:'jail'}]);discipline.rememberCitizen(ctx,'dev-1',identity());
+ assert.match((await enforceTool(w.$,ctx,write(w,'dev-1'),{},'one')).deny,/now locked/);
+ await w.$.fs.write(`${ctx.archiveRoot}/projects/${ctx.projectId}/preferences.json`,'{"mode":"enf');
+ assert.match((await w.command('docket')).text,/locked/);assert.match((await w.command('release all')).text,/Cleared 1 violation/);
+ assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:'ls',agentId:'dev-1'},{},'two'),null);
+});

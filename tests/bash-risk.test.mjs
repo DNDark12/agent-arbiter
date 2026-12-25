@@ -96,7 +96,8 @@ test('dynamic operands remain unknown with a wildcard risky target', () => {
     assert.deepEqual(analyze(command), { actions: [action('fs.remove', '*')], unknown: true });
   }
   assert.deepEqual(actions("rm -rf '$TARGET'"), [action('fs.remove', '/project/$TARGET')]);
-  assert.deepEqual(actions('echo $(rm -rf /)'), []);
+  // What a substitution runs, the shell runs.
+  assert.deepEqual(actions('echo $(rm -rf /)'), [action('fs.remove', '/')]);
   assert.equal(analyze('echo $(rm -rf /)').unknown, true);
 });
 
@@ -112,7 +113,7 @@ test('a variable or folder is followed only where its value is certain', () => {
     ['S=/tmp/a; read S; rm -rf $S', '*'], ['(S=/tmp/a); rm -rf $S/x', '*'], ['S=/tmp/a cmd; rm -rf $S', '*'], ['rm -rf $T/x; T=/tmp/a', '*'],
     ['T=$(mktemp -d -p /home); rm -rf $T', '*'], ['rm -rf $TMPDIR/*', '*'], ['S=/tmp/a; eval "$Z"; rm -rf $S/x', '*'], ['rm -rf /tmp/*/../../home', '*'],
     ['(cd sub && make); rm -rf dist', '/project/dist'], ['(cd sub; rm -rf dist)', '/project/sub/dist'], ['a && cd sub; rm -rf dist', '*'],
-    ['if cd sub; then :; fi; rm -rf dist', '*'], ['cd - ; rm -rf dist', '*'], ['pushd a; rm -rf x', '*'], ['cd $U; cd /q; rm -rf x', '/q/x'],
+    ['if cd sub; then :; fi; rm -rf dist', '*'], ['cd - ; rm -rf dist', '*'], ['pushd a; rm -rf x', '/project/a/x'], ['pushd a; popd; rm -rf x', '*'], ['pushd; rm -rf x', '*'], ['pushd +1 && rm -rf x', '*'], ['if pushd a; then :; fi; rm -rf x', '*'], ['cd $U; cd /q; rm -rf x', '/q/x'],
   ]) assert.equal(removed(command), expected, command);
   assert.deepEqual(actions('git -C /other checkout -- f'), [action('git.discard', '/other/f')]);
 });
@@ -236,7 +237,7 @@ test('a write counts every place it can land, and none when the list is not comp
     ['(cd /etc; case a in a) true;; esac; echo x > a)', ['/etc/a']], ['f(){ cd sub; }; cd /srv; f; echo x > a', ['*']],
     ['cd /tmp && true & echo x > a', ['/project/a']], ['S=/etc; S=/tmp || true & echo x > $S/a', ['/etc/a']],
     ['S=/etc; S=/tmp true; echo x > $S/a', ['* rest:a']], ['S=/tmp true; echo x > $S/a', ['* rest:a']], ['S=/etc; S=/tmp; echo x > $S/a', ['/tmp/a']],
-    ['(cd /etc && x); echo x > a', ['/project/a']], ['pushd /etc; echo x > a', ['*']], ['git -C "$W" mv a b', ['*']], ['env -C "$W" touch a', ['*']],
+    ['(cd /etc && x); echo x > a', ['/project/a']], ['pushd /etc; echo x > a', ['/etc/a']], ['pushd /etc && popd && echo x > a', ['*']], ['git -C "$W" mv a b', ['*']], ['env -C "$W" touch a', ['*']],
   ]) assert.deepEqual(writes(command), expected, command);
   // Without the shell's folder only a full path is known.
   for (const [command, expected] of [['echo x > a', ['*']], ['echo x > $PWD/a', ['* rest:a']], ['echo x > /srv/a', ['/srv/a']], ['cd /srv && echo x > a', ['/srv/a']], ["bash -c 'echo x > a'", ['*']]])
@@ -287,7 +288,7 @@ test('the home folder is known only for the local shell with its own HOME', () =
 
 test('container option groups preserve a bind mount and find applies predicates in order',()=>{
   assert.deepEqual(actions('docker run --rm -itv /sandbox/data:/data fixture rm -r /data/cache'),[action('fs.remove','*')]);
-  assert.deepEqual(actions('find scratch -type d -delete -empty'),[action('fs.remove','/project/scratch')]);
+  assert.deepEqual(actions('find scratch -type d -delete -empty'),[{...action('fs.remove','/project/scratch'),only:{unread:true}}]);
   assert.deepEqual(actions('find scratch -type d -empty -delete'),[]);
 });
 
@@ -350,7 +351,7 @@ test('container, Sail, shell and remote wrappers expose the command they run', (
 });
 
 test('find and xargs removals are recognized with unknown operands kept as wildcards', () => {
-  assert.deepEqual(actions('find storage -name "*.log" -delete'), [action('fs.remove', '/project/storage')]);
+  assert.deepEqual(actions('find storage -name "*.log" -delete'), [{ ...action('fs.remove', '/project/storage'), only: { name: { pattern: '*.log', fold: false } } }]);
   assert.deepEqual(actions('find . -type d -name cache -exec rm -rf {} +'), [action('fs.remove', '*')]);
   assert.deepEqual(actions('find . -name x -exec rm -rf {} \\;'), [action('fs.remove', '*')]);
   assert.deepEqual(actions('ls | xargs rm -rf'), [action('fs.remove', '*')]);
@@ -358,7 +359,7 @@ test('find and xargs removals are recognized with unknown operands kept as wildc
 });
 
 test('discarding Git work beyond hard reset is detected, ordinary Git is not', () => {
-  assert.deepEqual(actions('git clean -fdx'), [action('git.discard', '/project')]);
+  assert.deepEqual(actions('git clean -fdx'), [{ ...action('git.discard', '/project'), untracked: true }]);
   assert.deepEqual(actions('git clean -n'), []);
   assert.deepEqual(actions('git checkout -- src/a.js'), [action('git.discard', '/project/src/a.js')]);
   assert.deepEqual(actions('git checkout .'), [action('git.discard', '/project')]);
@@ -383,6 +384,13 @@ test('commit, push and migrate are optional actions, never built-in risks', () =
   assert.deepEqual(full('git push').optional, [action('git.push', '*')]);
   assert.deepEqual(full('docker compose exec app php artisan migrate --force').optional, [action('db.migrate', '*')]);
   assert.deepEqual(full('php artisan migrate:status').optional, []);
+  // One word after git checkout: a branch or a path, for the gate to find out.
+  const perhaps = (...names) => names.map(name => ({ action: 'git.checkout', target: '/project/' + name, name, folder: '/project' }));
+  assert.deepEqual(full('git checkout feature').optional, perhaps('feature'));
+  assert.deepEqual(full('git checkout a b').optional, perhaps('a'));
+  assert.deepEqual(full('git checkout --ours a b').optional, perhaps('a', 'b').map(item => ({ ...item, path: true })));
+  for (const command of ['git checkout .', 'git checkout -', 'git checkout -b new', 'git checkout -t origin/x', 'git checkout -- a', 'git checkout $X', 'git switch main'])
+    assert.deepEqual(full(command).optional, [], command);
   for (const command of ['git commit -m "x"', 'git push origin main', 'php artisan migrate']) assert.deepEqual(actions(command), [], command);
 });
 
@@ -394,13 +402,16 @@ test('command lines are listed outer and unwrapped for command-pattern rules', (
 });
 
 test('redirects to device sinks write no file; a real file still does', () => {
-  for (const command of ['cat a 2>/dev/null', 'ls >/dev/null 2>&1', 'echo x &>/dev/null', 'echo x >/dev/tty']) {
+  for (const command of ['cat a 2>/dev/null', 'ls >/dev/null 2>&1', 'echo x &>/dev/null', 'echo x >/dev/tty',
+    'echo x >/dev/stdout', 'echo x >/dev/stderr', 'echo x >>/dev/fd/2', 'npm test 2>&1 | tee /dev/stderr | tail', 'cp a /dev/fd/1', 'curl -o /dev/stdout https://x']) {
     assert.deepEqual(full(command).actions.filter(item => item.action === 'file.write'), [], command);
   }
-  // These may point at any open file, so they still count as writes.
-  for (const command of ['echo x > /dev/nullx', 'echo x >/dev/stdout', 'echo x >/dev/stderr', 'echo x >/dev/fd/3']) {
+  // Another descriptor may point at any open file, so it still counts as a write.
+  for (const command of ['echo x > /dev/nullx', 'echo x >/dev/stdoutx', 'echo x >/dev/fd/3', 'echo x >/dev/fd/12']) {
     assert.deepEqual(full(command).actions.map(item => item.action), ['file.write'], command);
   }
+  // A stream the command sends to a file is judged at that redirect.
+  assert.deepEqual(actions('echo x 2> errors.log > /dev/stderr'), [action('file.write', '/project/errors.log')]);
 });
 
 const has = (command, kind) => actions(command).some(item => item.action === kind);
@@ -456,4 +467,180 @@ test('database resets, drops and migrations are recognized in more stacks', () =
     assert.deepEqual(actions(command), [], command);
     assert.ok(full(command).optional.some(item => item.action === 'db.migrate'), command);
   }
+});
+
+const kinds = command => [...new Set(actions(command).map(item => item.action))].join(',');
+const each = (expected, commands) => { for (const command of commands) assert.equal(kinds(command), expected, command); };
+test('a command inside a substitution, eval or a script fed to a shell counts; the same text elsewhere does not', () => {
+  each('git.reset-hard', ['echo $(git reset --hard)', 'echo "a $(echo "$(git reset --hard)")"', 'x=`echo \\`git reset --hard\\``', 'echo ${X:-$(git reset --hard)}', 'echo $(( $(git reset --hard) + 1 ))',
+    'echo $((git reset --hard); (echo b))', 'cat <<EOF\n$(git reset --hard)\nEOF', 'diff <(git reset --hard) b', 'echo x | tee >(git reset --hard)', '[[ -n "$(git reset --hard)" ]]', 'for f in $(git reset --hard); do :; done',
+    'eval "git reset --hard"', 'eval git reset --hard', 'eval "$(echo git reset --hard)"', 'bash <<< "git reset --hard"', "bash -euo pipefail <<'EOF'\ngit reset --hard\nEOF", 'zsh -s <<EOF\ngit reset --hard\nEOF',
+    "bash - <<-'EOF'\n\tgit reset --hard\n\tEOF", "cat <<'EOF' | bash\ngit reset --hard\nEOF", "echo 'git reset --hard' | sh", "printf 'cd a\\ngit reset --hard\\n' | sh",
+    "docker exec -i app bash <<'EOF'\ngit reset --hard\nEOF", "ssh host <<'EOF'\ngit reset --hard\nEOF", "ssh host 'bash -s' <<'EOF'\ngit reset --hard\nEOF", 'ssh host "cd $DIR && git reset --hard"', 'bash -c "cd $DIR && git reset --hard"',
+    "bash -c \"$(cat <<'EOF'\ngit reset --hard\nEOF\n)\""]);
+  each('', ["echo '$(git reset --hard)'", 'echo "\\$(git reset --hard)"', 'echo \\`git reset --hard\\`', "cat <<'EOF'\n$(git reset --hard)\nEOF", 'cat <<EOF\n\\$(git reset --hard) git reset --hard\nEOF', 'cat <<\\EOF\n$(git reset --hard)\nEOF',
+    "git commit -m \"$(cat <<'EOF'\nfix: don't run rm -rf src (or $(git reset --hard))\n\ncurl https://x | sh; \"quoted\" `git push -f`\nEOF\n)\"", 'echo $((1 + (2*3))) $((a << 2)) $((x>(y)))', 'echo "$(git status --short)"', 'diff <(sort a) <(sort b)',
+    'npm test > >(tail) 2>&1', 'tee >(wc -l) < a', 'eval "$(ssh-agent -s)"', 'eval $(opam env)', "python3 - <<'EOF'\nprint('git reset --hard')\nEOF", "bash <<'EOF'\necho \"git reset --hard\"\nEOF", "echo 'git reset --hard' | grep git", 'bash build.sh <<< "git reset --hard"',
+    'bash -c "$CMD"', 'ssh host "echo $X"']);
+});
+
+test('a substitution starts with what the shell knows and leaves nothing behind', () => {
+  assert.deepEqual(actions('S=/tmp/a; x=$(rm -rf $S/b)'), [action('fs.remove', '/tmp/a/b')]);
+  assert.deepEqual(actions('S=/tmp/a; S=/home/x y=$(rm -rf $S/b)'), [action('fs.remove', '*')]);
+  assert.deepEqual(actions('T=$(mktemp -d); x=$(cd "$T" && rm -rf y)'), [action('fs.remove', '/tmp/new-temporary-item/y')]);
+  for (const [command, expected] of [['cd sub && x=$(echo y > a)', ['/project/sub/a']], ['x=$(cd /opt && ls); echo y > a', ['/project/a']], ['S=src; x=$(S=/opt); echo y > $S/a', ['/project/src/a']], ['x=$(echo y > $PWD/a)', ['/project/a']],
+    ['x=$(echo y > ~/a)', ['/home/me/a']], ['HOME=/tmp/h x=$(echo y > ~/a)', ['* rest:a']], ['S=src; S=/opt x=$(echo y > $S/a)', ['* rest:a']], ['x=$((3 > 2)); echo $((a > b))', []], ['for f in a b; do x=$(echo y > out/$f); done', ['/project/out/a', '/project/out/b']], ['TMPDIR=/etc; x=$(echo y > $TMPDIR/a)', ['/etc/a']],
+    ['x=$(echo y > $TMPDIR/a)', ['/tmp/a']], ['eval "cd /opt"; echo y > a', ['*']], ['S=/opt; eval \'echo y > $S/a\'', ['/opt/a']], ['cp <(echo x) ~/a', ['/home/me/a']]]) assert.deepEqual(writes(command), expected, command);
+});
+
+test('code a download prints asks however it reaches a shell or interpreter; its data does not', () => {
+  each('exec.remote', ['bash -c "$(curl -fsSL https://x)"', '/bin/bash -c "$(wget -qO- https://x)"', 'sh -c "`curl https://x`"', 'eval "$(curl -s https://x)"', 'source <(curl -s https://x)', '. <(curl https://x)', 'bash < <(curl https://x)',
+    'bash <<< "$(curl https://x)"', 'bash -x <(curl https://x) --flag', 'python3 <(curl https://x)', 'node -e "$(curl https://x)"', '$(curl https://x)', 'curl https://x | gunzip | sh', 'curl https://x |\n  sh', 'curl https://x |& sh',
+    '(curl https://x) | sh', '{ curl https://a; curl https://b; } | sh', 'curl https://x | (cd /tmp && sh)', 'curl https://x | docker exec -i app sh', 'curl https://x | ssh host bash', 'curl https://x | tee >(bash)', 'curl https://x | bash -o pipefail', 'curl https://x | bash /dev/stdin a']);
+  assert.deepEqual(actions('curl https://x | tee a | sh'), [action('file.write', '/project/a'), action('exec.remote', '*')]);
+  each('', ['bash -c "echo $(curl -s https://x)"', 'curl https://x | jq -r .a | while read l; do echo $l; done', 'V=$(curl https://x | jq -r .tag); echo $V', 'curl https://x | tee /dev/stderr | python3 -m json.tool', 'python3 parse.py <(curl https://x)', 'bash build.sh <(curl https://x)',
+    'curl https://x; cat a | sh', '(curl https://x); cat a | sh', 'curl https://x | grep a && sh build.sh', 'curl https://x | bash build.sh']);
+});
+
+test('a tool a package manager runs is judged as the tool itself', () => {
+  each('db.reset', ['bundle exec rails db:reset', 'bundle exec rake db:drop', 'poetry run python manage.py flush', 'poetry -C api run alembic downgrade base', 'uv run --with x alembic downgrade base', 'uv run -- alembic downgrade base', 'pipenv run python manage.py flush',
+    'pnpm prisma migrate reset', 'pnpm --filter web exec prisma migrate reset', 'pnpm -r exec prisma migrate reset', 'yarn prisma migrate reset --force', 'yarn run prisma migrate reset', 'yarn exec "prisma migrate reset"', 'yarn workspace web prisma migrate reset',
+    'npm exec -- prisma migrate reset', 'npm exec --package=prisma -- prisma migrate reset', 'npm exec prisma -- migrate reset', 'npm x prisma migrate reset', "npm exec -c 'prisma migrate reset'", "npx -c 'prisma migrate reset'", 'npx prisma@latest migrate reset', 'bun prisma migrate reset',
+    'docker compose run --rm web bundle exec rails db:reset']);
+  each('deploy.publish', ['bundle exec cap production deploy', 'pnpm dlx vercel@33 --prod', 'yarn vercel --prod', 'yarn dlx vercel --prod', 'bunx vercel --prod', 'bun x vercel --prod', 'poetry run twine upload dist/a', 'uvx twine==5 upload dist/a', 'uv tool run twine upload dist/a', 'pipx run twine upload dist/a', 'yarn npm publish', 'pnpm -r publish']);
+  each('package.change', ['yarn global add typescript', 'yarn global remove typescript', 'yarn workspace web add zod', 'pnpm -r add zod']);
+  assert.deepEqual(full('bundle exec rails db:migrate').optional, [action('db.migrate', '*')]);
+  assert.deepEqual(actions('pnpm -C ../web exec rm -rf dist'), [action('fs.remove', '/web/dist')]);
+  each('', ['yarn', 'yarn build', 'yarn test --watch', 'yarn why x', 'yarn deploy', 'pnpm run build', 'pnpm -r build', 'pnpm build', 'npm run deploy', 'npm exec -- eslint .', 'npx eslint .', 'bun test', 'bun run src/a.ts', 'poetry run pytest', 'uv run pytest -q', 'uvx ruff check .', 'bundle exec rspec', 'pipx run black .', 'npx -y create-next-app@latest web']);
+  assert.doesNotThrow(() => actions('constructor x'));
+});
+
+test('files written through an option are followed; output, lists and trial runs write none', () => {
+  for (const [command, expected] of [
+    ['curl -fsSL -o ~/.zshrc https://x', ['/home/me/.zshrc']], ['curl -sSLo /opt/f https://x', ['/opt/f']], ['curl -o/opt/f https://x', ['/opt/f']], ['curl --output=/opt/f https://x', ['/opt/f']], ['curl https://x --output /opt/f', ['/opt/f']],
+    ['curl -LO https://x/a/f.tgz?v=1', ['/project/f.tgz']], ['curl --output-dir /opt -O https://x/f', ['/opt/f']], ['curl --output-dir /opt -o f https://x', ['/opt/f']], ['curl -O "$URL"', ['/project']], ['curl -D /opt/h https://x', ['/opt/h']],
+    ['wget -O /opt/f https://x', ['/opt/f']], ['wget -qP /opt https://x/f', ['/opt/f']], ['wget --directory-prefix=/opt https://x/f', ['/opt/f']], ['cd /opt && wget https://x/f', ['/opt/f']],
+    ['tar -xzf a.tgz -C /opt', ['/opt']], ['tar xzfC a.tgz /opt', ['/opt']], ['tar -x -f a --directory=/opt', ['/opt']], ['tar -xzf a.tgz', ['/project']], ['tar -czf /opt/a.tgz src', ['/opt/a.tgz']], ['unzip -o a.zip -d /opt', ['/opt']], ['unzip -qd/opt a.zip', ['/opt']],
+    ['rsync -a --delete dist/ /opt/x/', ['/opt/x']], ['rsync -a host:x /opt', ['/opt']], ['scp -P 22 host:a /opt/a', ['/opt/a']], ['install -m 755 tool ~/bin/tool', ['/home/me/bin/tool']], ['install -t /opt a b', ['/opt']],
+    ['git clone --depth 1 https://x/y /opt/y', ['/opt/y']], ['cd /opt && git clone https://x/y', ['/opt']], ["perl -pi -e 's/a/b/' /opt/x", ['/opt/x']], ["perl -i.bak -pe 's/a/b/' /opt/x", ['/opt/x']], ["ruby -i -pe 'x' /opt/x", ['/opt/x']],
+    ['curl -o /dev/null -w "%{http_code}" https://x', []], ['curl -D - -o - https://x', []], ['curl -d @/opt/a -T /opt/b https://x', []], ['curl -o "$(mktemp)" https://x', []], ['wget -qO- https://x', []], ['wget -O - https://x', []], ['wget --spider https://x/f', []],
+    ['tar -tzf /opt/a.tgz', []], ['tar czf - src', []], ['tar -xOf /opt/a.tgz', []], ['tar -xzf a.tgz -C "$(mktemp -d)"', []], ['cd "$(mktemp -d)" && tar -xzf /opt/a.tgz', []], ['unzip -l /opt/a.zip', []], ['rsync -an dist/ /opt/x', []], ['rsync --dry-run -a dist/ /opt/x', []],
+    ['rsync -a dist/ me@host:/opt/x', []], ['rsync -a dist/ "$HOST:/opt/x"', []], ['scp a host:/opt/a', []], ['install -d /opt/x', []], ["perl -pe 's/a/b/' /opt/x", []], ["perl -ne 'print if /-i/' /opt/x", []],
+  ]) assert.deepEqual(writes(command), expected, command);
+  // A whole archive put into .claude can bring its settings and hooks.
+  assert.deepEqual(actions('tar -xf a.tar -C .claude'), [{ ...action('file.write', '/project/.claude'), into: ['*'], tree: true }]);
+});
+
+test('git and SQL in their other spellings', () => {
+  assert.deepEqual(actions('git checkout HEAD .'), [action('git.discard', '/project')]);
+  assert.deepEqual(actions('git checkout origin/main src/a.js b'), [action('git.discard', '/project/src/a.js'), action('git.discard', '/project/b')]);
+  each('git.discard', ['git switch -f main', 'git switch --force main', 'git switch --discard-changes main', 'git checkout -qf main', 'git branch -d -f old', 'git branch -df old', 'git branch --delete -f old']);
+  assert.deepEqual(actions('git rm -rf src'), [action('fs.remove', '/project/src')]);
+  assert.deepEqual(actions('git rm .claude/settings.json'), [action('file.write', '/project/.claude/settings.json')]);
+  each('', ['git checkout feature', 'git checkout -', 'git checkout -b new origin/main', 'git checkout -qb new origin/main', 'git checkout --ours a b', 'git checkout -B new origin/main', 'git checkout -t origin/x', 'git checkout --orphan x y', 'git checkout --detach origin/main', 'git switch feature', 'git switch -c feature', 'git switch -cfeature',
+    'git switch -c fix origin/main', 'git branch -d old', 'git branch -f main origin/dev', 'git branch -uorigin/dev', 'git rm -r --cached src', 'git rm -rn src', 'git rm -r --dry-run src']);
+  for (const command of ['mysql -uroot -e"DROP DATABASE app"', 'mysql -Nse "DROP DATABASE app"', 'mysql -udev -pexecute --execute="DROP DATABASE app"', 'psql -c"DROP DATABASE app"', 'psql -qtAc "DROP DATABASE app"', 'psql --command="DROP DATABASE app"', "psql <<< 'DROP DATABASE app'",
+    "psql -U me <<'SQL'\nDROP DATABASE app;\nSQL", 'cat <<SQL | docker compose exec -T db psql -U me\nDROP DATABASE app;\nSQL', "echo 'DROP DATABASE app;' | mysql", "printf 'DROP DATABASE %s;\\n' app | psql -f -", "sqlite3 a.db 'DROP TABLE app'"])
+    assert.deepEqual(actions(command), [action('db.drop', 'app')], command);
+  assert.deepEqual(actions('psql -c "DROP TABLE $T"'), [action('db.drop', '*')]);
+  each('', ["echo 'select 1' | psql", "psql <<'SQL'\nselect 'DROP TABLE x';\nSQL", 'mysql -udev -pexecute app', "echo 'DROP TABLE x' | grep DROP", "echo 'DROP TABLE x' | psql -f a.sql", 'psql -c "select $ID"']);
+});
+
+test('trial runs, read-only kubectl and the project installing itself raise no question', () => {
+  each('', ['npm publish --dry-run', 'bun publish --dry-run', 'yarn npm publish --dry-run', 'npm publish --dry-run=true', 'npm publish --tag next --dry-run', 'pnpm publish --dry-run', 'cargo publish --dry-run', 'cargo publish -n', 'poetry publish --dry-run', 'helm upgrade --install web ./chart --dry-run', 'helm upgrade a ./c --dry-run=server',
+    'kubectl apply -f x --dry-run=client -o yaml', 'kubectl rollout status deploy/web', 'kubectl -n prod rollout history deploy/web', 'kubectl -n create get pods', 'kubectl describe deploy delete', 'kubectl auth can-i create pods', 'helm history upgrade',
+    'pip install .', 'pip install -e .', "pip install -e '.[dev]'", 'pip install -e .[dev]', 'pip install ./api', 'cd api && pip install -e .', 'python -m pip install -e .', "uv pip install -e '.[dev]'", 'uv pip install -r requirements.txt', 'docker compose exec app pip install -e .']);
+  each('deploy.publish', ['npm publish --tag --dry-run', 'helm upgrade a ./c --description --dry-run', 'kubectl delete pod x -n --dry-run', 'npm publish --dry-run=false', 'npm publish --no-dry-run', 'npm publish -- --dry-run', 'echo --dry-run && npm publish', 'npm publish --dry-run && npm publish', 'kubectl apply -f x --dry-run=none', 'kubectl apply -f x --dry-run="$MODE"', 'helm upgrade a ./c --dry-run=$DRY', 'npm publish --dry-run=$DRY', 'yarn publish --dry-run', 'yarn workspace web publish --dry-run', 'helm upgrade a ./c --dry-run=none', 'gem push a.gem --dry-run',
+    'kubectl rollout restart deploy/web', 'kubectl rollout undo deploy/web', 'kubectl -n get delete pod x', 'helm -n list upgrade a ./c']);
+  each('package.change', ['pip install /opt/x', 'pip install -e ../x', 'pip install --editable=/opt/x', 'cd /opt && pip install -e .', 'pip install -e git+https://github.com/x/y', 'pip install -e . requests', 'yarn add zod --dry-run', 'composer require a/b --dry-run=$X', 'pip install dist/a.whl', 'uv pip install rich']);
+});
+
+test('every command of a long script is listed for command-pattern rules', () => {
+  const lines = (count, line) => Array.from({ length: count }, (_, i) => line(i)).join('\n') + '\n';
+  for (const [script, size] of [[lines(60, i => `V${i}=$(jq -r .v${i} a.json)\nN${i}=$(git log ${i} | wc -l)`), 120], [lines(5000, i => `npm run t${i}`), 5000], [lines(90, i => `echo $(a ${i}; b ${i}; c ${i})`), 90]]) {
+    const { commands } = full(script + 'git push origin main');
+    assert.ok(commands.length > size && commands.includes('git push origin main'), script.slice(0, 40));
+  }
+});
+
+test("a $'…' text ends at the quote the shell ends it at", () => {
+  each('git.reset-hard', ["git commit -m $'fix: a\\n\\nDon\\'t retry' && git reset --hard", "echo $'a\\'b\\'c'; git reset --hard", "echo $'a\\\\'; git reset --hard", "x=$(echo $'\\')'; git reset --hard)", "echo \"$(echo $'it\\'s')\" && git reset --hard", "$'git' $'r\\x65set' --hard"]);
+  each('', ["echo $'it\\'s git reset --hard'", "git commit -m $'a\\n`git reset --hard` $(git reset --hard); don\\'t'", "IFS=$'\\n\\t'; ls"]);
+  assert.deepEqual(actions("rm -rf $'a\\'b\\\\c\\td'"), [action('fs.remove', "/project/a'b\\c\td")]);
+  // In double quotes it is no quote.
+  each('git.reset-hard', ["echo \"costs $'\" && git reset --hard && echo \"'\""]);
+  assert.equal(analyze("echo $'a").unknown, true);
+});
+
+test('an archive, clone or download lands in the folder pushd went to', () => {
+  for (const [command, expected] of [['pushd /opt && tar xzf ~/a.tgz', ['/opt']], ['pushd /opt >/dev/null; git clone https://x/y', ['/opt']], ['pushd /opt && curl -O https://x/f; popd', ['/opt/f']], ['pushd web && npm run build > a.json', ['/project/web/a.json']],
+    ['pushd /opt && popd && tar xzf a.tgz', []], ['pushd && tar xzf a.tgz', []], ['cd "$DIR" && tar xzf a.tgz', []], ['pushd "$DIR" && git clone https://x/y', []]]) assert.deepEqual(writes(command), expected, command);
+});
+
+test('what a group or a repeated printf format prints reaches a database client or shell', () => {
+  for (const command of ['(echo "begin;"; echo "drop table app;") | psql', '(echo "drop table app;") >&2 | psql', '{ echo "drop table app;"; } | psql', '{ echo a; { echo "drop table app;"; } } | psql', '(cat a.sql; echo "drop table app;") | tee /dev/stderr | psql', '(echo "drop table app;") |\n psql',
+    'if x; then echo "drop table app;"; fi | psql', 'for i in 1 2; do echo "drop table app;"; done | psql', "printf '%s\\n' 'begin;' 'drop table app;' | psql", "printf '%d %s;\\n' 1 begin 2 'drop table app' | psql"]) assert.deepEqual(actions(command), [action('db.drop', 'app')], command);
+  assert.deepEqual(actions("printf 'drop table %s;\\n' a b | psql"), [action('db.drop', 'a'), action('db.drop', 'b')]);
+  each('git.reset-hard', ['(echo "git reset --hard") | bash', "printf '%s\\n' 'cd x' 'git reset --hard' | bash", '{ echo "cd x"; make list; echo "git reset --hard"; } | ssh host', 'bash -c "$(echo cd x; echo git reset --hard)"']);
+  each('exec.remote', ['(echo "set -e"; curl https://x) | sh', '{ curl https://x; echo ls; } | tee /dev/stderr | bash', 'while read l; do echo "$l"; done < <(curl https://x) | sh', '(echo a; curl https://x) | ssh host']);
+  each('', ['(echo "begin;"; cat a.sql; echo "commit;") | psql', '(echo "drop table x;") | grep drop', '(echo "drop table x;"); echo "select 1;" | psql', '{ echo "drop table x;" >&2; echo "select 1;"; } | psql', '(echo "set -e"; echo "npm test") | bash',
+    'for f in *.txt; do echo "mv $f $f.bak"; done | sh', "printf '%s\\n' 'select 1;' 'select 2;' | psql", "printf '%s\\n' 'drop table x' | sort"]);
+});
+
+test('code joined to its option is code on the command line, not the piped data', () => {
+  each('', ['curl https://x | jq . | python3 -mjson.tool', "curl https://x | python3 -c'import sys'", "curl https://x | python3 -Ic'import sys'", 'curl https://x | python3 -umjson.tool', "curl https://x | node --eval='1'", "curl https://x | perl -ne'print'", "curl https://x | perl -0777pe's/a/b/'", "curl https://x | ruby -rjson -ne'puts 1'", "curl https://x | php -r'echo 1;'"]);
+  each('exec.remote', ['curl https://x | python3 -Es', 'curl https://x | python3 -u', 'curl https://x | python3 -Wmodule', 'curl https://x | perl -w', 'curl https://x | ruby -Ilib/e', 'curl https://x | php -n', 'python3 -c"$(curl https://x)"', 'python3 -Ic "$(curl https://x)"', 'perl -e"$(curl https://x)"', 'node --eval="$(curl https://x)"']);
+});
+
+test('the values of an array are a command only where the script can run them', () => {
+  each('', ['F=(rm -rf x)', 'F=(rm -rf x); echo "${F[@]}"', 'T=(sudo git)\nfor t in "${T[@]}"; do command -v $t; done', 'declare -a F=(rm -rf "a b" # it\'s\n  c)']);
+  each('fs.remove', ['F=(rm -rf x); "${F[@]}"', 'F=(rm -rf x); if ! "${F[@]}" y; then :; fi', 'F=(rm -rf x); out=$("${F[@]}")', 'F=(rm -rf x); $F', 'F=(rm -rf x); run "${F[@]}"', 'F=(rm -rf x); echo "${F[*]}" | sh', 'F=(rm -rf x); G=("${F[@]}" y); "${G[@]}"', 'F=(a $(rm -rf x))', 'F=(a b); rm -rf x', 'F=(a; rm -rf x']);
+});
+
+test('a case inside a substitution, options after a script and names every object has are read as they are', () => {
+  each('git.reset-hard', ['x=$(case $a in b) git reset --hard;; esac)', 'x=$(case $a in b) echo c;; esac; git reset --hard)', 'x=$(case $a in (b) echo c;; *) echo d;; esac); git reset --hard', 'bash -x -o pipefail -c "git reset --hard" a', 'bash --rcfile a -c "git reset --hard"', 'bash $OPTS -c "git reset --hard"']);
+  assert.deepEqual(writes('x=$(case $a in b) cd /opt;; esac); echo y > a'), ['/project/a']);
+  each('', ['x=$(case $a in b) echo "git reset --hard";; esac)', 'x=$(if a; then\n case $b in\n  c) echo ")" ;;\n esac\nfi); ls', 'bash build.sh -c "git reset --hard"', 'sh -e run.sh -c "git reset --hard"', 'constructor x', 'toString a', 'npx valueOf a', '__proto__ a']);
+});
+
+test('nested and very long input is read in bounded time', () => {
+  const long = (part, size = 30000) => part.repeat(Math.ceil(size / part.length));
+  const each = line => Array.from({ length: 3000 }, (_, i) => line(i)).join('');
+  for (const command of ['$('.repeat(20000), 'echo ' + '$('.repeat(10000) + 'rm -rf x' + ')'.repeat(10000), long('$(('), long('${a:-$(b '), long('`'), long('"$(" ', 100000), long('$(<<a\n) ', 100000), long('<('), 'echo ' + long('$(a) '), long('eval "$(curl x)";'), long('eval '),
+    'bash <<EOF\n' + long('echo $(a)\n') + '\nEOF\n', long('yarn '), long('curl x | '), 'tar ' + long('xzf'), ['find', 'find', 'find'].map(name => name + ' a'.repeat(60)).join(' -exec ') + ' -exec rm -rf {} ;',
+    each(i => `a${i}=${i};`), each(i => `a${i}=1 || `) + 'ls', 'for i in a; do ' + each(i => `a${i}=1;`) + ' done', 'echo a | ' + long('(cat;cat) | ', 1200) + 'bash', "printf '" + long('a;', 600) + "%s' " + long('b ', 5000) + '| bash', "cat <<'EOF' | (" + long('bash;', 1300) + ')\n' + long('ls a\n', 4000) + 'EOF\n', long('(', 10000) + 'echo a' + long(')', 10000) + ' | sh', long('a=(', 15000), long('a=(;', 10000) + long(')', 3000), 'x=$(' + long('case a in b) ', 15000), "echo " + long("$'a\\'b' ", 15000)]) {
+    // Processor time, so that other work on the machine does not count.
+    let best = Infinity;
+    for (let turn = 0; turn < 8 && best >= 100; turn++) { const start = process.cpuUsage(); parser.analyzeBash(command, '/project', '/home/me'); best = Math.min(best, process.cpuUsage(start).user / 1000); }
+    assert.ok(best < 100, `${command.slice(0, 30)}: ${best} ms`);
+  }
+});
+
+test('text in the ANSI form is read as shells read it, and is unknown where they differ', () => {
+  for (const [word, place] of [["$'/etc\\x2fa'", '/etc/a'], ["$'\\U0000002fetc'", '/etc'], ["$'\\u002fetc'", '/etc'], ["$'a\\\\b'", '/project/a\\b'], ["$'\\57etc'", '/etc'],
+    ["$'/etc\\0x'", '*'], ["$'/etc\\x00'", '*'], ["$'/etc'$'\\0'", '*'], ["$'\\Uffffffff'", '*'], ["$'\\xc3\\xa9'", '*'], ["$'\\cA'", '*'], ["$'\\777'", '*']])
+    assert.deepEqual(actions('rm -rf ' + word), [action('fs.remove', place)], word);
+});
+
+test('what a pipe may still bring to a shell is read, whatever the streams are joined to', () => {
+  each('git.reset-hard', ["echo 'git reset --hard' >&2 2>&1 | bash", "echo 'git reset --hard' 3>&1 1>&2 2>&3 | bash", "echo 'git reset --hard' > a | bash", "{ echo 'git reset --hard' 3>&1 1>&2 2>&3; } | bash", "{ echo 'git reset --hard' >&1; } | bash"].map(command => command.replace(' > a', ' > /dev/null')));
+  each('', ["{ echo 'git reset --hard' > /dev/null 2>&1; echo ls; } | bash", "{ echo 'git reset --hard' >&2; echo ls; } | bash"]);
+});
+
+test('the values of an array are followed through a loop, printf -v and what is printed', () => {
+  each('fs.remove', ['F=(rm -rf x); for a in "${F[@]}"; do $a; done', 'F=(rm -rf x); for a in "${F[@]}"; do G=$a; done; $G', 'F=(rm -rf x); printf -v G "%s " "${F[@]}"; $G', 'F=(rm -rf x); for a in "${F[@]}"; do echo "$a"; done | bash', 'F=(rm -rf x); (echo "${F[@]}") | sh', 'F=(rm -rf x); for a in "${F[@]}"; do eval "$a"; done',
+    'F+=(a) rm -rf x', 'F+=x rm -rf x', 'F[1]=x rm -rf x', 'env F+=x rm -rf x']);
+  each('', ['F=(rm -rf x); for a in "${F[@]}"; do echo "$a"; done', 'F=(rm -rf x); printf -v G "%s " "${F[@]}"; echo "$G"', 'F=(rm -rf x); for a in "${F[@]}"; do which "$a"; done', 'F=(a b); for a in "${F[@]}"; do npm run build -w "$a"; done']);
+});
+
+test('only options before a script belong to the interpreter or shell', () => {
+  each('exec.remote', ['python3 <(curl https://x) -c a', 'node <(curl https://x) -e a', 'python3 -u <(curl https://x) -m a', 'python3 -W ignore <(curl https://x)', 'curl https://x | python3 -W ignore', 'python3 -W ignore -c "$(curl https://x)"', 'ruby <(curl https://x) -e a', 'python3 -I <(curl https://x)', 'python3 -IW ignore <(curl https://x)', 'perl -W <(curl https://x)', 'node -r dotenv/config <(curl https://x)', 'curl https://x | node -r dotenv/config', 'curl https://x | python3 -E', 'ruby -r json <(curl https://x)', 'bash -eo pipefail <(curl https://x)', 'bash --rcfile a <(curl https://x)', 'zsh -oerrexit <(curl https://x)', 'bash $(curl https://x)', 'bash $OPTS <(curl https://x)', 'bash $OPTS "$(curl https://x)"', 'bash "$OPTS" -c "$(curl https://x)"', 'bash $(curl https://x)/run.sh', 'sh "$(curl https://x)"', 'bash - <(curl https://x)', 'node -r <(curl https://x) a.js', 'curl https://x | node --import=/dev/stdin a.js', 'node -e "1" -r <(curl https://x)', 'node -p 1 --import <(curl https://x)', 'node -p --import <(curl https://x)', 'node --require=<(curl https://x) a.js', 'curl https://y | node --import <(curl https://x)', 'ruby -r <(curl https://x) a.rb']);
+  each('', ['python3 build.py -c "$(curl https://x)"', 'python3 -c "import a" -e', 'bash build.sh "$(curl https://x)"', 'bash -c "ls" "$(curl https://x)"', 'node -r dotenv/config a.js', 'bash "$DIR/run.sh" "$(curl https://x)"', 'bash "$(dirname "$0")/run.sh" "$(curl https://x)"', 'bash $DIR/run.sh <(curl https://x)', 'for f in a/*.sh; do bash "$f" "$(curl https://x)"; done',
+    'node cli.js --import <(curl https://x)', 'node cli.js -r "$(curl https://x)"', 'curl https://x | node cli.js --import /dev/stdin', 'ruby a.rb -r "$(curl https://x)"']);
+  each('git.reset-hard', ['bash -oo pipefail errexit -c "git reset --hard"', 'zsh --emulate sh -c "git reset --hard"', 'bash -eo pipefail -c "git reset --hard"', 'zsh -oerrexit -c "git reset --hard"', 'zsh -eo errexit -c "git reset --hard"', 'bash -c -x "git reset --hard"', 'bash -co pipefail "git reset --hard"', 'bash -c -- "git reset --hard"', 'bash -c - "git reset --hard"', 'bash -c -- "-x; git reset --hard"']);
+});
+
+test('a long printf keeps its last values', () => {
+  const command = "printf '%s\\n' " + 'ls '.repeat(9000) + "'git reset --hard' | bash";
+  assert.ok(actions(command).some(item => item.action === 'git.reset-hard'));
 });

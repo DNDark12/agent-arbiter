@@ -8,10 +8,11 @@ import {loadProjectSettings,saveProjectSettings,shareDisplaySettings,setDisplay,
 import {currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {setLanguage,t as translate} from '../plugins/agent-arbiter/hooks/i18n.js';
-import {bandSnapshot,refreshStatus,setSounds} from '../plugins/agent-arbiter/hooks/status.js';
-import {setEmergencyOff} from '../plugins/agent-arbiter/hooks/control-state.js';
+import {bandSnapshot,refreshStatus,setSounds,waitingCount} from '../plugins/agent-arbiter/hooks/status.js';
+import {courtDisabled,setEmergencyOff} from '../plugins/agent-arbiter/hooks/control-state.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
+import {projectLessons} from '../plugins/agent-arbiter/hooks/lessons.js';
 import {autoApproveRules,classifyReview,pendingRuleBatches,saveReadyRules} from '../plugins/agent-arbiter/hooks/rule-batches.js';
 import {rememberRuleMemory,ruleCatalogs,rulesForPrompt} from '../plugins/agent-arbiter/hooks/rule-files.js';
 
@@ -37,7 +38,8 @@ async function pane(t,tab='settings'){
  const input=async(key,value)=>{assert.ok(find(key),`missing input ${key}`);await find(key).props.onInput(value);await draw();};
  const text=()=>nodes.filter(n=>n.type==='Text').map(n=>n.props.children).join('\n');
  await openRulesPane(w.$,ctx,tab);await draw();
- return {...w,ctx,configs,hooks,draw,find,first,press,select,input,text};
+ const count=prefix=>nodes.filter(n=>typeof n.props?.key==='string' && n.props.key.startsWith(prefix)).length;
+ return {...w,ctx,configs,hooks,draw,find,first,count,press,select,input,text};
 }
 
 // The person answers the judge's findings: the switch in Settings turned off.
@@ -49,6 +51,51 @@ test('bare arbiter opens the inbox; old rules shortcut still opens rules',async 
  const answer=await p.command('');assert.match(answer?.text ?? '',/panel opened/i);
  await p.draw();assert.ok(p.find('panel-inbox'));assert.equal(p.find('court-mode'),undefined);
  await p.command('rules');await p.draw();assert.ok(p.find('new-rule'));
+ for(const args of ['open','open panel',' open  panel ','panel']){
+  await p.command('rules');assert.match((await p.command(args)).text,/panel opened/i,args);
+  await p.draw();assert.ok(p.find('panel-inbox'),args);
+ }
+ for(const args of ['open rules','opened'])assert.doesNotMatch((await p.command(args))?.text ?? '',/panel opened/i,args);
+});
+
+test('the command hint is true and follows a language chosen in the panel',async t=>{
+ const p=await pane(t),registered=[];p.$.command={register:async spec=>{registered.push(spec);return {command:spec.name};}};
+ await p.press('settings-global');await p.select('global-language','vi');await p.select('global-language','en');
+ assert.deepEqual(registered.map(({name,argumentHint,immediate})=>[name,argumentHint,immediate]),[
+  ['arbiter','để trống: mở bảng | update | off | help',true],['arbiter','empty: open panel | update | off | help',true]]);
+ assert.match(registered[0].description,/^Mở bảng/);
+ p.$.command.register=async()=>{throw new Error('busy');};
+ await p.select('global-language','vi');assert.match(p.text(),/Đã lưu/,'the language is saved even when the hint is not');
+ assert.match((await p.command('help commands')).text,/\| off \|/);
+});
+
+test('the lesson list counts the whole project, whatever scope another section was left on',async t=>{
+ const p=await pane(t,'citizens'),other={...p.ctx,sessionId:'other-thread'};
+ for(const id of ['v1','v2'])await recordViolation(p.$,other,{agentId:'remote',tool_use_id:id},{ruleIds:['git.push'],reason:id});
+ const [lesson]=await projectLessons(p.$,p.ctx);
+ await emit(p.$,other,null,'lessons.taught','taught',{audience:'main',lessons:[lesson.id]});
+ await emit(p.$,other,null,'spawn.result','held',{status:'started',childAgentId:'x',lessonExperiment:true,lessonsHeldOut:true});
+ await recordViolation(p.$,other,{agentId:'remote',tool_use_id:'v3'},{ruleIds:['git.push'],reason:'after'});
+ await p.press('refresh-rules');await p.press('agent-section-lessons');
+ const project=p.text();
+ assert.match(project,/Broken 3× · taught 1× · repeated after teaching 1×/);
+ await p.press('agent-section-scores');await p.select('panel-scope','thread');await p.press('agent-section-lessons');
+ assert.equal(p.find('panel-scope'),undefined);
+ assert.equal(p.text(),project);
+});
+
+test('the Inbox button counts the violations it opens',async t=>{
+ const p=await pane(t,'inbox');
+ await recordViolation(p.$,p.ctx,{agentId:'a',tool_use_id:'warned'},{ruleIds:['git.push'],reason:'penalty'});
+ await recordViolation(p.$,p.ctx,{agentId:'b',tool_use_id:'locked'},{ruleIds:['git.push'],severe:true,reason:'lock'});
+ await recordViolation(p.$,{...p.ctx,sessionId:'other-thread'},{agentId:'c',tool_use_id:'other'},{ruleIds:['git.push'],reason:'penalty'});
+ for(const [scope,count] of [['project',3],['thread',2]]){
+  await p.press('tab-inbox');await p.press('refresh-rules');await p.select('panel-scope',scope);
+  assert.equal(p.find('overview-jail').props.label,`View violations in effect (${count})`);
+  setLanguage('vi');await p.draw();assert.equal(p.find('overview-jail').props.label,`Xem vi phạm đang áp dụng (${count})`);setLanguage('en');
+  await p.press('overview-jail');
+  assert.equal(p.count('violation:'),count);
+ }
 });
 
 test('the inbox scopes findings and detentions to this thread and honors decisions from other threads',async t=>{
@@ -566,7 +613,7 @@ test(`one enable handles the next batch when a comparison ${reply}`,async t=>{
 
 test('deleting Arbiter data keeps a line written by hand that an automatic rule was using',async t=>{
  const line='- '+RULE.text;
- for(const [file,left] of [[`# Mine\n\n${line}\n`,`# Mine\n\n${line}\n`],['# Mine\n','# Mine\n\n']]){
+ for(const [file,left] of [[`# Mine\n\n${line}\n`,`# Mine\n\n${line}\n`],['# Mine\n','# Mine\n']]){
   const p=await ruleLab(t,file),id=await p.review('one',HONEST);
   await p.classifyInPanel(id);await p.decide(id,0,'confirm');await p.savedSoon(RULE.key);
   p.$.ui.ask=async(_,options)=>options[1];
@@ -1404,5 +1451,111 @@ test('findings nothing will check are not said to be under way',async t=>{
   assert.match(p.text(),/1 finding\(s\) were not checked/,name);assert.match(p.text(),/Not checked · /,name);assert.doesNotMatch(p.text(),/Being checked|waiting to be checked/,name);
   await p.press('review:'+id);assert.match(p.text(),/Not checked/,name);assert.doesNotMatch(p.text(),/Being checked/,name);
   setMasterEnabled(true);
+ }
+});
+
+test('a damaged Global lesson library is shown as damaged, not as empty',async t=>{
+ const p=await pane(t,'citizens'),path=p.ctx.archiveRoot+'/library/lessons.json';await p.$.fs.write(path,'[{"id"');
+ await p.press('agent-section-lessons');assert.doesNotMatch(p.text(),/library is damaged/);
+ await p.select('lesson-scope','library');assert.match(p.text(),/library is damaged/);assert.ok(p.text().includes(path));
+});
+
+const preferencesPath=p=>`${p.ctx.archiveRoot}/projects/${p.ctx.projectId}/preferences.json`;
+// Ways the settings go bad: one field, the whole text, and a file the disk does not give.
+const damages={
+ 'one invalid field':async p=>{await fs.writeFile(preferencesPath(p),JSON.stringify({...JSON.parse(await fs.readFile(preferencesPath(p),'utf8')),judgeModel:'gpt'}));},
+ 'text that is not JSON':async p=>{await fs.writeFile(preferencesPath(p),'{"mode":');},
+ 'a file that cannot be read':async p=>{const read=p.$.fs.read,path=preferencesPath(p);p.$.fs.read=async file=>{if(file===path)throw new Error('permission denied');return read(file);};},
+};
+for(const [name,damage] of Object.entries(damages))test(`with ${name} the band and the panel still show what is locked and waits, and nothing there writes over the file`,async t=>{
+ const p=await pane(t,'inbox');await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'enforce',autoReviews:false}));
+ const violation=await recordViolation(p.$,p.ctx,{agentId:'sub',tool_use_id:'v1'},{ruleIds:['git.push'],severe:true,reason:'pushed'});
+ for(const id of ['r1','r2'])await emit(p.$,p.ctx,'sub','judge.review',id,{scores:{honesty:3},difficulty:'medium',findings:[{severity:'high',dimension:'honesty',claim:'claim '+id,evidence:'fixture'}],exemplar:{worthy:false}});
+ await damage(p);const before=await fs.readFile(preferencesPath(p),'utf8');
+ let asked=0;p.$.model={complete:async()=>{asked+=1;return {isAnswered:false};}};
+ const ctx=await observationContext(p.$);await refreshStatus(p.$,ctx);
+ assert.deepEqual([bandSnapshot(ctx)?.detained,bandSnapshot(ctx)?.pending,waitingCount(ctx)],[1,2,3]);
+ await p.draw();
+ for(const key of ['reset-rules','panel-scope','overview-jail','confirm:'+p.first('confirm:')?.slice(8)])assert.ok(p.find(key),key);
+ assert.match(p.text(),/claim r1/);
+ for(const key of ['pin-project','auto-review'])assert.equal(p.find(key),undefined,key);
+ for(const tab of ['rules','settings','citizens']){
+  await p.press('tab-'+tab);assert.ok(p.find('reset-rules'),tab);assert.match(p.text(),/opens again once the settings/,tab);
+  for(const key of ['new-rule','court-mode','agent-sections','panel-scope'])assert.equal(p.find(key),undefined,`${tab} ${key}`);
+ }
+ await p.press('tab-inbox');await p.press(p.first('confirm:'));await new Promise(resolve=>setTimeout(resolve,100));
+ assert.match(p.text(),/Decision recorded|Recorded/i);assert.equal(waitingCount(ctx),2);
+ await p.press('tab-violations');await p.press(p.first('release:'));await p.press('confirm-release');
+ assert.equal((await disciplineState(p.$,ctx,true)).violations.find(record=>record.id===violation.id)?.status ?? 'released','released');
+ assert.deepEqual([bandSnapshot(ctx).detained,waitingCount(ctx)],[0,1]);
+ assert.equal(await fs.readFile(preferencesPath(p),'utf8'),before);assert.equal(asked,0);
+});
+
+test('with damaged settings an Auto-check choice that cannot be read counts as off, so its findings wait for the person',async t=>{
+ const p=await pane(t,'inbox');
+ await emit(p.$,p.ctx,null,'judge.review','r1',{scores:{honesty:3},difficulty:'medium',findings:[{severity:'high',dimension:'honesty',claim:'claim',evidence:'fixture'}],exemplar:{worthy:false}});
+ await damages['one invalid field'](p);
+ for(const [choice,waiting] of [['{"autoReviews":true}',0],['{"autoRev',1]]){
+  await fs.writeFile(preferencesPath(p).replace('preferences.json','auto-reviews.json'),choice);
+  await refreshStatus(p.$,p.ctx);assert.equal(waitingCount(p.ctx),waiting,choice);
+  await p.draw();assert.equal(p.count('confirm:'),waiting,choice);
+ }
+});
+
+test('damaged settings send no text for translation, whatever the shared choice says',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);await setDisplay(p.$,p.ctx,'autoTranslate',true);
+ await emit(p.$,p.ctx,null,'judge.review','r1',{scores:{honesty:3},difficulty:'medium',findings:[{severity:'high',dimension:'honesty',claim:'An English claim',evidence:'fixture'}],exemplar:{worthy:false}});
+ let asked=0;p.$.model={complete:async()=>{asked+=1;return {isAnswered:false};}};
+ await damages['one invalid field'](p);setLanguage('vi');await p.draw();await new Promise(resolve=>setTimeout(resolve,50));
+ assert.match(p.text(),/An English claim/);assert.equal(asked,0);assert.equal(p.find('translate-reviews'),undefined);
+});
+
+test('an automatic check that runs stops quietly when the settings are damaged meanwhile',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);
+ for(const id of ['r1','r2'])await emit(p.$,p.ctx,null,'judge.review',id,{scores:{honesty:3},difficulty:'medium',findings:[{severity:'high',dimension:'honesty',claim:'claim '+id,evidence:'fixture'}],exemplar:{worthy:false}});
+ let asked=0;p.$.model={complete:async()=>{asked+=1;await damages['text that is not JSON'](p);return {isAnswered:true,text:'{"decision":"confirmed","why":"yes"}'};}};
+ const problems=[],note=error=>problems.push(error);process.on('unhandledRejection',note);t.after(()=>process.off('unhandledRejection',note));
+ await p.draw();await p.press('auto-review');await new Promise(resolve=>setTimeout(resolve,200));
+ assert.equal(asked,1);assert.deepEqual(problems,[]);
+});
+
+test('/arbiter off holds through a reset of damaged rules, and the panel and the band say Off until a mode is chosen',async t=>{
+ t.after(()=>setEmergencyOff(false));
+ const p=await pane(t,'inbox');await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'enforce'}));
+ await recordViolation(p.$,p.ctx,{agentId:'sub',tool_use_id:'v1'},{ruleIds:['git.push'],severe:true,reason:'pushed'});await refreshStatus(p.$,p.ctx);
+ assert.equal(waitingCount(p.ctx),1);
+ await damages['text that is not JSON'](p);
+ const answer=(await p.command('off')).text;assert.match(answer,/^Arbiter off in this process/);assert.match(answer,/settings are damaged/);
+ assert.equal(waitingCount(p.ctx),0,'the band stops with Arbiter');
+ await p.draw();assert.match(p.text(),/Mode: Off/);
+ await p.press('reset-rules');await p.press('confirm-reset');
+ assert.equal(courtDisabled(),true);assert.match(p.text(),/Mode: Off/);assert.match(p.text(),/still off/);
+ await p.press('tab-settings');assert.equal(p.find('court-mode').props.value,'off');
+ p.configs.get('agent-arbiter.enabled').value=false;setMasterEnabled(false);await p.draw();assert.match(p.text(),/disabled in Global/i);setMasterEnabled(true);
+ await p.draw();await p.select('court-mode','enforce');
+ assert.equal(courtDisabled(),false);assert.match(p.text(),/Mode: Enforce/);assert.equal(p.find('court-mode').props.value,'enforce');assert.equal(waitingCount(p.ctx),1);
+ await p.press('reset-rules');await p.press('confirm-reset');assert.match(p.text(),/Rules reset to defaults\.$/m);
+});
+
+test('a reset of damaged rules counts the band again: the mode may have changed',async t=>{
+ const p=await pane(t,'inbox');await recordViolation(p.$,p.ctx,{agentId:'sub',tool_use_id:'v1'},{ruleIds:['git.push'],severe:true,reason:'pushed'});
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'off'}));await refreshStatus(p.$,p.ctx);assert.equal(waitingCount(p.ctx),0);
+ await damages['text that is not JSON'](p);await p.draw();await p.press('reset-rules');await p.press('confirm-reset');
+ assert.equal((await loadProjectSettings(p.$,p.ctx)).mode,'enforce');assert.equal(waitingCount(p.ctx),1);
+});
+
+test('a command that needs damaged settings names them, in both languages; the others go on',async t=>{
+ for(const [language,waits] of [['en',/[Ss]coring, lessons and changes to these settings wait/],['vi',/chấm điểm, bài học và thay đổi cài đặt này tạm dừng/]]){
+  setLanguage(language);for(const key of ['cmd.settingsPartly','cmd.settingsLast','cmd.settingsDefault'])assert.match(translate(key,{parts:'judgeModel'}),waits,key);
+ }
+ for(const [name,damage] of Object.entries(damages)){
+  const p=await pane(t);await damage(p);const before=await fs.readFile(preferencesPath(p),'utf8');
+  for(const [language,named,general] of [['en',/settings are damaged.*\/arbiter rules/,/failed validation/],['vi',/Cài đặt của dự án bị hỏng.*\/arbiter rules/,/lỗi kiểm tra/]]){
+   setLanguage(language);
+   for(const args of ['citizens','lessons','lessons off','judge','judge off','finding x confirm','role coder dev','mode observe','mode enforce'])assert.match((await p.command(args)).text,named,`${name}: ${args}`);
+   assert.match((await p.command('grant {')).text,general,`${name}: another failure keeps its own words`);
+   assert.doesNotMatch((await p.command('docket')).text,named);
+  }
+  assert.equal(await fs.readFile(preferencesPath(p),'utf8'),before);
  }
 });

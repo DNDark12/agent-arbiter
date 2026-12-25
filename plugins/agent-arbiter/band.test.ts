@@ -109,6 +109,33 @@ test('the right-click menu opens the panel in place', async ($, on) => {
   await menu.unmount()
 })
 
+test('a list too long for the band opens to every row, and each row answers its own press', async ($, on) => {
+  const w = world(on)
+  w.files.set(await preferences(), JSON.stringify({ checklist: true, rules: [{ id: 'user:secret', action: 'file.write', target: 'secrets/**', effect: 'jail' }] }))
+  on('agent.spawn', () => ({ agentId: 'j-child', model: 'sonnet' }))
+  on('tool.call', () => ({ result: 'ran' }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/fixture', surface: null, isInteractive: false })
+  await $.agent.spawn({ tool_use_id: 'band-spawn', prompt: 'Read.', description: 'Read.', subagentType: 'general-purpose',
+    provider: { plugin: 'engine', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false })
+  await $.tool.call({ tool: 'Write', agentId: 'j-child', tool_use_id: 'jw', file_path: '/fixture/secrets/key', content: 'x' })
+  await $.tool.call({ tool: 'mcp__agent-arbiter__session_progress', tool_use_id: 'tasks', tasks: [{ id: 'one', label: 'Check', status: 'in_progress' }] } as any)
+  const small = { ...BAND, surface: 'desktop', props: { ...BAND.props, maxRows: 3 } } as const
+  let band = await $.ui.mount(small)
+  for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
+  await band.unmount()
+  band = await $.ui.mount(small)
+  await band.press({ key: 'band-list' })
+  expect(await band.find({ key: 'band-toggle-checklist' })).toBeUndefined()
+  expect((await band.find({ key: 'band-more-rows' }))?.props.label).toBe('+2 more')
+  await band.press({ key: 'band-more-rows' })
+  await band.resize({ in: 'band-toggle-checklist', columns: 76, rows: 1 })
+  await band.pointer({ in: 'band-toggle-checklist', type: 'up', button: 'left', x: 45, y: 0 })
+  expect(await band.find({ key: 'progress-tree-checklist' })).toBeDefined()
+  await band.unmount()
+})
+
 test('the inbox stays compact when clear and opens a detained agent’s docket', async ($, on) => {
   const w = world(on)
   w.files.set(await preferences(), JSON.stringify({ rules: [{ id: 'user:secret', action: 'file.write', target: 'secrets/**', effect: 'jail' }] }))

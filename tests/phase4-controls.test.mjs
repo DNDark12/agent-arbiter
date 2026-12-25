@@ -19,6 +19,20 @@ test('activation needs anchored same-session OS proof and explicit human protoco
  assert.equal((await controls.currentEnforcement(w.$,{...w.ctx,projectId:'0'.repeat(64)})).bindingMismatch,true);
  await w.command('off');assert.equal((await controls.currentEnforcement(w.$,w.ctx)).mode,'off');
 });
+test('switching on the hardened mode keeps a setting another session saves at that moment',async t=>{
+ const {loadProjectSettings,updateProjectSettings}=await import('../plugins/agent-arbiter/hooks/project-rules.js');
+ const w=await protectedWorld(t),run=w.$.process.run;await w.command('runtime probe');let other=null;
+ w.$.process.run=async argv=>{
+  // The new settings are written and about to replace the old ones.
+  if(!other && argv[0]==='/bin/mv' && argv.at(-1).endsWith('/preferences.json')){
+   other=updateProjectSettings(w.$,w.ctx,latest=>({...latest,lessons:false}));await new Promise(resolve=>setTimeout(resolve,200));
+  }
+  return run(argv);
+ };
+ assert.equal(JSON.parse((await w.command('mode enforce '+JSON.stringify({finePoints:1,replacementModels:['claude-model-two'],grantsOnly:true,trustedHost:true,noOutsideWriters:true}))).text).mode,'enforce');
+ await other;const saved=await loadProjectSettings(w.$,w.ctx);
+ assert.equal(saved.lessons,false);assert.equal(saved.hardened,true);
+});
 test('selected deny laws require a matching engine deny backup before activation or new approval',async t=>{
  const w=await protectedWorld(t),policy={finePoints:1,replacementModels:['claude-alternative-full-id'],grantsOnly:true,trustedHost:true,noOutsideWriters:true};
  await w.$.fs.write(w.root+'/LAWS.md','Hard law');

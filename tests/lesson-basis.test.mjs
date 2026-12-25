@@ -5,11 +5,14 @@ import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { emit, readProject } from '../plugins/agent-arbiter/hooks/events.js';
 import { canonical, digest, publish } from '../plugins/agent-arbiter/hooks/ledger.js';
-import { loadLibrary, projectLessons, teachMain, teachSpawn } from '../plugins/agent-arbiter/hooks/lessons.js';
+import { loadLibrary, projectLessons, shareLessons, teachMain, teachSpawn, unshareLessons } from '../plugins/agent-arbiter/hooks/lessons.js';
 import { register } from '../plugins/agent-arbiter/hooks/register.js';
 import { decideExemplar, decideFinding, reduceReviews } from '../plugins/agent-arbiter/hooks/judge.js';
 import { allProjectScoreRows, reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { lostOrUnread } from '../plugins/agent-arbiter/hooks/retention.js';
+import { disciplineState, releaseViolations } from '../plugins/agent-arbiter/hooks/discipline.js';
+import { setLanguage } from '../plugins/agent-arbiter/hooks/i18n.js';
+import { purgeData } from '../plugins/agent-arbiter/hooks/panel-actions.js';
 
 // What the judge found and what was approved reaches later agents as lessons. These records
 // can be damaged on disk; an answer that is lost must not turn into the one before it.
@@ -305,4 +308,73 @@ test('deleting the data of a project deletes its damaged records too, and only i
   assert.match((await w.command('purge')).text, /Deleted/);
   await assert.rejects(fs.stat(own), { code: 'ENOENT' }); await fs.stat(other);
   assert.match(await w.spawn(), LESSON, 'the copy shared with every project is left');
+});
+
+test('a shared lesson from a violation does not come back to its own project once that is cleared', async t => {
+  const STOPPED = /stopped for: file\.write on secrets/, broken = async (w, key, name) => {
+    const id = await emit(w.$, w.ctx, name === 'main' ? null : 'a1', 'discipline.violation', key,
+      { sanction: name === 'main' ? 'warning' : 'fine', reason: 'x', ruleIds: ['user:secret'], detail: `file.write on secrets/${key}`, citizen: name === 'main' ? null : citizen(name) });
+    await disciplineState(w.$, w.ctx, true); return id; // The commands read a short-lived snapshot.
+  };
+  const ui = { kind: 'ui', origin: 'ui', id: 'press' };
+  for (const [name, told] of [['dev', 'spawn'], ['main', 'main']]) {
+    const w = await fixture(t), id = await broken(w, 'one', name);
+    assert.match(await w[told](), STOPPED); await w.command('lessons share all'); assert.equal((await loadLibrary(w.$, w.ctx)).length, 1);
+    const twice = await w[told](); assert.equal(twice.match(/stopped for: file\.write/g).length, 1); assert.doesNotMatch(twice, /another project/);
+    await releaseViolations(w.$, w.ctx, [id], ui);
+    assert.equal(STOPPED.test(await w[told]()), false, `${name}: cleared`);
+    const other = { ...w.ctx, projectId: 'b'.repeat(64) }, spawn = name === 'dev' ? async () => (await teachSpawn(w.$, other, { input: { prompt: 'Do it.', subagentType: 'dev' } }, citizen('dev'))).input.prompt : async () => (await teachMain(w.$, other, null)).text;
+    assert.match(await spawn(), /another project/, 'other projects keep it');
+    // The violation itself is lost: that it was cleared is still on record.
+    await w.damage(id); for (let read = 0; read < 2; read += 1) assert.doesNotMatch(await w[told](), STOPPED, `${name}: lost after it was cleared`);
+    // The same rule broken again is a lesson of its own.
+    await broken(w, 'two', name); assert.match(await w[told](), /secrets\/two/);
+  }
+  // Only the violation is lost, and nobody cleared it: the shared copy is what is left of it.
+  const w = await fixture(t), id = await broken(w, 'one', 'dev'); await w.command('lessons share all'); await w.damage(id);
+  assert.match(await w.spawn(), STOPPED);
+});
+
+const entry = n => ({ id: String(n).padStart(12, 'a'), kind: 'finding', agentName: 'dev', role: 'dev', ruleIds: ['finding:honesty'], text: `Lesson ${n}.` });
+test('a damaged library is never written over: sharing and unsharing stop and say so, teaching goes on without it', async t => {
+  setLanguage('en');
+  for (const [name, change] of [['cut short', text => text.slice(0, -3)], ['empty', () => ''], ['not a list', () => '{}']]) {
+    const w = await fixture(t), path = `${w.ctx.archiveRoot}/library/lessons.json`;
+    await w.say('judge.decision', await w.finding('r1'), 'confirmed', 1);
+    await shareLessons(w.$, { ...w.ctx, projectId: 'p1' }, [entry(1), entry(2)]);
+    const damaged = change(await fs.readFile(path, 'utf8')); await fs.writeFile(path, damaged);
+    await assert.rejects(shareLessons(w.$, w.ctx, [entry(3)]), /damaged/, name); await assert.rejects(unshareLessons(w.$, w.ctx, 'all'), /damaged/, name);
+    for (const command of ['lessons share all', 'lessons unshare all', 'lessons library']) { const { text } = await w.command(command); assert.match(text, /library is damaged/, name); assert.ok(text.includes(path)); }
+    assert.equal(await fs.readFile(path, 'utf8'), damaged, name);
+    assert.match(await w.spawn(), LESSON, name);
+    await fs.unlink(path); assert.deepEqual(await shareLessons(w.$, w.ctx, [entry(3)]), [entry(3).id]);
+  }
+});
+
+test('sharing keeps what other sessions share meanwhile, and entries this version does not know', async t => {
+  const w = await fixture(t), path = `${w.ctx.archiveRoot}/library/lessons.json`, unknown = { id: 'from-a-later-version', kind: 'other' };
+  await fs.mkdir(`${w.ctx.archiveRoot}/library`, { recursive: true }); await fs.writeFile(path, JSON.stringify([unknown]));
+  const added = await Promise.all([1, 2, 3, 4].map(n => shareLessons(w.$, { ...w.ctx, sessionId: 's' + n }, [entry(n)])));
+  assert.deepEqual(added.flat(), [1, 2, 3, 4].map(n => entry(n).id));
+  assert.deepEqual((await loadLibrary(w.$, w.ctx)).map(item => item.id).sort(), added.flat().sort());
+  await Promise.all([unshareLessons(w.$, w.ctx, entry(1).id), shareLessons(w.$, w.ctx, [entry(5)])]);
+  assert.deepEqual((await loadLibrary(w.$, w.ctx)).map(item => item.id).sort(), [2, 3, 4, 5].map(n => entry(n).id));
+  assert.deepEqual(JSON.parse(await fs.readFile(path, 'utf8'))[0], unknown);
+  assert.deepEqual((await unshareLessons(w.$, w.ctx, 'all')).sort(), [2, 3, 4, 5].map(n => entry(n).id));
+  // A full library says so instead of dropping what it reports as shared.
+  await shareLessons(w.$, w.ctx, Array.from({ length: 199 }, (_, n) => entry(n + 10)));
+  await assert.rejects(shareLessons(w.$, w.ctx, [entry(500)]), /at most 200/);
+});
+
+test('deleting all data removes the library, also under a share that is still running', async t => {
+  const w = await fixture(t), path = `${w.ctx.archiveRoot}/library/lessons.json`, run = w.$.process.run;
+  w.$.ui.ask = async (_question, options) => options.at(-1); w.$.ui.status = () => {};
+  await shareLessons(w.$, w.ctx, [entry(1)]);
+  // The deletion comes when the new library is written and only its last step is left.
+  w.$.process.run = async args => {
+    if (args[0] === '/bin/mv' && args.at(-1) === path) { w.$.process.run = run; assert.equal((await purgeData(w.$, w.ctx, true)).deleted, true); }
+    return run(args);
+  };
+  await assert.rejects(shareLessons(w.$, w.ctx, [entry(2)]));
+  assert.deepEqual(await loadLibrary(w.$, w.ctx), []); await assert.rejects(fs.stat(path), { code: 'ENOENT' });
 });

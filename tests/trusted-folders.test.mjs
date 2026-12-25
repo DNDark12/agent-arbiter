@@ -97,6 +97,9 @@ test('the folder offer appears only for a plain outside write to a narrow enough
  assert.equal(offered(),false,'a folder that holds the project is too broad');
  await enforceTool(w.$,ctx,{tool:'Bash',command:`rm -rf ${FAKE}/work/plain/old`},{},'req');
  assert.equal(offered(),false,'not when another rule is asked about too');
+ const asked=w.asked.length;
+ for(const place of ['/dev/shm/build/a','/dev/disk9/x/y','/proc/self/task/1/comm','/DEV/shm/build/a']){await write(w,ctx,place);assert.equal(offered(),false,place);}
+ assert.equal(w.asked.length,asked+4);
  assert.equal((await loadProjectSettings(w.$,ctx)).trustedFolders,undefined,'nothing is trusted without the answer');
 });
 

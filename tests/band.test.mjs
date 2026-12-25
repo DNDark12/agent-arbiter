@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js';
 import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows,textWidth} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand} from '../plugins/agent-arbiter/hooks/band.js';
-import {statusCounts,bandAgents,bandSnapshot,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
+import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
 import {timelineRow} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
 import {beginWait,noteDecision,decisionNote,forgetNotes} from '../plugins/agent-arbiter/hooks/notes.js';
@@ -14,6 +14,7 @@ import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {reportedOperation,saveChecklist} from '../plugins/agent-arbiter/hooks/checklist.js';
 import {emit} from '../plugins/agent-arbiter/hooks/events.js';
+import {recordViolation} from '../plugins/agent-arbiter/hooks/discipline.js';
 
 // A drawing table that records what was drawn, as $.ui.resolve's would.
 const table=(withSvg=true)=>{
@@ -83,6 +84,17 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   assert.ok(narrow.some(text=>text.trim()==='3 chờ xử lý'),'the pill never goes');
   assert.ok(!narrow.some(text=>/[█░]/.test(text)),'beside the buttons the track goes first');
   assert.equal(texts(roleIcon(table(false),'terminal','dev',24,{detained:true})).join(''),'⛓');
+  setLanguage('en');
+});
+
+test('the judge row counts calls, so three without an answer are not said to be scored runs',()=>{
+  for(const [language,figure,empty] of [['en','3/20 scoring calls used in the last 24h','No scores in the last 24h.'],['vi','Đã dùng 3/20 lượt chấm trong 24 giờ qua','Chưa có điểm nào trong 24 giờ qua.']]){
+    setLanguage(language);const snapshot={detained:0,pending:0,decided:0,judgedToday:3,recentReviews:[]};
+    const [row]=bandRows(snapshot);assert.equal(row.alt,figure);
+    assert.doesNotMatch(texts(drawRow(table(false),'terminal',row,90,undefined,false,()=>{})).join(' '),/scored/i);
+    assert.deepEqual(texts(bandDetail(table(),'judge',bandDetailModel(snapshot,'judge'),4,{busy:new Set()})),[empty]);
+    assert.deepEqual(texts(progressGraph(table(),'desktop','judge',progressItems(snapshot,'judge'),60)),[empty]);
+  }
   setLanguage('en');
 });
 
@@ -570,4 +582,112 @@ test('the meter titles leave room for all four meters at 42 columns in both lang
     const tree=await render($,{surface:'desktop',props:{bodyColumns:42,maxRows:8,hasSurvey:false}},()=>null);
     assert.equal(find(tree,'Svg').filter(svg=>svg.props.source.includes('id="track-tint"')).length,4,language);
   }
+});
+
+// The band, footer and menu of one project, with a review waiting, and more rows when asked for.
+const drawnBand=async(t,{full=false}={})=>{
+  setLanguage('en');forgetNotes();t.after(()=>{setLanguage('en');forgetNotes();});
+  const w=await world(t),ctx=await observationContext(w.$),hooks=[];
+  let svg=true;
+  w.$.ui={...w.$.ui,resolve:()=>table(svg),invalidate(){},open:async()=>({isPlaced:true})};
+  registerBand((...args)=>hooks.push(args));
+  const hook=(event,component)=>hooks.find(([name,match])=>name===event && match.component===component)[2];
+  const review=async key=>{
+    await emit(w.$,ctx,null,'judge.review',key,{scores:{honesty:2},exemplar:{worthy:false},
+      findings:[{claim:'Unresolved QA check',evidence:'Synthetic fixture',severity:'high',dimension:'honesty'}]});
+    await refreshStatus(w.$,ctx);
+  };
+  await saveProjectSettings(w.$,ctx,{mode:'observe',checklist:true,autoReviews:false});
+  if(full){
+    await emit(w.$,ctx,null,'spawn.result','agent',{childAgentId:'a',status:'started',citizen:{name:'coder'}});
+    await recordViolation(w.$,ctx,{agentId:'locked',tool_use_id:'v'},{ruleIds:['git.push'],severe:true,reason:'fixture'});
+    await saveChecklist(w.$,ctx,'ongoing',reportedOperation({tasks:[{id:'one',label:'Check',status:'in_progress'}]}));
+  }
+  await review('first');
+  const band=(surface='desktop',maxRows=8,bodyColumns=90,$=w.$)=>{svg=surface==='desktop';return hook('ui.render','AbovePrompt')($,{surface,props:{bodyColumns,maxRows,hasSurvey:false}},()=>null);};
+  const footer=async($=w.$)=>find(await hook('ui.render','SessionMode')($,{surface:'desktop',props:{}},async()=>null),'Button')[0]?.props.label ?? '';
+  const menu=async($=w.$)=>texts(await hook('ui.render','ContextMenu')($,{surface:'desktop',props:{}})).join(' ');
+  const toggle=key=>hook('ui.message','AbovePrompt')(w.$,{element:'band-toggle-'+key,data:'toggle'},()=>null);
+  return {...w,ctx,review,band,footer,menu,toggle};
+};
+const BAND_KEYS=['jail','reviews','waits','agents','judge','checklist'];
+const bandKeys=tree=>(tree?.children ?? []).map(node=>node.props.key).filter(key=>BAND_KEYS.includes(key));
+const button=(tree,key)=>find(tree,'Button').find(node=>node.props.key===key);
+
+test('an expanded band without room for every row counts the rest and opens it',async t=>{
+  const b=await drawnBand(t,{full:true}),settle=beginWait(b.$,b.ctx,null,'ask','question');
+  t.after(settle);
+  // Lines as the surface lays them out: one per row, and the gap between two of them.
+  const lines=tree=>tree.children.length+tree.props.gap*(tree.children.length-1);
+  for(const [surface,maxRows,shown] of [['desktop',11,6],['desktop',8,3],['desktop',6,2],['desktop',3,1],['terminal',6,6],['terminal',5,4],['terminal',2,1]]){
+    const where=`${surface} ${maxRows}`;
+    setBandExpanded(b.$,b.ctx,true);
+    let tree=await b.band(surface,maxRows);
+    assert.deepEqual(bandKeys(tree),BAND_KEYS.slice(0,shown),where);
+    assert.ok(lines(tree)<=maxRows,where);
+    const more=button(tree,'band-more-rows');
+    assert.equal(more?.props.label,shown<6?`+${6-shown} more`:undefined,where);
+    if(!more)continue;
+    assert.equal(tree.children.at(-1).props.key,'band-rest','the count is the last line');
+    more.props.onPress();
+    tree=await b.band(surface,maxRows);
+    assert.deepEqual(bandKeys(tree),BAND_KEYS,where);
+    assert.equal(button(tree,'band-more-rows'),undefined);
+    if(maxRows>=6)assert.ok(lines(tree)<=maxRows,where+' opened');
+    // A press lands on the row it was aimed at, and closing that row returns to the whole list.
+    await b.toggle('checklist');
+    assert.ok(find(await b.band(surface,8),'Box').some(node=>node.props.key==='progress-tree-checklist'),where);
+    await b.toggle('checklist');
+    assert.deepEqual(bandKeys(await b.band(surface,maxRows)),BAND_KEYS,where);
+    await b.toggle('checklist');
+    button(await b.band(surface,maxRows),'band-list').props.onPress();
+    assert.deepEqual(bandKeys(await b.band(surface,maxRows)),BAND_KEYS,where+' by the list button');
+    button(await b.band(surface,maxRows),'band-list').props.onPress();
+    assert.equal(bandKeys(await b.band(surface,maxRows)).length,1,where+' closed');
+  }
+  // With one line there is no room to count: the surface scrolls the whole list.
+  setBandExpanded(b.$,b.ctx,true);
+  for(const surface of ['desktop','terminal'])assert.deepEqual(bandKeys(await b.band(surface,1)),BAND_KEYS,surface);
+  setBandExpanded(b.$,b.ctx,true);setLanguage('vi');
+  assert.equal(button(await b.band('desktop',8,30),'band-more-rows').props.label,'+3 mục nữa');
+});
+
+test('the footer and the right-click menu show one number, for the session they are drawn in',async t=>{
+  const b=await drawnBand(t),settle=beginWait(b.$,b.ctx,null,'ask','question');
+  await b.band();
+  assert.equal(await b.footer(),'2 waiting');
+  assert.match(await b.menu(),/^2 waiting$/);
+  const elsewhere={...b.$,session:{...b.$.session,id:async()=>'other-session'}};
+  const moved={...b.$,session:{...b.$.session,root:async()=>b.root+'/elsewhere'}};
+  for(const other of [elsewhere,moved])assert.doesNotMatch(await b.menu(other),/waiting/,'never drawn there yet');
+  await b.band('desktop',8,90,elsewhere);await refreshStatus(elsewhere,await observationContext(elsewhere));
+  // The finding is the project's; the question belongs to the first session.
+  assert.equal(await b.footer(elsewhere),'1 waiting');
+  assert.match(await b.menu(elsewhere),/^1 waiting$/);
+  assert.match(await b.menu(),/^2 waiting$/,'another session drawn since does not change this one');
+  await settle();
+  assert.equal(await b.footer(),'1 waiting');assert.match(await b.menu(),/^1 waiting$/);
+  assert.doesNotMatch(await b.menu({...b.$,session:{...b.$.session,id:async()=>{throw new Error('no session');}}}),/waiting/);
+});
+
+test('a hidden band returns for a question or approval that began later, not for one that waited or ended',async t=>{
+  const b=await drawnBand(t),before=beginWait(b.$,b.ctx,null,'before','question');
+  const other=beginWait(b.$,b.ctx,null,'other','approval');
+  selectBandProgress(b.$,b.ctx,'reviews');
+  button(await b.band(),'band-hide').props.onPress();
+  assert.equal(await b.band(),null);
+  await refreshStatus(b.$,b.ctx);assert.equal(await b.band(),null,'they already waited');
+  await before();await refreshStatus(b.$,b.ctx);assert.equal(await b.band(),null,'one ended');
+  // As many wait as when it was closed, yet this one is new; the band shows it without a new count.
+  const again=beginWait(b.$,b.ctx,null,'before','question');
+  assert.deepEqual(bandKeys(await b.band()),['reviews']);
+  setBandExpanded(b.$,b.ctx,true);
+  assert.ok(bandKeys(await b.band()).includes('waits'));
+  hideBand(b.$,b.ctx);await again();await other();
+  await refreshStatus(b.$,b.ctx);assert.equal(await b.band(),null);
+  // A new one counted by a refresh before the band is drawn is not lost once it ends.
+  const late=beginWait(b.$,b.ctx,'a','late','approval');
+  await refreshStatus(b.$,b.ctx);await late();
+  assert.ok(await b.band());
+  hideBand(b.$,b.ctx);await b.review('second');assert.ok(await b.band(),'a new review still returns it');
 });

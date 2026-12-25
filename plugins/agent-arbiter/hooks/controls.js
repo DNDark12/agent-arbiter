@@ -1,5 +1,5 @@
 import {t} from './i18n.js';
-import {loadProjectSettings,saveProjectSettings,updateProjectSettings} from './project-rules.js';
+import {INVALID_PREFERENCES,gateSettings,loadProjectSettings,updateProjectSettings} from './project-rules.js';
 import {openRulesPane} from './rules-pane.js';
 import { profileRuntime, bootstrapRuntime, probeRuntime, runtimeReady, hardLawBackup, inspectRuntime } from './runtime.js';
 import { handleCaseCommand } from './court.js';
@@ -15,7 +15,7 @@ import {modes,enforcedSessions,courtDisabled,setEmergencyOff,emergencyStopped} f
 export {setMasterEnabled,courtDisabled,enforcementArmed} from './control-state.js';
 import { refreshStatus } from './status.js';
 import { reduceScores, scoreTable } from './scoring.js';
-import { projectLessons, lessonEffects, lessonTable, shareLessons, unshareLessons, loadLibrary, experimentResults } from './lessons.js';
+import { projectLessons, lessonEffects, lessonTable, shareLessons, unshareLessons, openLibrary, experimentResults, LIBRARY_REFUSED } from './lessons.js';
 import { allProjectScores } from './scoring.js';
 import { lostOrUnread } from './retention.js';
 import { ROLES, roleOf } from './roles.js';
@@ -40,8 +40,9 @@ export async function currentEnforcement($,ctx) {
   if(courtDisabled())return {mode:'off'};
   const active=enforcedSessions.get(ctx.sessionId);
   if(active && active.projectId!==ctx.projectId)return {...active,hardened:true,bindingMismatch:true};
-  const preferences=await loadProjectSettings($,ctx);
-  if(!preferences.hardened || preferences.mode!=='enforce')return {mode:preferences.mode,hardened:false};
+  const {settings:preferences,problem}=await gateSettings($,ctx);
+  // A hardened switch that cannot be read counts as on, except without a key: there it would only observe.
+  if(!preferences.hardened || preferences.mode!=='enforce' || !ctx.authConfigured && problem?.dropped.includes('hardened'))return {mode:preferences.mode,hardened:false};
   if(ctx.authConfigured && (ctx.authError || !ctx.signer))return {mode:'enforce',hardened:true,bindingMismatch:true,unconfirmed:true};
   if(active)return {...active,hardened:true,bindingMismatch:active.anchor!==ctx.anchor};
   const k=key(ctx);
@@ -129,7 +130,8 @@ async function approveLaws($, ctx, input, source) {
 }
 
 export async function handleCourt($, e) {
-  const args = e.args.trim();
+  // `/arbiter open` says in words what a bare `/arbiter` does.
+  const args = e.args.trim().replace(/^(open(\s+panel)?|panel)$/,'');
   const split = args.indexOf(' ');
   const command = split<0 ? args : args.slice(0,split);
   const body = split<0 ? '' : args.slice(split+1).trim();
@@ -137,16 +139,20 @@ export async function handleCourt($, e) {
   if (mutation && !trusted(e)) return reply(t('cmd.human'));
   // Emergency switch takes effect even when context or disk is unavailable.
   if (command==='off' || (command==='mode' && body==='off')) setEmergencyOff(true);
+  let ctx;
   try {
     // Needs no project: it updates the installed plugin itself.
     if(command==='update')return reply(await updatePlugin($));
-    const ctx = await observationContext($,{recoverPreferences:command==='' || command==='rules',authentication:command==='runtime' || command==='mode' && (body.startsWith('hardened') || body.startsWith('enforce '))});
+    ctx = await observationContext($,{authentication:command==='runtime' || command==='mode' && (body.startsWith('hardened') || body.startsWith('enforce '))});
     const source = {kind:'command',origin:e.origin?.kind || 'unclassified',id:crypto.randomUUID()};
     if(command==='' || command==='rules'){
       try{const opened=await openRulesPane($,ctx,command===''?'inbox':'rules');return reply(opened.isPlaced?t('pane.opened'):t('pane.waiting',{reason:opened.reason || ''}));}
       catch(error){return reply(t('cmd.panelUnavailable',{error:String(error?.message || error).slice(0,400)}));}
     }
-    if(command==='quarantine')return reply(await quarantineProject($,ctx));
+    if(command==='quarantine'){
+      const {paths,conflicts}=await quarantineProject($,ctx);
+      return reply([t('settings.quarantined',{count:paths.length,conflicts:conflicts.length}),...new Set(paths.map(path=>path.slice(0,path.lastIndexOf('/'))))].join('\n'));
+    }
     if(command==='help')return reply(body==='advanced'?usage().split('\n')[1]:body==='commands'?usage().split('\n')[0]:t('settings.help'));
     if(command==='purge'){
       if(!['','all'].includes(body))return reply(usage());
@@ -197,7 +203,7 @@ export async function handleCourt($, e) {
         return reply(t('cmd.lessonsSwitch',{state:t('cmd.'+body)}));
       }
       if(body==='library'){
-        const library=await loadLibrary($,ctx);
+        const library=await openLibrary($,ctx);
         return reply(library.length?[t('cmd.libraryHead'),...library.map(entry=>`${entry.id} · ${entry.agentName} (${entry.role}) · ${entry.text}`)].join('\n'):t('cmd.libraryNone'));
       }
       if(body.startsWith('unshare')){
@@ -218,7 +224,8 @@ export async function handleCourt($, e) {
       return reply(lessonTable(lessons,lessonEffects(events,ctx.projectId,lessons,discipline),settings.lessons,experiment));
     }
     // Default mode keeps violations, not signed cases: release one here.
-    if(command==='release' && !(await loadProjectSettings($,ctx)).hardened){
+    // Damaged settings must not keep a lock from being cleared.
+    if(command==='release' && !(await gateSettings($,ctx)).settings.hardened){
       const state=await disciplineState($,ctx,true);
       const active=state.violations.filter(record=>record.status==='active');
       const space=body.indexOf(' '),wanted=space<0?body:body.slice(0,space),reason=space<0?null:body.slice(space+1).trim();
@@ -231,7 +238,7 @@ export async function handleCourt($, e) {
     if(command==='mode' && ['enforce','observe','off'].includes(body) || command==='off'){
       const mode=command==='off'?'off':body;
       await changeProjectMode($,ctx,mode);
-      return reply({mode,hardened:false,scope:'project'});
+      return reply(t('cmd.mode',{mode:t('pane.modeLabel.'+mode)}));
     }
     if(command==='runtime'){
       if(body==='profile' || body.startsWith('profile '))return reply(await profileRuntime($,ctx,body==='profile'?{}:JSON.parse(body.slice(8))));
@@ -252,19 +259,9 @@ export async function handleCourt($, e) {
       if(!await hardLawBackup($,ctx,(await approvedRules($,ctx,read.events)).rules))return reply(t('cmd.backupMissing'));
       const binding={projectId:ctx.projectId,anchor:ctx.anchor,fingerprint:ready.fingerprint};
       await emit($,ctx,null,'court.mode',source.id,{mode:'enforce',source,policy,binding});
-      await saveProjectSettings($,ctx,{...await loadProjectSettings($,ctx),mode:'enforce',hardened:true});
+      await updateProjectSettings($,ctx,latest=>({...latest,mode:'enforce',hardened:true}));
       modes.set(key(ctx),'enforce');enforcedSessions.set(ctx.sessionId,{mode:'enforce',policy,...binding});
       return reply({mode:'enforce',scope:'same-session hard laws',authenticated:true});
-    }
-
-    if (command==='off' || (command==='mode' && ['observe','off'].includes(body))) {
-      const mode = command==='off' || body==='off' ? 'off' : 'observe';
-      if (mode==='observe') setEmergencyOff(false);
-      modes.set(key(ctx),mode);
-      enforcedSessions.delete(ctx.sessionId);
-      try { await emit($,ctx,null,'court.mode',source.id,{mode,source}); }
-      catch { return reply(t('cmd.modeUnsaved',{mode})); }
-      return reply(t('cmd.modeSession',{mode}));
     }
     if (['','status','verify','cleanup'].includes(command)) return null;
     const read = await readProject($,ctx);
@@ -279,10 +276,10 @@ export async function handleCourt($, e) {
     const caseAnswer=await handleCaseCommand($,e,ctx,read,command,body);
     // `docket cases` lists the signed case ledger of the experimental hardened runtime.
     if (command==='docket' && body!=='cases') {
-      const settings=await loadProjectSettings($,ctx);
+      const {settings}=await gateSettings($,ctx);
       if (!settings.hardened) return reply(docketText(await disciplineState($,ctx,true),settings.rules));
     }
-    if (caseAnswer && command==='docket' && !(await loadProjectSettings($,ctx)).hardened) {
+    if (caseAnswer && command==='docket' && !(await gateSettings($,ctx)).settings.hardened) {
       // Default mode records violations beside any cases from the hardened ledger.
       try { return reply({...JSON.parse(caseAnswer.text),violations:docket(await disciplineState($,ctx,true))}); }
       catch { return caseAnswer; }
@@ -339,8 +336,13 @@ export async function handleCourt($, e) {
       return reply({mode:(await currentEnforcement($,ctx)).mode,evaluationOnly:true,decision,proposal,basis,executed:false,evidenceId});
     }
     return null; // Existing status/verify/cleanup handler owns these commands.
-  } catch {
-    if (emergencyStopped()) return reply(t('cmd.offUnavailable'));
-    return reply(t('cmd.failed'));
+  } catch (error) {
+    if (error?.code === LIBRARY_REFUSED) return reply(error.message);
+    const damaged = error?.code === INVALID_PREFERENCES || ctx?.preferencesError && error?.message === ctx.preferencesError.message;
+    if (emergencyStopped()) {
+      if (ctx) await refreshStatus($,ctx);
+      return reply(t('cmd.offUnavailable')+(damaged ? '\n'+t('cmd.settingsDamaged') : ''));
+    }
+    return reply(t(damaged ? 'cmd.settingsDamaged' : 'cmd.failed'));
   }
 }

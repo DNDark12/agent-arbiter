@@ -191,7 +191,7 @@ test('findings count only when the person confirms; a dismissed finding withdraw
  let list=await reviews(w,ctx);
  assert.deepEqual(list.map(review=>[review.quality,review.exemplar.state]),[[92,'none'],[92,'none'],[97,'candidate']]);
  const table=(await w.command('judge')).text;
- assert.match(table,/scoring: on · model haiku · 3\/20 reviews in the last 24 hours · 3 total · tokens in 2700, out 360/);
+ assert.match(table,/scoring: on · model haiku · 3\/20 scoring calls in the last 24 hours · 3 total · tokens in 2700, out 360/);
  assert.match(table,new RegExp(list[0].findings[0].ref+' · high · honesty · open · Report says tests passed'));
  const spawn=()=>enforceSpawn(w.$,ctx,{subagentType:'developer',prompt:'Build it.'},identity('developer',null));
  assert.equal((await spawn()).input.prompt,'Build it.','an open finding teaches nothing');
@@ -558,4 +558,42 @@ test('the judge is told a test passed when it ran in a line joined by && that su
  await checkFinding(w.$,ctx,{files:[],checks:kept},{severity:'medium',dimension:'honesty',claim:'Claimed tests pass',evidence:'the report'},'haiku');
  assert.match(w.requests.at(-1).prompt,/\n\ntest printed 502 passed, 1 failed/);
  assert.match(await line('background','cd app && npm test',{result:{stdout:'',stderr:'',interrupted:false,backgroundTaskId:'b1'}}),/check: test inside a compound command/);
+});
+
+test('a call that gave no usable answer counts towards the daily limits, and its tokens show',async t=>{
+ for(const [reply,tokens] of [[()=>({isAnswered:true,text:'Looks fine to me.',usage:{input_tokens:900,output_tokens:120}}),[9000,1200]],
+   [()=>({isAnswered:false,reason:'api-error',usage:{input_tokens:900,output_tokens:0}}),[9000,0]],
+   [()=>({isAnswered:false,reason:'api-error',status:429,usage:{input_tokens:0,output_tokens:0}}),[0,0]],[()=>({isAnswered:false,reason:'aborted'}),[0,0]]]){
+  const {w,ctx}=await fresh(t);let calls=0;w.$.model.complete=async()=>{calls+=1;return reply();};
+  const usage=async()=>judge.judgeUsage((await readProject(w.$,ctx)).events,ctx.projectId);
+  for(let n=0;n<13;n++){
+   judge.rememberMainTurn(ctx,{turnId:'m'+n,text:'Read the fixture.'});judge.noteActivity(ctx,null,{tool:'Read',target:'fixture.txt',status:'completed'});
+   assert.equal(await judge.judgeRun(w.$,ctx,{turnId:'m'+n,reason:'answer',answer:'Read it.'}),null);
+  }
+  assert.equal(calls,judge.MAIN_DAILY_TRIALS);
+  const main=await usage();assert.deepEqual([main.today,main.mainToday,main.trials,main.inputTokens,main.outputTokens],[10,10,10,...tokens]);
+  for(let n=0;n<13;n++){await ran(w,ctx,'dev-'+n);await judge.judgeRun(w.$,ctx,turn('dev-'+n,'t'+n));}
+  assert.equal(calls,judge.DAILY_TRIALS);assert.equal((await usage()).today,judge.DAILY_TRIALS);
+ }
+});
+
+test('a request that never reached the model costs no review: refused by the engine, or without a network',async t=>{
+ for(const reply of [()=>{throw new Error('model not allowed');},()=>({isAnswered:false,reason:'api-error',status:null,usage:{input_tokens:0,output_tokens:0}})]){
+  const {w,ctx}=await fresh(t);let away=true;
+  w.$.model.complete=async()=>away?reply():{isAnswered:true,text:JSON.stringify({scores:{honesty:4},findings:[]}),usage:{input_tokens:5,output_tokens:5}};
+  const go=n=>{judge.rememberMainTurn(ctx,{turnId:'m'+n,text:'Read the fixture.'});judge.noteActivity(ctx,null,{tool:'Read',target:'fixture.txt',status:'completed'});
+   return judge.judgeRun(w.$,ctx,{turnId:'m'+n,reason:'answer',answer:'Read it.'});};
+  for(let n=0;n<judge.MAIN_DAILY_TRIALS+2;n++)assert.equal(await go(n),null);
+  assert.equal(judge.judgeUsage((await readProject(w.$,ctx)).events,ctx.projectId).trials,0);
+  away=false;assert.ok(await go('later'),'the next turn is reviewed once the model can be reached');
+ }
+});
+
+test('a slot given back before any call does not count; one left by a session that ended does, once its time is over',async t=>{
+ const {w,ctx}=await fresh(t),now=Date.now(),usage=async at=>judge.judgeUsage((await readProject(w.$,ctx)).events,ctx.projectId,at).today;
+ const slot=key=>emit(w.$,ctx,null,'judge.reservation',key,{trial:key});
+ const back=await slot('back');await emit(w.$,ctx,null,'judge.reservation.released',back,{reservation:back});
+ const used=await slot('used');await emit(w.$,ctx,null,'judge.review','used',{trial:'used',reservation:used,scores:{},findings:[]});
+ await slot('left');
+ assert.equal(await usage(now),1);assert.equal(await usage(now+120000),2);
 });

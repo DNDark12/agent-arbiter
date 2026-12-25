@@ -151,84 +151,107 @@ function parseEnvelope(text, name) {
       !ID.test(envelope.sha256) || typeof envelope.body !== 'string') {
     throw new TypeError('Invalid ledger envelope or filename identity');
   }
+  return envelope;
+}
+
+function parseBody(envelope) {
   const event = JSON.parse(envelope.body);
   validateEvent(event);
   if (event.id !== envelope.id) throw new TypeError('Envelope and event identity differ');
   if (canonical(event) !== envelope.body) throw new TypeError('Event body is not canonical JSON');
-  return { envelope, event };
+  return event;
 }
 
 // A verified final is reused while its listed metadata is unchanged, for at most this long;
 // after it the content is read and checked again.
 const LEASE_MS = 30 * 1000;
+// Files read and checked at the same time.
+const VERIFY_BATCH = 32;
 
-export async function readLedger($, directory, signer = null, cache = null, { cacheLimit = 4096, maxAge = LEASE_MS } = {}) {
+// A cached event is handed to every reader, so none of them may change it.
+export function frozen(value) {
+  if (value && typeof value === 'object') { for (const key in value) frozen(value[key]); Object.freeze(value); }
+  return value;
+}
+
+const sameFile = (left, right) => left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs &&
+  left.size === right.size && left.ino === right.ino && left.realPath === right.realPath;
+
+// Reads one final and checks it. prior: what was cached for it, whose event is still right when the
+// checked text has the same digest. Null when the file is gone.
+async function verifyFinal($, path, name, signer, prior) {
+  // I/O errors propagate; only malformed evidence is classified as invalid.
+  let text;
+  try { text = await $.fs.read(path); }
+  catch (error) {
+    // Another session set it aside or removed it after the listing: a later listing lacks it
+    // too. Signed evidence is never taken away, so there it stays an error.
+    if (signer || await $.fs.exists(path)) throw error;
+    return null;
+  }
+  let envelope, event;
+  try {
+    envelope = parseEnvelope(text, name);
+    event = prior?.sha256 === envelope.sha256 ? prior.event : parseBody(envelope);
+  } catch (error) { return { reason: error.message }; }
+  if (await digest(envelope.body) !== envelope.sha256) return { reason: 'Event checksum mismatch' };
+  if (signer && !await signer.verify(envelope.body, envelope.auth)) return { reason: 'Event authentication unavailable or invalid' };
+  return { event: frozen(event), sha256: envelope.sha256 };
+}
+
+// cache: the verified finals of this directory, by name. room says whether it may take one more.
+// Events are frozen: the same one is given out again as long as its file stays as it was.
+export async function readLedger($, directory, signer = null, cache = null,
+  { cacheLimit = 4096, room = () => cache.size < cacheLimit, maxAge = LEASE_MS } = {}) {
   const result = { events: [], invalid: [], parts: [] };
-  if (!await $.fs.exists(directory)) return result;
+  if (!await $.fs.exists(directory)) { cache?.clear(); return result; }
   let entries;
   try { entries = await $.fs.list(directory); }
-  catch (error) { if (await $.fs.exists(directory)) throw error; return result; } // Deleted since.
-  entries.sort((left, right) => compareText(left.name, right.name));
+  catch (error) { if (await $.fs.exists(directory)) throw error; cache?.clear(); return result; } // Deleted since.
+  // What is no longer listed was removed or set aside, here or by another session.
+  if (cache?.size) {
+    const listed = new Set(entries.map(entry => entry.name));
+    for (const name of cache.keys()) if (!listed.has(name)) cache.delete(name);
+  }
+  const unverified = [];
   for (const entry of entries) {
-    if (PART.test(entry.name)) {
-      result.parts.push({ name: entry.name, kind: entry.kind,
-        isLink: entry.isLink, mtimeMs: entry.mtimeMs });
-      continue;
-    }
-    if (!FINAL.test(entry.name)) continue;
-    if (entry.kind !== 'file' || entry.isLink) {
-      result.invalid.push({ name: entry.name, reason: 'Final entry is not a regular file' });
+    if (!FINAL.test(entry.name)) {
+      if (PART.test(entry.name)) result.parts.push({ name: entry.name, kind: entry.kind, isLink: entry.isLink, mtimeMs: entry.mtimeMs });
       continue;
     }
     // Immutable finals are indexed by fresh metadata, including cross-process appends.
     // Missing metadata disables reuse; a short lease bounds stale host metadata.
-    const path = pathIn(directory, entry.name);
     // The listing was just taken, so its metadata is as fresh as a stat: one call for the
     // directory instead of one per file. A host that lists no times is stat'ed.
-    const info = cache && !Number.isFinite(entry.mtimeMs) ? await $.fs.stat(path) : entry;
+    const info = cache && entry.kind === 'file' && !entry.isLink && !Number.isFinite(entry.mtimeMs) ?
+      await $.fs.stat(pathIn(directory, entry.name)) : entry;
     if (info.kind !== 'file' || info.isLink) {
       result.invalid.push({ name: entry.name, reason: 'Final entry is not a regular file' });
       continue;
     }
-    const stamp = Number.isFinite(info.mtimeMs) ? JSON.stringify([
-      info.mtimeMs, info.ctimeMs ?? null, info.size ?? null, info.ino ?? null,
-      info.realPath ?? null]) : null;
-    const cached = cache?.get(path);
-    if (stamp && cached?.stamp === stamp && Date.now() - cached.verifiedAt < maxAge) {
-      result.events.push(JSON.parse(cached.body));
+    const cached = cache?.get(entry.name);
+    if (cached && Number.isFinite(info.mtimeMs) && sameFile(cached.info, info) && Date.now() - cached.verifiedAt < maxAge) {
+      result.events.push(cached.event);
       continue;
     }
     // Expired or changed evidence must not leave an older verification reusable.
-    if (cache) cache.delete(path);
-    // I/O errors propagate; only malformed evidence is classified as invalid.
-    let text;
-    try { text = await $.fs.read(path); }
-    catch (error) {
-      // Another session set it aside or removed it after the listing: a later listing lacks it
-      // too. Signed evidence is never taken away, so there it stays an error.
-      if (signer || await $.fs.exists(path)) throw error;
-      continue;
-    }
-    let parsed;
-    try {
-      parsed = parseEnvelope(text, entry.name);
-    } catch (error) {
-      result.invalid.push({ name: entry.name, reason: error.message });
-      continue;
-    }
-    if (await digest(parsed.envelope.body) !== parsed.envelope.sha256) {
-      result.invalid.push({ name: entry.name, reason: 'Event checksum mismatch' });
-      continue;
-    }
-    if (signer && !await signer.verify(parsed.envelope.body, parsed.envelope.auth)) {
-      result.invalid.push({ name: entry.name, reason: 'Event authentication unavailable or invalid' });
-      continue;
-    }
-    result.events.push(parsed.event);
-    if (cache && stamp && cache.size < cacheLimit) {
-      cache.set(path, { stamp, body: parsed.envelope.body, verifiedAt: Date.now() });
-    }
+    cache?.delete(entry.name);
+    unverified.push({ name: entry.name, info, prior: cached });
   }
+  for (let start = 0; start < unverified.length; start += VERIFY_BATCH) {
+    await Promise.all(unverified.slice(start, start + VERIFY_BATCH).map(async ({ name, info, prior }) => {
+      const checked = await verifyFinal($, pathIn(directory, name), name, signer, prior);
+      if (!checked) return;
+      if (!checked.event) { result.invalid.push({ name, reason: checked.reason }); return; }
+      result.events.push(checked.event);
+      if (cache && Number.isFinite(info.mtimeMs) && room()) {
+        const { mtimeMs, ctimeMs, size, ino, realPath } = info;
+        cache.set(name, { ...checked, info: { mtimeMs, ctimeMs, size, ino, realPath }, verifiedAt: Date.now() });
+      }
+    }));
+  }
+  const byName = (left, right) => compareText(left.name, right.name);
+  result.parts.sort(byName); result.invalid.sort(byName);
   result.events.sort(compareEvents);
   return result;
 }

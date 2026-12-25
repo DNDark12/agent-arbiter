@@ -1,4 +1,4 @@
-import {registerRulesPane} from './rules-pane.js';
+import {registerCommand,registerRulesPane} from './rules-pane.js';
 import {registerBand} from './band.js';
 import { enforceTool, endedTurn, fallbackTool } from './gate.js';
 import { protectionArmed, consumeRuntimeProbe, completeRuntimeProbe } from './runtime.js';
@@ -9,7 +9,7 @@ import { handleCourt, observing, currentEnforcement, enforcementArmed, courtDisa
 import { emit, forgetCaches, readProject, readProjectShared } from './events.js';
 import { canonical, digest, openStore, replay, STORE_DELETED } from './ledger.js';
 import { redact, fileMetadata } from './privacy.js';
-import { observationContext as context, platformSupported } from './context.js';
+import { observationContext as context, missingTools, platformSupported } from './context.js';
 import { citizen, bindCitizen } from './citizens.js';
 import { transcriptCoverage, gitSnapshot, gitHead } from './forensics.js';
 import { rememberCitizen, takeSpawnNote, handbackNoteFor, replacementAllowed, rejectReplacement, beginReplacement, endReplacement } from './discipline.js';
@@ -26,8 +26,9 @@ import { chainedChecks, checkKind, testCounts, verificationCheck, verificationRe
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
 import { reportRuleWarnings } from './rule-files.js';
-import { classifyReview, rulesToSupply, saveReadyRules } from './rule-batches.js';
-import { shareDisplaySettings } from './project-rules.js';
+import { classifyReview, classifyWaiting, rulesToSupply, saveReadyRules } from './rule-batches.js';
+import { INVALID_PREFERENCES, shareDisplaySettings } from './project-rules.js';
+import { globalConfig } from './panel-actions.js';
 
 const offers = new Map();
 // Session id -> the main agent's lessons that session's conversation already holds ({ key, version }).
@@ -40,22 +41,27 @@ function keepDelivery(map, key, value) {
   if (map.size > 256) map.delete(map.keys().next().value);
 }
 let failures = 0;
+// The sessions whose ledger could not be opened: the person knows.
+const ledgerOut = new Set();
 let sequence = 0;
 const boot = crypto.randomUUID();
 function armed(){return !courtDisabled() && (protectionArmed() || enforcementArmed());}
 
 async function warn($, error) {
   if (error?.code === STORE_DELETED) return; // The person deleted what this belongs to.
+  if (error?.code === INVALID_PREFERENCES) return; // Told once, by tellProblem.
   failures += 1;
+  if (ledgerOut.has(await sessionKey($))) return; // Told when it went out of reach.
   try { await $.ui.log(t('cmd.logIncomplete')); } catch { /* Never change a tool result because logging failed. */ }
 }
 
 
-let supported;
-const UNSUPPORTED = () => t('cmd.unsupported');
+let supported, missing = [];
+const UNSUPPORTED = () => missing.length ? t('cmd.missingTools', { tools: missing.join(', ') }) : t('cmd.unsupported');
 async function platformReady($) {
   if (supported === undefined) {
     supported = await platformSupported($);
+    if (!supported) missing = await missingTools($);
     if (!supported) { try { await $.ui.log(UNSUPPORTED()); } catch { /* The notice is best effort. */ } }
   }
   return supported;
@@ -63,8 +69,16 @@ async function platformReady($) {
 
 async function collecting($) {
   if (!await platformReady($)) return false;
-  try { return await observing($); }
-  catch (error) { await warn($, error); return true; } // Observe failures never alter tool execution.
+  const key = await sessionKey($);
+  try {
+    const active = await observing($);
+    if (key && !courtDisabled()) keepDelivery(switchedOff, key, !active);
+    return active;
+  } catch (error) {
+    if (switchedOff.get(key)) return false; // Off stays off while nothing can be read.
+    await warn($, error);
+    return true; // Observe failures never alter tool execution.
+  }
 }
 
 // The context of a hook that records. renewed: the ledger is not the one this session last recorded
@@ -72,13 +86,69 @@ async function collecting($) {
 // to the deleted one. The violations this session remembers stay, as they may still hold an agent.
 const stores = new Map();
 async function recording($) {
-  const ctx = await openStore($, await context($)), key = `${ctx.dataRoot}/${ctx.projectId}`, before = stores.get(key);
+  return openLedger($, await projectContext($));
+}
+async function openLedger($, project) {
+  const ctx = await openStore($, project), key = `${ctx.dataRoot}/${ctx.projectId}`, before = stores.get(key);
   if (!ctx.mark) return ctx;
   stores.set(key, ctx.mark);
   if (!before || before === ctx.mark) return ctx;
   forgetCaches(); resetJudge(); forgetActivity(ctx);
   turnRules.clear(); agentRules.clear();
   return { ...ctx, renewed: true };
+}
+
+// The last context of each session in this process, for when a new one cannot be built, and whether
+// its project was switched off.
+const contexts = new Map(), switchedOff = new Map();
+async function sessionKey($) {
+  try { return canonical([await $.session.id(), await $.session.root()]); } catch { return null; }
+}
+async function projectContext($) {
+  const key = await sessionKey($);
+  let ctx;
+  try { ctx = await context($); }
+  catch (error) {
+    if (armed() || !contexts.has(key)) throw error;
+    return contexts.get(key);
+  }
+  if (key) keepDelivery(contexts, key, ctx);
+  if (ctx.preferencesProblem) await tellProblem($, ctx);
+  return ctx;
+}
+
+// Damaged settings weaken or change what the person chose, so they hear of it, once per session.
+const toldProblems = new Set();
+async function tellProblem($, { projectId, sessionId, preferencesProblem: { dropped, last } }) {
+  const key = canonical([projectId, sessionId]);
+  if (toldProblems.has(key)) return;
+  toldProblems.add(key);
+  try { await $.ui.log(dropped.length ? t('cmd.settingsPartly', { parts: dropped.slice(0, 5).join(', ') + (dropped.length > 5 ? ', …' : '') }) : t(last ? 'cmd.settingsLast' : 'cmd.settingsDefault')); }
+  catch { /* The panel shows it too. */ }
+}
+
+// The context the rules are applied in. A ledger that cannot be opened makes the record
+// incomplete and changes nothing else; hardened mode still stops, as its evidence is the ledger.
+// The mark of such a context fits no ledger, so nothing it holds is written later.
+const NO_LEDGER = 'unavailable';
+async function supervised($) {
+  const project = await projectContext($);
+  try {
+    const ctx = await openLedger($, project);
+    if (!ctx.mark && !ctx.authError) throw new Error('The ledger could not be opened');
+    ledgerOut.delete(await sessionKey($));
+    return ctx;
+  } catch (error) {
+    if (armed()) throw error;
+    await warn($, error);
+    ledgerOut.add(await sessionKey($));
+    return { ...project, mark: NO_LEDGER };
+  }
+}
+
+// The hook itself failed before the call went on.
+async function unchecked($, e, next) {
+  return await fallbackTool(e, contexts.get(await sessionKey($)) ?? null) ?? next(e);
 }
 
 function offerKey(input) {
@@ -116,11 +186,14 @@ export const register = (on, options = {}) => {
   registerRulesPane(on,()=>failures);
   registerBand(on);
   on('session.start', async ($, e, next) => {
-    try { if (!['en', 'vi'].includes(options.language)) setLanguage('auto', await $.env.get('LC_ALL') || await $.env.get('LANG') || ''); }
+    // options are those of the start of this process; the person may have picked another language since.
+    let chosen = options.language;
+    try { chosen = (await globalConfig($)).find(row => row.key === 'agent-arbiter.language')?.value ?? chosen; } catch { /* Not every host lists its settings. */ }
+    try { setLanguage(chosen, ['en', 'vi'].includes(chosen) ? '' : await $.env.get('LC_ALL') || await $.env.get('LANG') || ''); }
     catch { /* English stays the fallback. */ }
     try {
       try { await shareDisplaySettings($, await context($)); } catch { /* Each project keeps its own until a later session. */ }
-      await $.command.register({ name: 'arbiter', description: t('cmd.menu'), argumentHint: 'open panel | update | off | help', immediate: true });
+      await registerCommand($);
       if (!await collecting($)) return next(e);
       const ctx = await recording($);
       if (ctx.preferences.checklist) {
@@ -135,7 +208,7 @@ export const register = (on, options = {}) => {
       void refreshStatus($, ctx);
       // What an earlier session left unsettled, and rules it had yet to take back or save.
       void saveReadyRules($, ctx).catch(() => {});
-      void settleReviews($, ctx).then(count => count ? refreshStatus($, ctx) : null);
+      void settleReviews($, ctx).then(async count => { if (count + await classifyWaiting($, ctx)) await refreshStatus($, ctx); }).catch(error => warn($, error));
     } catch (error) { await warn($, error); }
     return next(e);
   });
@@ -153,7 +226,7 @@ export const register = (on, options = {}) => {
     const actor = e.parentAgentId || null;
     const attempt = `${e.tool_use_id || 'unlinked'}:${boot}:${++sequence}`;
     try {
-      ctx = await recording($);
+      ctx = await supervised($);
       identity = await citizen($, ctx.root, (await $.session.version()).version, e, offers.get(offerKey(e)), null);
       spawnPolicy=await enforceSpawn($,ctx,e,identity);
       if(spawnPolicy.deny)return spawnPolicy;
@@ -189,7 +262,7 @@ export const register = (on, options = {}) => {
         if (identity && !result.deny) {
           identity = await bindCitizen(identity, ctx.projectId, result.model);
         }
-        const modelVerified=(!spawnPolicy?.expectedModel || result.model===spawnPolicy.expectedModel) && replacementAllowed(spawnPolicy?.replacement,identity?.resolvedModel);
+        const modelVerified=(!spawnPolicy?.expectedModel || result.model===spawnPolicy.expectedModel) && replacementAllowed(spawnPolicy?.replacement,identity?.resolvedModel ?? result.model);
         if(!modelVerified && spawnPolicy?.replacement?.blockedModels)rejectReplacement(ctx,result.agentId,e.tool_use_id);
         try{await emit($, ctx, actor, 'spawn.result', attempt, { spawnAttemptId: attempt,
           childAgentId: result.agentId || null, status: result.deny ? 'denied' : 'started', citizen: result.deny ? null : identity,
@@ -223,7 +296,7 @@ export const register = (on, options = {}) => {
     const actor = e.agentId || null;
     const key = e.tool_use_id || `${boot}:${++sequence}`;
     const data = { tool: redact(e.tool), toolCallId: e.tool_use_id || null };
-    try{ctx=await recording($);}catch(error){await warn($,error);}
+    try{ctx=await supervised($);}catch(error){await warn($,error);}
     if (e.tool === CHECKLIST_TOOL) {
       if (!ctx?.preferences.checklist || actor || (next.origin?.plugin && next.origin.plugin !== 'engine')) return { deny: 'This session has no main-thread checklist reporting access.' };
       try {
@@ -244,7 +317,7 @@ export const register = (on, options = {}) => {
       return {...result,context:'Agent Arbiter runtime probe: '+canonical(status)};
     }
     try {
-      if(!ctx)ctx=await recording($);
+      if(!ctx)ctx=await supervised($);
       if(!actor)data.turnId=mainTurnId(ctx);
       data.head = await gitHead($, ctx.root);
       data.inputHash = await digest(canonical(JSON.parse(JSON.stringify(e))));
@@ -279,7 +352,10 @@ export const register = (on, options = {}) => {
         if(note)e={...e,message:e.message+note};
       }
     }else if(armed())return {deny:'Agent Arbiter context unavailable.'};
-    else if(!courtDisabled() && fallbackTool(e))return fallbackTool(e);
+    else if(!courtDisabled()){
+      const denied=await fallbackTool(e);
+      if(denied)return denied;
+    }
     let check = null, outcome = null;
     // The judge's view of a redacted command: which check it ran, read from its text.
     const judgedCheck = ctx && e.tool === 'Bash' ? checkKind(e.command) : null;
@@ -339,7 +415,7 @@ export const register = (on, options = {}) => {
       } catch { /* Leave the original native task operation intact. */ }
     }
     return result;
-  }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter hardened tool gate failed; execution refused.'}:(courtDisabled()?next(e):(fallbackTool(e) || next(e))));
+  }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter hardened tool gate failed; execution refused.'}:courtDisabled()?next(e):unchecked($,e,next));
 
   on('turn.start', async ($, e, next) => {
     if(!e.agentId){
@@ -495,6 +571,8 @@ export const register = (on, options = {}) => {
       // a review keeps a finding waiting. It never throws.
       if (await settleReviews($, ctx)) await refreshStatus($, ctx);
       if (review && await classifyReview($, ctx, review)) await refreshStatus($, ctx);
+      // Then what an earlier turn or session could not classify.
+      if (await classifyWaiting($, ctx)) await refreshStatus($, ctx);
     }).catch(error => warn($, error));
     return next(e);
   });

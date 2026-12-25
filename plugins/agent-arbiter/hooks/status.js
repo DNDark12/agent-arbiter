@@ -1,14 +1,15 @@
 // What needs the person, per project: detained agents and review decisions.
 // The band above the prompt draws it; a toast says when something new arrives.
 import { disciplineState } from './discipline.js';
-import { readProjectShared } from './events.js';
+import { projectRound, readProjectShared } from './events.js';
 import { reduceReviews, judgeUsage, PENDING_DAYS } from './judge.js';
-import { autoReviews, loadProjectSettings } from './project-rules.js';
+import { autoReviews, gateSettings, loadProjectSettings, withAutoReviews } from './project-rules.js';
 import { t } from './i18n.js';
 import { sessionTimeline } from './history.js';
 import {replay} from './ledger.js';
 import {courtDisabled} from './control-state.js';
 import { checklistOf } from './checklist.js';
+import { pendingWaits } from './notes.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // A detention this recent still flashes in the band.
@@ -56,9 +57,30 @@ const snapshots = new Map();
 const refreshes = new Map();
 const keyOf = ctx => JSON.stringify([ctx.archiveRoot, ctx.projectId, ctx.sessionId]);
 
-// The band's numbers for this project; null until first counted.
-export function bandSnapshot(ctx) { return snapshots.get(keyOf(ctx)) ?? null; }
+// The band's numbers for this project; null until first counted. A question or approval
+// that began after the person closed the band is new, so it opens the band again.
+export function bandSnapshot(ctx) {
+  const key = keyOf(ctx), snapshot = snapshots.get(key) ?? null;
+  if (!snapshot?.hidden || pendingWaits(ctx).every(wait => snapshot.hiddenWaits.includes(wait.episode))) return snapshot;
+  const shown = { ...snapshot, hidden: false };
+  snapshots.set(key, shown);
+  return shown;
+}
+// Everything that waits for the person in this session: the footer and the menu show this one number.
+export function waitingCount(ctx) {
+  const snapshot = bandSnapshot(ctx);
+  return !snapshot || snapshot.active === false ? 0 : snapshot.detained + snapshot.pending + pendingWaits(ctx).length;
+}
 export function forgetSnapshots() { snapshots.clear(); refreshes.clear(); }
+
+// Counts again each time a later look at the ledger finds what the count lacked.
+const following = new Set();
+async function followRounds($, ctx, key) {
+  if (following.has(key)) return;
+  following.add(key);
+  try { for (let round; round = projectRound(ctx);) if (await round) await refreshStatus($, ctx); }
+  finally { following.delete(key); }
+}
 
 // Counts again, redraws the band, and says so once when something new waits.
 // Returns the one-line summary, or null when nothing waits. Never throws.
@@ -66,12 +88,15 @@ export async function refreshStatus($, ctx) {
   const key = keyOf(ctx), refresh = Symbol();
   refreshes.set(key, refresh);
   try {
-    const settings = await loadProjectSettings($, ctx);
+    // The gate goes on with damaged settings, so what it locks is counted with the same ones.
+    const settings = await withAutoReviews($, ctx, (await gateSettings($, ctx)).settings);
     const active = settings.mode !== 'off' && !courtDisabled();
     let counts = { detained: 0, pending: 0, decided: 0, detainee: null, judgedToday: 0, violations: 0 };
     let recentReviews = [], detainedRecords = [], agents = [], checklist = null;
     if (active) {
-      const events = (await readProjectShared($, ctx)).events, discipline = await disciplineState($, ctx, true, true);
+      const read = readProjectShared($, ctx);
+      void followRounds($, ctx, key);
+      const { events } = await read, discipline = await disciplineState($, ctx, true, true, events);
       const now = Date.now(), reviews = reduceReviews(events, ctx.projectId, now);
       recentReviews = reviews.filter(review => now - review.at < PENDING_DAYS * DAY_MS);
       detainedRecords = discipline.violations.filter(record => record.sanction === 'detain' && record.status === 'active');
@@ -82,11 +107,11 @@ export async function refreshStatus($, ctx) {
     }
     // A scan started before a spawn can finish after the scan that saw it.
     if (refreshes.get(key) !== refresh) return null;
-    const previous = snapshots.get(key), now = Date.now();
+    const previous = bandSnapshot(ctx), now = Date.now();
     const detainedAt = previous && counts.detained > previous.detained ? now : previous?.detainedAt ?? 0;
     snapshots.set(key, { ...counts, recentReviews, detainedRecords, agents, checklist, active, detainedAt,
       expanded: previous?.expanded ?? false, selected: previous?.selected ?? null,
-      hidden: previous?.hidden && counts.detained <= previous.detained && counts.pending <= previous.pending });
+      hidden: previous?.hidden && counts.detained <= previous.detained && counts.pending <= previous.pending, hiddenWaits: previous?.hiddenWaits ?? [] });
     if (snapshots.size > 40) snapshots.delete(snapshots.keys().next().value);
     if (previous) {
       try {
@@ -101,7 +126,8 @@ export async function refreshStatus($, ctx) {
   finally { if (refreshes.get(key) === refresh) refreshes.delete(key); }
 }
 
-// The band's list of every bar, or only the one that matters most.
+// The band's list of bars, or only the one that matters most. expanded: true for as many
+// as fit, 'all' once the person asked for the rest.
 export function setBandExpanded($, ctx, expanded) {
   const snapshot = snapshots.get(keyOf(ctx));
   if (snapshot) snapshots.set(keyOf(ctx), { ...snapshot, expanded, selected: null });
@@ -117,6 +143,6 @@ export function selectBandProgress($, ctx, key) {
 // The person closed the band: it stays closed until something new waits.
 export function hideBand($, ctx) {
   const snapshot = snapshots.get(keyOf(ctx));
-  if (snapshot) snapshots.set(keyOf(ctx), { ...snapshot, hidden: true });
+  if (snapshot) snapshots.set(keyOf(ctx), { ...snapshot, hidden: true, selected: null, hiddenWaits: pendingWaits(ctx).map(wait => wait.episode) });
   try { $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
 }

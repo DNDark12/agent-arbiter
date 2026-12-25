@@ -21,3 +21,16 @@ test('Arbiter declares itself inactive on Windows and where no POSIX config fold
  assert.equal(await platformSupported(env({CLAUDE_CONFIG_DIR:'D:/claude'})),false);
  assert.equal(await platformSupported(env({CLAUDE_CONFIG_DIR:'/opt/claude'})),true);
 });
+
+test('Arbiter stays off where a tool it keeps its data with is missing, and says which',async()=>{
+ const {platformSupported,missingTools}=await import('../plugins/agent-arbiter/hooks/context.js');
+ const host=exists=>({env:{get:async key=>key==='HOME'?'/home/a':undefined},fs:{exists}});
+ const bare=host(async path=>['/bin','/bin/sh'].includes(path));
+ assert.equal(await platformSupported(bare),false);
+ assert.deepEqual(await missingTools(bare),['/bin/ln','/bin/mv','/bin/rm','/bin/mkdir','/bin/rmdir']);
+ assert.equal(await platformSupported(host(async path=>path!=='/bin/rmdir')),false);
+ assert.equal(await platformSupported(host(async()=>true)),true);
+ // A host that shows no /bin, or cannot look, has not said that a tool is missing.
+ assert.equal(await platformSupported(host(async()=>false)),true);
+ assert.equal(await platformSupported(host(async()=>{throw new Error('EACCES');})),true);
+});

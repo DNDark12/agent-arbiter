@@ -11,7 +11,7 @@ import { purgeData } from '../plugins/agent-arbiter/hooks/panel-actions.js';
 import { saveProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
 import { register } from '../plugins/agent-arbiter/hooks/register.js';
 import { knownLosses, lostOrUnread } from '../plugins/agent-arbiter/hooks/retention.js';
-import { classifyReview, decideRuleBatch, pendingRuleBatches, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
+import { classifyReview, classifyWaiting, decideRuleBatch, pendingRuleBatches, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
 import { rememberRuleMemory, removeAutoRule, ruleCatalogs, rulesForPrompt } from '../plugins/agent-arbiter/hooks/rule-files.js';
 
 const CLAIMS = ['Reported a passing check without a result', 'Changed a file outside the brief', 'Left out a step that was skipped'];
@@ -155,7 +155,7 @@ export async function runHistory(seed, steps = 24) {
       [4, async () => { const index = any(); if (await person(index, 'dismissed')) { await settle(); damage(['judge.decision'], truth[index].answer); } }],
       // An answer from a clock running ahead, given while the records set aside cannot be read.
       [2, async () => { const { blocked } = disk.state; disk.state.blocked = true; time += 60000; log.push('ahead and unreadable'); await person(any(), 'confirmed'); await settle(); time -= 60000; disk.state.blocked = blocked; }],
-      [1, choose], [1, () => { if (chance(0.5)) return purge(); }], [2, () => classify(any())], [3, () => prompt(pick(['a', 'b']))], [1, async () => { log.push('session starts'); await saveReadyRules($, ctx); }], [1, async () => { waiting.splice(0).forEach(done => done()); log.push('classifier replies'); }],
+      [1, choose], [1, () => { if (chance(0.5)) return purge(); }], [2, () => classify(any())], [3, () => prompt(pick(['a', 'b']))], [1, async () => { log.push('session starts'); await saveReadyRules($, ctx); const work = classifyWaiting($, ctx); if (!waiting.length) await settle(); void work; }], [1, async () => { waiting.splice(0).forEach(done => done()); log.push('classifier replies'); }],
       [1, async () => { await shareLessons($, ctx, (await projectLessons($, ctx)).filter(lesson => !lesson.held)); log.push('share all'); }],
       [1, async () => { session = `a-${seed}`; await hooks.get('session.compact')($, {}, async () => ({})); session = 's'; log.push('compact a'); }],
       [1, async () => { const rule = (await ruleCatalogs($, ctx)).project.rules.find(item => item.auto); if (rule && await removeAutoRule($, ctx, rule.id)) { refused.set(rule.id, null); chosen.delete(rule.id); log.push('remove rule ' + rule.id); } }]];

@@ -55,6 +55,17 @@ async function writeFile($, update, recheck = async () => {}) {
   if (await $.fs.read(path) !== next) throw new Error(`${path} also changed during writing. Check its current contents.`);
 }
 
+// Deletes a file that holds nothing of the person's. It is moved aside and read there once more, so
+// what an editor saved in the meantime is put back.
+async function removeFile($, { path, text }) {
+  const aside = `${path}.${crypto.randomUUID()}.part`;
+  if ((await $.process.run(['/bin/mv', '-n', path, aside])).exitCode !== 0) throw new Error(`Could not remove ${path}.`);
+  const changed = await $.fs.read(aside) !== text;
+  if (changed && (await $.process.run(['/bin/ln', aside, path])).exitCode !== 0) throw new Error(`${path} changed. Its last contents are in ${aside}.`);
+  await $.process.run(['/bin/rm', '-f', aside]);
+  if (changed) throw new Error(`${path} changed in the editor. Review it before retrying.`);
+}
+
 async function readJson($, path, fallback) {
   const file = await inspectFile($, path);
   return file.exists ? JSON.parse(file.text) : fallback;
@@ -227,9 +238,30 @@ function appendLines(text, lines, heading = '') {
   const gap = !text ? '' : text.endsWith(eol + eol) ? '' : text.endsWith(eol) ? eol : eol + eol;
   return text + gap + (!text && heading ? heading + eol + eol : '') + missing.join(eol) + eol;
 }
+// What Arbiter wrote around its lines, kept in the catalog so that a purge can take that back too: a
+// file it made itself or that was still empty, and the empty line it put before one of its lines.
+// Where nothing is noted, as for files from before version 1.7.13, the file and the empty line stay.
+// after: the digest of all that stood before that empty line, so that one the person wrote is not taken for it.
+async function traced(traces, updates, lines) {
+  for (const { path, exists, text, next } of updates.filter(Boolean)) {
+    // Without a line of Arbiter's in it, this may be another file than the one Arbiter made.
+    if (!exists || text.trim() !== HEADING && !lines.some(line => text.includes(line))) traces = traces.filter(trace => trace.path !== path);
+    if (!text) traces = [...traces, { path, created: !exists }];
+    else {
+      const added = next.startsWith(text) ? next.slice(text.length) : next, [, gap, line] = /^((?:\r?\n)*)(.*)/.exec(added);
+      // What was noted about a line that is written again holds for its earlier place only.
+      const again = new Set(added.split(/\r?\n/));
+      traces = traces.filter(trace => trace.path !== path || !again.has(trace.line));
+      if (gap && added !== next) traces = [...traces, { path, line, gap, after: await digest(text) }];
+    }
+  }
+  return traces;
+}
+const tracesOf = (catalog, path) => (Array.isArray(catalog.traces) ? catalog.traces : []).filter(trace => trace && (!path || trace.path === path));
 function publishDocument(text, current, retained, additions) {
   if (!text) return fullDocument(additions);
-  if (text === fullDocument(current) || text === fullDocument(retained)) return fullDocument([...retained, ...additions]);
+  // Without a rule in it the document is not one Arbiter wrote: the person added an empty line.
+  if ([current, retained].some(rules => rules.length && text === fullDocument(rules))) return fullDocument([...retained, ...additions]);
   return appendLines(text, additions.map(ruleLine), HEADING);
 }
 
@@ -267,7 +299,8 @@ async function prepareScope($, ctx, scope, additions, catalog) {
   }
   const removed = (catalog.removed ?? []).filter(entry => !additions.some(rule => rule.id === entry.id));
   return { updates, value: { ...catalog, rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))],
-    ...(catalog.removed && { removed }) } };
+    // The repository's copy is the person's own.
+    ...(catalog.removed && { removed }), traces: await traced(tracesOf(catalog), updates.slice(0, 2), catalog.rules.map(ruleLine)) } };
 }
 
 export async function publishRuleSelections($, ctx, items, beforeWrite) {
@@ -297,7 +330,7 @@ export async function publishRuleSelections($, ctx, items, beforeWrite) {
       for (const update of changes.updates.filter(Boolean).reverse()) {
         try {
           const file = await inspectFile($,update.path);
-          if (file.text === update.next) await writeFile($,prepare(file,update.text));
+          if (file.text === update.next) await (update.exists ? writeFile($,prepare(file,update.text)) : removeFile($,file));
         } catch { /* The failure to report is the first one. */ }
       }
       throw error;
@@ -337,9 +370,25 @@ export function exportProjectRules($, ctx, preview) {
   });
 }
 
-function withoutLines(text, remove) {
-  const removed = new Set(markdownLines(text, (line, index) => remove.has(line.trim()) ? index : -1));
-  return text.split(/(?<=\n)/).filter((_, index) => !removed.has(index)).join('');
+const isEmpty = line => /^\r?\n$/.test(line);
+// traces: the empty lines Arbiter put in this file. One goes with the line it stands before, unless
+// it now keeps two texts of the person apart, or anything before it was changed since: the person may
+// have written the line breaks there, and they stay.
+async function withoutLines(text, remove, traces = []) {
+  const lines = text.split(/(?<=\n)/), removed = new Set(markdownLines(text, (line, index) => remove.has(line.trim()) ? index : -1));
+  let unfinished = false;
+  for (const { line, gap, after } of traces.toReversed()) { // From the end, where the last one was added.
+    const places = lines.flatMap((item, index) => removed.has(index) && item.replace(/\r?\n$/, '') === line ? [index] : []);
+    const [at] = places, next = lines.findIndex((_, index) => index > at && !removed.has(index));
+    if (places.length !== 1 || at < 2 || !isEmpty(lines[at - 1]) || next >= 0 && !isEmpty(lines[next])) continue;
+    // The person's last line had no line break before Arbiter added its own.
+    const open = String(gap).split('\n').length > 2, before = lines.slice(0, at - 1).join('');
+    if (await digest(open ? before.replace(/\r?\n$/, '') : before) !== after) continue;
+    removed.add(at - 1);
+    unfinished ||= open && next < 0 && !removed.has(at - 2);
+  }
+  const kept = lines.filter((_, index) => !removed.has(index)).join('');
+  return unfinished ? kept.replace(/\r?\n$/, '') : kept;
 }
 
 // Take back a rule that was saved automatically. Only the marked line goes. Without a marker,
@@ -408,37 +457,41 @@ export async function purgeManagedRuleFiles($, ctx, all) {
     if (!index || typeof index !== 'object' || Array.isArray(index)) throw new Error('Invalid rule memory index.');
     return index;
   });
+  // Takes the lines and what stood around them out of a file; a file Arbiter made goes when nothing else is left.
+  async function takeOut(file, lines, catalog) {
+    const traces = tracesOf(catalog, file.path), next = await withoutLines(file.text, new Set(lines), traces.filter(trace => typeof trace.line === 'string'));
+    // Arbiter's heading and the empty line below it, still where it put them.
+    const head = fullDocument([]).slice(0, -1), bare = !next || next === head && file.text.startsWith(head), begun = traces.find(trace => typeof trace.created === 'boolean');
+    if (file.exists && bare && begun?.created) await removeFile($, file);
+    else if (file.exists) await writeFile($, prepare(file, bare && begun ? '' : next));
+    return next;
+  }
+  // Returns the catalog when the file has no text of the person's, so that nothing needs its import.
   async function clean(filePath, projectId, global = false) {
     return attempt(filePath, async () => {
       const catalog = await getCatalog($, { ...ctx, projectId }, global ? 'global' : 'project');
-      if (!catalog.rules.length) return false;
+      if (!catalog.rules.length && !tracesOf(catalog, filePath).length) return null;
       if (!global) {
         const directory = filePath.slice(0, -(RULE_FILE.length + 1));
-        if (!await $.fs.exists(directory)) return false;
+        if (!await $.fs.exists(directory)) return null;
         await verifyMemoryPath($, ctx, directory);
       }
-      const file = await inspectFile($, filePath);
       // An automatic rule without a marker uses a line the person wrote: it stays.
-      const next = withoutLines(file.text, new Set(catalog.rules.filter(rule => !rule.auto || rule.marked).map(ruleLine)));
-      if (file.exists) await writeFile($, prepare(file, next));
-      return !markdownLines(next).some(line => line.trim() && line.trim() !== HEADING);
+      const next = await takeOut(await inspectFile($, filePath), catalog.rules.filter(rule => !rule.auto || rule.marked).map(ruleLine), catalog);
+      return markdownLines(next).some(line => line.trim() && line.trim() !== HEADING) ? null : catalog;
     });
   }
   for (const [directory, projectId] of Object.entries(claims ?? {})) {
     if ((!all && projectId !== ctx.projectId) || !/^[a-f0-9]{64}$/.test(projectId)) continue;
-    if (!await clean(`${directory}/${RULE_FILE}`, projectId)) continue;
+    const catalog = await clean(`${directory}/${RULE_FILE}`, projectId);
+    if (!catalog) continue;
     const path = `${directory}/MEMORY.md`;
-    await attempt(path, async () => {
-      const index = await inspectFile($, path);
-      if (index.exists) await writeFile($, prepare(index, withoutLines(index.text, new Set(['- [Agent Arbiter project rules](ARBITER.md)']))));
-    });
+    await attempt(path, async () => { await takeOut(await inspectFile($, path), ['- [Agent Arbiter project rules](ARBITER.md)'], catalog); });
   }
-  if (all && await clean(globalFile(ctx), ctx.projectId, true)) {
-    await attempt(`${ctx.configRoot}/CLAUDE.md`, async () => {
-      const entry = await globalEntry($, ctx);
-      if (entry.exists) await writeFile($, prepare(entry, withoutLines(entry.text, new Set(['@ARBITER.md', '@./ARBITER.md', '@' + globalFile(ctx)]))));
-    });
-  }
+  const catalog = all && await clean(globalFile(ctx), ctx.projectId, true);
+  if (catalog) await attempt(`${ctx.configRoot}/CLAUDE.md`, async () => {
+    await takeOut(await globalEntry($, ctx), ['@ARBITER.md', '@./ARBITER.md', '@' + globalFile(ctx)], catalog);
+  });
   return skipped;
 }
 

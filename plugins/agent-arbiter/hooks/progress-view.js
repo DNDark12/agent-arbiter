@@ -10,6 +10,8 @@ const reviewer = review => review.citizen?.kind === 'main' || !review.agentId
   ? t('pane.agentKind.main') : review.citizen?.name || t('pane.agentKind.subagent');
 const decisionLabel = state => t('settings.decision.' + state);
 const ruleName = id => id.startsWith('user:') ? t('note.custom') : t('rule.' + id);
+// A call without a usable answer counts in the judge's bar but leaves nothing to list.
+const emptyText = kind => t(kind === 'judge' ? 'band.judgeEmpty' : 'band.detailEmpty');
 export const progressTitle = kind => t(kind === 'checklist' ? 'progress.checklist' : 'band.progress.' + kind);
 
 export function progressItems(snapshot, kind, now = Date.now()) {
@@ -62,7 +64,7 @@ export function progressGraph(h, surface, kind, items, columns, more) {
         }),
       ] });
     }),
-    ...(!items.length && !more ? [h.Text({ dimColor: true, children: t('band.detailEmpty') })] : []),
+    ...(!items.length && !more ? [h.Text({ dimColor: true, children: emptyText(kind) })] : []),
     ...(more ? [h.Button({ key: 'band-more', label: t('band.showDetails'), plain: true, onPress: more })] : []),
   ] });
 }
@@ -140,6 +142,6 @@ export function bandDetail(h, kind, model, room, actions) {
   });
   if (settledRow) rows.push(dotRow(h, 'settled-' + kind, model.settled, model.figure, more));
   else if (more) rows.push(more);
-  if (!rows.length) rows.push(h.Text({ key: 'empty', dimColor: true, children: t('band.detailEmpty') }));
+  if (!rows.length) rows.push(h.Text({ key: 'empty', dimColor: true, children: emptyText(kind) }));
   return h.Box({ key: 'progress-tree-' + kind, flexDirection: 'column', paddingLeft: 3, children: rows });
 }

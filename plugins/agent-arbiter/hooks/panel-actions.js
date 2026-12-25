@@ -19,7 +19,9 @@ export async function changeProjectMode($,ctx,mode) {
 }
 
 export async function resetRules($,ctx) {
-  return resetProjectRules($,ctx);
+  const saved = await resetProjectRules($,ctx);
+  await refreshStatus($,ctx);
+  return saved;
 }
 
 const GLOBAL_KEYS = ['agent-arbiter.enabled','agent-arbiter.language','agent-arbiter.sounds'];

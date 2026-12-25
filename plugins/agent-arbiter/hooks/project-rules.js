@@ -32,11 +32,14 @@ export const ACTIONS = Object.freeze([...BUILTINS.map(rule => rule.action), 'fil
 export const EFFECTS = Object.freeze(['ask', 'deny', 'jail']);
 const MAX_RULES = 100;
 const MAX_BYTES = 128 * 1024;
+export const INVALID_PREFERENCES = 'ARBITER_INVALID_PREFERENCES';
 const DISPLAY_SWITCHES = ['effects', 'checklist', 'autoCloseChecklist', 'outputSpeed', 'progressSounds', 'autoTranslate',
   // autoRules: save a confirmed project rule without waiting for the person to review its batch.
   // autoReviews: a model settles what the judge raises; on unless the person turned it off.
   'autoRules', 'autoReviews'];
 export const autoReviews = settings => settings?.autoReviews !== false;
+const KEYS = new Set(['mode', 'hardened', 'disabledRules', 'enabledRules', 'rules', 'lessons', 'judge', 'judgeModel', 'lessonExperiment',
+  'roles', 'trustedFolders', 'panelPinned', ...DISPLAY_SWITCHES]);
 
 function settingsPath(ctx) {
   if (!ctx || typeof ctx.archiveRoot !== 'string' || !ctx.archiveRoot.startsWith('/') || ctx.archiveRoot.includes('\0') ||
@@ -72,9 +75,11 @@ function trustedFolderValue(value) {
 
 // The folder in a form that can be trusted, or null when it is too broad: a
 // top-level folder, or one that holds the home, the Claude config or the project.
+// What lies under /dev and /proc belongs to devices and running programs, not to a project.
 export function trustableFolder(value, ctx) {
   let folder;
   try { folder = trustedFolderValue(value); } catch { return null; }
+  if (/^\/(?:dev|proc)\//.test(fold(folder))) return null;
   const holds = [ctx?.home, ctx?.configRoot, ctx?.projectRoot, ctx?.root].filter(path => typeof path === 'string' && path.startsWith('/'));
   return holds.some(path => inside(fold(path), fold(folder))) ? null : folder;
 }
@@ -132,24 +137,104 @@ function validate(input) {
     ...(input.panelPinned === true ? {panelPinned:true} : {}), ...(trustedFolders.length ? { trustedFolders } : {}), ...display };
 }
 
-export async function loadProjectSettings($, ctx) {
-  const path = settingsPath(ctx);
-  if (!await $.fs.exists(path)) return validate({});
+// The valid parts of preferences that are not valid as a whole, and the names of the rest.
+function salvage(input) {
+  const kept = {}, dropped = [];
+  const fits = value => { try { validate({ ...kept, ...value }); return true; } catch { return false; } };
+  for (const key of KEYS) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (fits({ [key]: value })) kept[key] = value;
+    else if (Array.isArray(value)) {
+      kept[key] = [];
+      for (const item of value) {
+        if (fits({ [key]: [...kept[key], item] })) kept[key].push(item);
+        else dropped.push(`${key}: ${String(typeof item === 'string' ? item : item?.target ?? item?.id ?? '?').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 60)}`);
+      }
+    } else if (key === 'roles' && value && typeof value === 'object') {
+      kept.roles = {};
+      for (const [name, role] of Object.entries(value)) {
+        if (fits({ roles: { ...kept.roles, [name]: role } })) kept.roles[name] = role; else dropped.push(`roles: ${name.slice(0, 60)}`);
+      }
+    } else dropped.push(key);
+  }
+  // Whether the project is hardened cannot be told, so it is not taken to be less than that.
+  if (dropped.includes('hardened')) kept.hardened = true;
+  return { settings: validate(kept), dropped };
+}
+
+// The last valid preferences this process read, by file.
+const lastGood = new Map();
+async function readPreferences($, ctx) {
+  const path = settingsPath(ctx), good = input => { const value = validate(input); lastGood.set(path, value); return value; };
+  if (!await $.fs.exists(path)) return good({});
   // Read each time: changes made by another session must take effect immediately,
   // even when the file's size and filesystem timestamp have not changed.
-  let text;
+  let text, input;
   try { text = await $.fs.read(path); }
-  catch (error) { if (await $.fs.exists(path)) throw error; return validate({}); } // Deleted since.
-  if (typeof text !== 'string' || text.length > MAX_BYTES) throw Object.assign(new Error('Project preferences exceed size limit'),{code:'ARBITER_INVALID_PREFERENCES'});
-  try{return validate(JSON.parse(text));}
-  catch(error){error.code='ARBITER_INVALID_PREFERENCES';throw error;}
+  catch (error) { if (await $.fs.exists(path)) throw error; return good({}); } // Deleted since.
+  if (typeof text !== 'string' || text.length > MAX_BYTES) throw Object.assign(new Error('Project preferences exceed size limit'),{code:INVALID_PREFERENCES});
+  try { input = JSON.parse(text); return good(input); }
+  catch (error) {
+    error.code = INVALID_PREFERENCES;
+    if (input && typeof input === 'object' && !Array.isArray(input)) error.salvaged = salvage(input);
+    throw error;
+  }
+}
+
+// For the person and for whatever sends or saves something: preferences that are damaged, even
+// in part, throw. With them nothing is sent to a model and the file is not written over.
+export async function loadProjectSettings($, ctx) {
+  return withAutoReviews($, ctx, await readPreferences($, ctx));
+}
+
+// For the gate, which must go on: the valid parts of a damaged file, else what this process
+// read last, else the defaults. problem says what the person has to be told. Whether a model
+// settles findings is not looked up here.
+export async function gateSettings($, ctx) {
+  try { return { settings: await readPreferences($, ctx), problem: null }; }
+  catch (error) {
+    if (error.salvaged) return { settings: error.salvaged.settings, problem: { error, dropped: error.salvaged.dropped } };
+    const last = lastGood.get(settingsPath(ctx));
+    return { settings: last ?? validate({}), problem: { error, dropped: [], last: Boolean(last) } };
+  }
+}
+
+// Version 1.7.12 drops autoReviews whenever it saves preferences, and a session of it can still be
+// open. The choice therefore has a file of its own beside them, and that file decides.
+const autoReviewsPath = ctx => settingsPath(ctx).replace(/preferences\.json$/, 'auto-reviews.json');
+async function savedAutoReviews($, ctx) {
+  const path = autoReviewsPath(ctx);
+  try {
+    if (!await $.fs.exists(path)) return undefined;
+    const value = JSON.parse(await $.fs.read(path))?.autoReviews;
+    return typeof value === 'boolean' ? value : false;
+  } catch {
+    // A choice that cannot be read may have been no: nothing is sent.
+    try { return await $.fs.exists(path) ? false : undefined; } catch { return false; }
+  }
+}
+export async function withAutoReviews($, ctx, settings) {
+  const saved = await savedAutoReviews($, ctx);
+  return saved === undefined ? settings : { ...settings, autoReviews: saved };
+}
+
+// What a newer version keeps in the same file.
+async function unknownParts($, path) {
+  try { return Object.fromEntries(Object.entries(JSON.parse(await $.fs.read(path))).filter(([key]) => !KEYS.has(key))); }
+  catch { return {}; }
 }
 
 export async function saveProjectSettings($, ctx, settings) {
-  const path = settingsPath(ctx), value = validate(settings);
-  const text = JSON.stringify(value, null, 2) + '\n';
+  const path = settingsPath(ctx), value = validate(settings), choice = value.autoReviews;
+  const text = JSON.stringify({ ...await unknownParts($, path), ...value }, null, 2) + '\n';
   if (text.length > MAX_BYTES) throw new Error('Project preferences exceed size limit');
+  const changed = choice !== undefined && choice !== await savedAutoReviews($, ctx);
+  const keepChoice = () => replaceFile($, ctx, autoReviewsPath(ctx), JSON.stringify({ autoReviews: choice }) + '\n');
+  // Off comes first and on comes last, so a save that fails halfway never turns it on.
+  if (changed && !choice) await keepChoice();
   await replaceFile($, ctx, path, text);
+  if (changed && choice) await keepChoice();
   return value;
 }
 
@@ -224,7 +309,11 @@ async function editProjectSettings($, ctx, edit, recoverInvalid=false) {
   return withProjectLock($, ctx, async ctx => {
     let latest;
     try{latest=await loadProjectSettings($,ctx);}
-    catch(error){if(!recoverInvalid || error.code!=='ARBITER_INVALID_PREFERENCES')throw error;latest=validate({});}
+    catch(error){
+      if(!recoverInvalid || error.code!==INVALID_PREFERENCES)throw error;
+      const {settings,dropped}=error.salvaged ?? {settings:validate({}),dropped:[]};
+      latest=await withAutoReviews($,ctx,dropped.includes('hardened')?{...settings,hardened:false}:settings);
+    }
     return await saveProjectSettings($,ctx,edit(latest));
   });
 }
@@ -239,10 +328,13 @@ export async function withProjectLock($, ctx, work) {
   const holder = async () => { try { return await $.fs.read(lock); } catch { return null; } };
   const free = async owner => { if (await holder() === owner) await $.process.run(['/bin/rm', '-f', lock]); };
   const held = async () => { if (await holder() !== token) throw lockBusy(); await ctx.held?.(); };
-  await $.fs.write(mine, token);
+  let lost = false;
   try {
+    await $.fs.write(mine, token);
     for (let attempt = 0, seen = null, looks = 0; ; attempt += 1) {
       if ((await $.process.run(['/bin/ln', mine, lock])).exitCode === 0) break;
+      // A deletion of the project's data took the token along: that says nothing about the lock.
+      if (attempt < 2 * LOCK_TRIES && !await $.fs.exists(mine)) { lost = true; await $.fs.write(mine, token); continue; }
       if (attempt >= LOCK_TRIES) throw lockBusy();
       let old = null;
       try { if (Date.now() - (await $.fs.stat(lock)).mtimeMs > LOCK_STALE_MS) old = await holder(); } catch { /* The owner may be releasing it. */ }
@@ -253,7 +345,19 @@ export async function withProjectLock($, ctx, work) {
     }
     try { return await work({ ...ctx, held }); }
     finally { await free(token); }
-  } finally { await $.process.run(['/bin/rm', '-f', mine]); }
+  } finally {
+    await $.process.run(['/bin/rm', '-f', mine]);
+    if (lost) await dropEmptyFolders($, ctx);
+  }
+}
+// A session that waited while the data was deleted made its folders again for the token.
+async function dropEmptyFolders($, ctx) {
+  const root = ctx.archiveRoot.replace(/\/+$/, '');
+  try {
+    for (const path of [`${root}/projects/${ctx.projectId}`, `${root}/projects`, root, root.slice(0, root.lastIndexOf('/'))]) {
+      if ((await $.process.run(['/bin/rmdir', path])).exitCode !== 0) return;
+    }
+  } catch { /* An empty folder says nothing. */ }
 }
 
 // AGENTS.md takes precedence. Only follow an instruction link inside the repo.
@@ -297,7 +401,10 @@ export function switchBuiltin(settings, id, on) {
   return { ...value, [list]: on === Boolean(rule.optional) ? [...others, id] : others };
 }
 
-function matches(pattern, target) {
+// A search tests the same few rules on thousands of files.
+const expressions = new Map();
+function expressionOf(pattern) {
+  if (expressions.has(pattern)) return expressions.get(pattern);
   let expression = '';
   for (let index = 0; index < pattern.length; index += 1) {
     const character = pattern[index];
@@ -308,8 +415,11 @@ function matches(pattern, target) {
     } else if (character === '*') expression += '[^/]*';
     else expression += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`^${expression}$`).test(normalizeTarget(target));
+  if (expressions.size >= 500) expressions.clear();
+  expressions.set(pattern, new RegExp(`^${expression}$`));
+  return expressions.get(pattern);
 }
+const matches = (pattern, target) => expressionOf(pattern).test(normalizeTarget(target));
 
 // A command pattern is literal text where * stands for any run of characters.
 function matchesCommand(pattern, command) {
@@ -317,7 +427,7 @@ function matchesCommand(pattern, command) {
   return new RegExp(`^${expression}$`).test(normalizeCommand(command));
 }
 
-function applies(rule, action) {
+export function ruleApplies(rule, action) {
   if (action?.action !== rule.action) return false;
   const target = typeof action.target === 'string' ? action.target : '';
   if (rule.action === COMMAND_ACTION) return matchesCommand(rule.target, target);
@@ -331,7 +441,7 @@ function applies(rule, action) {
 // folder waives the built-in outside-the-project question but no custom rule.
 export function matchRules(actions, settings, exempt = () => false) {
   if (!Array.isArray(actions)) throw new Error('Expected classified actions');
-  const hits = (rule, action) => !exempt(rule, action) && applies(rule, action);
+  const hits = (rule, action) => !exempt(rule, action) && ruleApplies(rule, action);
   const rules = listRules(settings).filter(rule => rule.enabled && actions.some(action => hits(rule, action)));
   const blocking = rules.filter(rule => rule.effect !== 'ask');
   const decisive = blocking.length ? blocking : rules;

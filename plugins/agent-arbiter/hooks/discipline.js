@@ -26,6 +26,8 @@ const POINTS = { warning: 0, fine: FINE_POINTS, detain: DETAIN_POINTS };
 // Process memory. The ledger is the record; these keep the gate correct between
 // reads and when a write to the ledger fails.
 const snapshots = new Map();
+const readings = new Map(); // What the gate is reading right now, by project.
+const doubts = new Map(); // Changes when the shared list knew better than a snapshot.
 const localViolations = new Map();
 const localRefusals = new Map();
 const localReleases = new Map();
@@ -42,7 +44,7 @@ const byTime = (left, right) => left.occurredAt - right.occurredAt ||
 export function forgetProject(projectId) { snapshots.delete(projectId); localViolations.delete(projectId); localRefusals.delete(projectId); }
 
 export function resetDiscipline() {
-  for (const store of [snapshots, localViolations, localRefusals, localReleases, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements]) store.clear();
+  for (const store of [snapshots, readings, doubts, localViolations, localRefusals, localReleases, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements]) store.clear();
 }
 
 // The same agent type and definition is one lineage whatever model it runs on.
@@ -125,9 +127,23 @@ export async function actionKeys(actions) {
   return Promise.all(actions.map(action => digest(`${action.action}\u0000${action.target}`)));
 }
 
+const standing = state => canonical([state.violations.map(record => [record.id, record.status]).sort(), [...state.rejected].sort()]);
+// shared: counted from the list the band and the panel share, which may lack what another session
+// just wrote. The gate never goes by it: when it says something else, the gate reads for itself.
 export async function disciplineState($, ctx, fresh = false, shared = false, projectEvents) {
   const cached = snapshots.get(ctx.projectId), now = Date.now();
-  if (cached && !fresh && now - cached.at < SNAPSHOT_TTL_MS) return cached.state;
+  if (cached && !fresh && now >= cached.at && now - cached.at < SNAPSHOT_TTL_MS) return cached.state;
+  if (fresh || shared || projectEvents) return countState($, ctx, shared, projectEvents);
+  // Agents whose calls come at once wait for the same reading.
+  const known = readings.get(ctx.projectId);
+  if (known) return known;
+  const reading = countState($, ctx).finally(() => { if (readings.get(ctx.projectId) === reading) readings.delete(ctx.projectId); });
+  readings.set(ctx.projectId, reading);
+  return reading;
+}
+
+async function countState($, ctx, shared, projectEvents) {
+  const now = Date.now(), doubt = doubts.get(ctx.projectId);
   let events = projectEvents ?? [];
   if (!projectEvents) {
     try {
@@ -142,7 +158,11 @@ export async function disciplineState($, ctx, fresh = false, shared = false, pro
   for (const record of state.violations) if (localReleases.has(record.id)) { record.status = 'released'; record.releaseReason = localReleases.get(record.id) ?? record.releaseReason; }
   state.refused.push(...(localRefusals.get(ctx.projectId) ?? []));
   for (const [key, summary] of citizens) if (!state.bindings.has(key)) state.bindings.set(key, summary);
-  if (!projectEvents) snapshots.set(ctx.projectId, { at: now, state });
+  if (shared) {
+    const known = snapshots.get(ctx.projectId);
+    // A reading under way may have begun before what makes the difference was written.
+    if (!known || standing(known.state) !== standing(state)) { snapshots.delete(ctx.projectId); readings.delete(ctx.projectId); doubts.set(ctx.projectId, {}); }
+  } else if (!projectEvents && doubt === doubts.get(ctx.projectId)) snapshots.set(ctx.projectId, { at: now, state });
   return state;
 }
 
@@ -220,9 +240,10 @@ export async function handbackNoteFor($, ctx, agentId) {
 export function handbackNote(state, ctx, agentId) {
   const run = runRecord(state, ctx.sessionId, agentId);
   if (!run.strikes) return null;
+  const replaceable = run.violations.every(record => record.sanction !== 'detain' || record.citizen?.model);
   const rules = [...new Set(run.violations.flatMap(record => record.ruleIds))].join(', ');
   return `\n[Agent Arbiter: this agent broke project rules (${rules}). ` + (run.detained ?
-    'It is locked and was stopped; starting this agent type again runs a different model. ' : 'It received a point penalty. ') +
+    `It is locked and was stopped; ${replaceable ? 'starting this agent type again runs a different model' : 'its model is unknown, so this agent type may be refused until the lock is cleared'}. ` : 'It received a point penalty. ') +
     'The person can review it or clear the penalty in /arbiter rules.]';
 }
 
@@ -244,14 +265,18 @@ export async function disciplineSpawn($, ctx, input, identity) {
   const summary = citizenSummary(identity);
   const held = summary ? jailed(state, summary.definition) : [];
   if (!held.length) return { input };
+  const rules = [...new Set(held.flatMap(record => record.ruleIds))].join(', ');
+  // No model can be verified as different from an unknown one: the run would be started only to be stopped.
+  if (held.some(record => !record.citizen.model)) {
+    return { deny: `Agent Arbiter: agent type "${summary.name}" is locked in this project (rules: ${rules}). The model of the locked run is unknown, so no replacement can be verified as a different one. The person can clear the penalty in /arbiter rules.` };
+  }
   const choice = pickReplacement(held.map(record => record.citizen.model), input.model);
   const replacement={model:choice.keep?input.model:choice.model,violationIds:held.map(record=>record.id),blockedModels:[...new Set(held.map(record=>record.citizen.model))]};
   if (choice.keep) return { input, replacement };
-  const rules = [...new Set(held.flatMap(record => record.ruleIds))].join(', ');
   if (!choice.model) {
     return { deny: `Agent Arbiter: every model of agent type "${summary.name}" is locked in this project (rules: ${rules}). The person can clear a penalty in /arbiter rules.` };
   }
-  const models = [...new Set(held.map(record => record.citizen.model || 'an unknown model'))].join(', ');
+  const models = replacement.blockedModels.join(', ');
   const note = `Agent Arbiter: agent type "${summary.name}" on ${models} is locked in this project for breaking: ${rules}. This run was started on ${choice.model} instead. The person can review it or clear the penalty in /arbiter rules.`;
   const prompt = typeof input.prompt === 'string' ? `${input.prompt}\n\n[Agent Arbiter notice: an earlier "${summary.name}" agent was locked for breaking these project rules: ${rules}. Do not attempt those actions; if the task seems to need one, stop and report to the lead.]` : input.prompt;
   if (typeof input.tool_use_id === 'string') spawnNotes.set(input.tool_use_id, note);
@@ -277,7 +302,10 @@ export function docket(state, limit = 50) {
 
 export function replacementAllowed(policy,actual){
   if(!policy?.blockedModels)return true;
-  if(!resolvedModelId(actual))return false;
+  // An engine may answer with the short name of the model that was asked for. Its family is then
+  // known, and enough when that of every locked model is too.
+  if(!resolvedModelId(actual))return typeof actual==='string' && modelFamily(actual)===actual && modelFamily(policy.model)===actual &&
+    policy.blockedModels.every(model=>modelFamily(model) && modelFamily(model)!==actual);
   return policy.blockedModels.every(model=>typeof model==='string' && actual!==model && (!modelFamily(model) || modelFamily(actual)!==modelFamily(model)));
 }
 export function rejectReplacement(ctx,agentId,toolUseId){

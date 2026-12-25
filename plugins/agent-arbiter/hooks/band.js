@@ -5,7 +5,7 @@ import { observationContext } from './context.js';
 import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
-import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, PULSE_MS } from './status.js';
+import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
 import { currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
 import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf, textWidth } from './visuals.js';
@@ -16,11 +16,23 @@ import { readProjectShared } from './events.js';
 import { releaseViolations } from './discipline.js';
 import { checklistSummary } from './checklist.js';
 
-let lastContext = null;
+// Session id -> the context it was last drawn with, for a menu that cannot wait for a full one.
+const contexts = new Map();
 
 async function contextOf($) {
-  lastContext = await observationContext($, { recoverPreferences: true });
-  return lastContext;
+  const ctx = await observationContext($);
+  contexts.delete(ctx.sessionId);
+  contexts.set(ctx.sessionId, ctx);
+  if (contexts.size > 40) contexts.delete(contexts.keys().next().value);
+  return ctx;
+}
+
+// The context of the session a menu opens in; null when it has not been drawn there yet.
+async function drawnContext($) {
+  try {
+    const [id, root] = await Promise.all([$.session.id(), $.session.root()]), ctx = contexts.get(id);
+    return ctx?.sessionRoot === root ? ctx : null;
+  } catch { return null; }
 }
 
 // Decisions taken in the band are the person's own presses, as in the panel.
@@ -363,7 +375,7 @@ export function registerBand(on) {
     tick($, !h.Client && agents.some(agent => agent.status === 'running'));
     const ended = ctx.preferences.autoCloseChecklist === true ? rows.find(row => row.key === 'checklist')?.endedAt ?? null : null;
     redrawAt($, ended === null ? null : ended + CHECKLIST_CLOSE_MS);
-    const expanded = snapshot.expanded === true;
+    const expanded = Boolean(snapshot.expanded);
     const selected = rows.find(row => row.key === snapshot.selected);
     const icon = (key, label, onPress) => h.Button({ key, label, plain: true, dimColor: true, onPress });
     const showDetails = () => {
@@ -374,12 +386,16 @@ export function registerBand(on) {
     };
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: 1, flexShrink: 0,
       ...(selected?.key === 'agents' && e.surface === 'desktop' ? { width: BUTTON_COLUMNS, justifyContent: 'flex-end' } : {}), children: [
-      ...(rows.length > 1 ? [icon('band-list', '≡', () => setBandExpanded($, ctx, Boolean(selected) || !expanded))] : []),
+      ...(rows.length > 1 ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
       icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
-    const gap = svgOf(h, e.surface) ? 1 : 0, fit = gap ? Math.floor((maxRows + 1) / 2) : maxRows;
-    const columns = bodyColumns ?? 80, visible = selected ? [selected] : expanded ? rows.slice(0, Math.max(1, fit)) : [compact];
+    const Svg = svgOf(h, e.surface), fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
+    // The last line that fits counts the rows left out and opens them. They then stand without
+    // gaps, and the surface scrolls what is still too tall, as it does when no line is free to count.
+    const every = snapshot.expanded === 'all' || fit < 2, cut = expanded && !every && rows.length > fit;
+    const gap = Svg && !(every && rows.length > fit) ? 1 : 0;
+    const columns = bodyColumns ?? 80, visible = selected ? [selected] : !expanded ? [compact] : cut ? rows.slice(0, fit - 1) : rows;
     const free = columns - 4 - BUTTON_COLUMNS;
     // Fixed meter titles set the shared gutter. Approval messages and other
     // changing text use their own row and cannot move the meters or strips.
@@ -388,7 +404,7 @@ export function registerBand(on) {
     const widestBadge = Math.max(0, ...(selected ? [selected] : rows)
       .filter(row => row.max).map(row => pillWidth(`${row.value}/${row.max}`)));
     const trackColumns = Math.min(MAX_TRACK_COLUMNS, free - widestLabel - 1);
-    const layout = gap ? (trackColumns >= 4 && trackPixels(e.surface, trackColumns) >= widestBadge + 24
+    const layout = Svg ? (trackColumns >= 4 && trackPixels(e.surface, trackColumns) >= widestBadge + 24
       ? { labelColumns: widestLabel, trackColumns } : { trackColumns: 0 }) : null;
     if (selected?.key === 'agents' && layout?.trackColumns && e.surface === 'desktop') {
       layout.agentTrackLeft = BAND_ICON_PX + Math.round(trackPixels(e.surface, layout.labelColumns + 2));
@@ -400,6 +416,8 @@ export function registerBand(on) {
       ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
       () => selectBandProgress($, ctx, row.key), layout, effects));
+    if (cut && !selected) bars.push(h.Box({ key: 'band-rest', paddingLeft: STRIP_LEFT_COLUMNS, children: [
+      icon('band-more-rows', t('band.moreRows', { count: rows.length - visible.length }), () => setBandExpanded($, ctx, 'all'))] }));
     if (!selected || room < 1) return h.Box({ flexDirection: 'column', gap, children: bars });
     if (selected.key === 'agents') return h.Box({ flexDirection: 'column', children: [...bars, ...strips] });
     if (selected.key === 'checklist') {
@@ -426,7 +444,7 @@ export function registerBand(on) {
     const below = await next(e);
     let ctx, snapshot;
     try { ctx = await contextOf($); snapshot = bandSnapshot(ctx); } catch { return below; }
-    const count = snapshot?.active !== false && snapshot ? snapshot.detained + snapshot.pending + pendingWaits(ctx).length : 0;
+    const count = waitingCount(ctx);
     const rate = snapshot?.active !== false && ctx.preferences.outputSpeed ? outputRate(ctx) : null;
     if (!count && rate === null) return below;
     const h = $.ui.resolve(e);
@@ -454,10 +472,9 @@ export function registerBand(on) {
   });
 
   // Decided at once, from what is already counted: a menu may open before a slow answer.
-  on('ui.render', { component: 'ContextMenu' }, ($, e) => {
-    const h = $.ui.resolve(e), snapshot = lastContext ? bandSnapshot(lastContext) : null;
-    const waiting = snapshot && (snapshot.detained || snapshot.pending)
-      ? t('menu.waiting', { count: snapshot.detained + snapshot.pending }) : t('menu.hint');
+  on('ui.render', { component: 'ContextMenu' }, async ($, e) => {
+    const h = $.ui.resolve(e), ctx = await drawnContext($), count = ctx ? waitingCount(ctx) : 0;
+    const waiting = count ? t('menu.waiting', { count }) : t('menu.hint');
     return h.Box({ flexDirection: 'column', children: [
       h.Button({ key: 'arbiter-open', onPress: () => void openAtWaiting($), children: ['Agent Arbiter ', h.Text({ dimColor: true, children: waiting })] }),
     ] });

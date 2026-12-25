@@ -11,14 +11,14 @@ import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
 import { progressGraph, progressItems, progressTitle } from './progress-view.js';
 import { invalidateProjectScan, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
-import {projectLessons,shareLessons,unshareLessons,loadLibrary,lessonEffects,experimentResults,heldNotice} from './lessons.js';
+import {projectLessons,shareLessons,unshareLessons,openLibrary,LIBRARY_REFUSED,lessonEffects,experimentResults,heldNotice} from './lessons.js';
 import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,heldRules,saveReadyRules} from './rule-batches.js';
 import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,settlesReviews,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot,soundsEnabled} from './status.js';
 import {settleReviews} from './auto-review.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
-import {judging,masterIsEnabled} from './control-state.js';
+import {emergencyStopped,judging,masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
 import {COLORS,levelRow,roleIcon,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
@@ -53,6 +53,10 @@ function stateFor(ctx){
 }
 const inScope=(ctx,state,item)=>state.scope==='project' || item.sessionId===ctx.sessionId;
 function redraw($){$.ui.invalidate('ui.render');}
+// Registering again replaces the command: the prompt's hint then follows a new language.
+export async function registerCommand($){
+  await $.command.register({name:'arbiter',description:t('cmd.menu'),argumentHint:t('cmd.hint'),immediate:true});
+}
 function change($,state,values){Object.assign(state,values);state.viewRevision=(state.viewRevision ?? 0)+1;redraw($);}
 // The tabs inside a main tab: one strip that opens with the main tab's name, in
 // plain text, so they do not read as more main tabs.
@@ -79,7 +83,7 @@ async function runAction($,ctx,action){
   const state=stateFor(ctx);if(state.pending)return false;
   state.pending=true;state.message='';redraw($);
   try{
-    const current=await observationContext($,{recoverPreferences:true});
+    const current=await observationContext($);
     if(key(current)!==key(ctx))throw new Error(t('settings.projectChanged'));
     state.message=await action(current) || t('pane.saved');state.data=null;return true;
   }catch(error){state.message=errorText(error);return false;}
@@ -101,7 +105,7 @@ async function confirmAction($,ctx){
     return;
   }
   const success=await runAction($,ctx,async current=>{
-    if(confirmation.type==='reset'){await resetRules($,ctx);return t('pane.resetDone');}
+    if(confirmation.type==='reset'){await resetRules($,ctx);return t(emergencyStopped()?'pane.resetDoneOff':'pane.resetDone');}
     if(confirmation.type==='release' || confirmation.type==='release-all'){
       if(state.scope==='thread' && await $.session.id()!==ctx.sessionId)throw new Error(t('panel.threadChanged'));
       const active=(await disciplineState($,ctx,true)).violations.filter(record=>record.status==='active' && inScope(ctx,state,record));
@@ -371,7 +375,7 @@ async function autoReview($,ctx,state,settings,reviewState){
   const model=settings.judgeModel ?? JUDGE_MODEL,run={done:0,total:items.length,confirmed:0,dismissed:0,unsure:0,failed:0};
   state.autoRun=run;state.autoResult=null;state.message='';redraw($);
   // What the person switches off meanwhile stops here: nothing more is asked, or recorded.
-  const goesOn=async()=>judging(await loadProjectSettings($,ctx));
+  const goesOn=async()=>{try{return judging(await loadProjectSettings($,ctx));}catch{return false;}};
   try{
     for(const {review,finding,drawn} of items){
       if(!await goesOn())break;
@@ -405,7 +409,7 @@ async function translatePage($,state,texts,view,language,automatic=false){
 const shown=text=>translated(text,currentLanguage()) ?? text;
 function translationControls($,h,ctx,state,settings,reviews,view,visibleTexts){
   const language=currentLanguage();
-  if(language!=='vi' || !reviews.length)return [];
+  if(language!=='vi' || !reviews.length || ctx.preferencesError)return [];
   const automatic=settings.autoTranslate===true;
   if(automatic && masterIsEnabled() && settings.mode!=='off' && !state.pending && !state.translating && !state.autoRun){
     const attempted=state.autoTranslationAttempts ??= new Set();
@@ -503,16 +507,18 @@ async function lessonsView($,h,ctx,state,settings,data){
     library?[]:(data.lessons ??= projectLessons($,ctx,settings,false,{
       events:data.projectEvents,losses:data.losses,discipline:data.projectDiscipline,reviews:data.projectReviews,
     })),
-    data.library ??= loadLibrary($,ctx),
+    data.library ??= openLibrary($,ctx).catch(error=>Object.assign([],{problem:error.code===LIBRARY_REFUSED?error.message:null})),
   ]);
   const rows=library?sharedLessons:lessons;
   const {visible,controls}=paged($,h,state,'lessons',rows);
-  const effects=library?null:(data.lessonEffects ??= lessonEffects(data.events,ctx.projectId,lessons,data.discipline));
+  // The scope selector is not shown here, so every number is the project's, like the lessons themselves.
+  const effects=library?null:(data.lessonEffects ??= lessonEffects(data.projectEvents,ctx.projectId,lessons,data.projectDiscipline));
   const held=heldNotice(lessons);
-  const experiment=data.lessonExperiment ??= experimentResults(data.events,ctx.projectId,data.discipline);
+  const experiment=data.lessonExperiment ??= experimentResults(data.projectEvents,ctx.projectId,data.projectDiscipline);
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Select({key:'lesson-scope',label:t('settings.scope'),value:state.lessonScope,options:['project','library'].map(value=>({value,label:t('settings.scope.'+value)})),onSelect:value=>{state.pages.lessons=0;change($,state,{lessonScope:value});}}),
     h.Text({dimColor:true,children:t('settings.libraryHint')}),
+    ...(library && sharedLessons.problem?[h.Text({children:sharedLessons.problem})]:[]),
     ...(held?[h.Text({children:held})]:[]),
     ...(settings.lessonExperiment || experiment.held?[h.Text({children:t('tbl.experiment',experiment)})]:[]),
     ...(visible.length?visible.map(lesson=>{
@@ -820,7 +826,7 @@ async function settingsView($,h,ctx,state,settings,failures){
   let body;
   if(section==='project')body=[
     group(t('settings.behavior'),[
-      h.Select({key:'court-mode',label:t('pane.mode'),value:settings.mode,options:['enforce','observe','off'].map(value=>({value,label:t('pane.modeLabel.'+value)})),onSelect:value=>runAction($,ctx,async()=>{await changeProjectMode($,ctx,value);})}),
+      h.Select({key:'court-mode',label:t('pane.mode'),value:emergencyStopped()?'off':settings.mode,options:['enforce','observe','off'].map(value=>({value,label:t('pane.modeLabel.'+value)})),onSelect:value=>runAction($,ctx,async()=>{await changeProjectMode($,ctx,value);})}),
       ...(settings.hardened?[h.Text({children:t('settings.hardened')})]:[]),
       toggle('toggle-judge',t('pane.judge'),settings.judge,()=>mutate($,ctx,latest=>({...latest,judge:!settings.judge}))),
       ...(settings.judge?[
@@ -858,7 +864,9 @@ async function settingsView($,h,ctx,state,settings,failures){
           await changeGlobalConfig($,enabled.key,!enabled.value);await refreshStatus($,ctx);return t('settings.savedGlobal');
         }),{locked:enabled.isLocked})]:[]),
         ...(language?[h.Select({key:'global-language',label:t('pane.language')+(language.isLocked?' · '+t('settings.locked'):''),value:language.value,options:['auto','en','vi'].map(value=>({value,label:value==='auto'?t('settings.automatic'):value==='vi'?'Tiếng Việt':'English'})),onSelect:value=>runAction($,ctx,async()=>{
-          await changeGlobalConfig($,language.key,value);return t('settings.savedGlobal');
+          await changeGlobalConfig($,language.key,value);
+          try{await registerCommand($);}catch{ /* The next session registers it. */ }
+          return t('settings.savedGlobal');
         })})]:[]),
         ...(!enabled || !language?[h.Text({dimColor:true,children:t('settings.configUnavailable')})]:[]),
         ...(currentLanguage()==='vi'?[display('translate','autoTranslate',{label:'settings.autoTranslate'})]:[]),
@@ -932,7 +940,7 @@ async function inboxView($,h,ctx,state,settings){
   const ruleBatches=!auto && data.projectEvents.some(event=>event.kind==='rule.batch')?
     (await pendingRuleBatches($,ctx,data.projectEvents).catch(()=>[])).filter(batch=>inScope(ctx,state,batch)).length:0;
   const ruleLines=(await pendingRuleLines($,ctx).catch(()=>null))?.lines.length ?? 0;
-  const detained=docket(data.discipline,Number.MAX_SAFE_INTEGER).filter(record=>record.sanction==='detain' && record.status==='active');
+  const active=docket(data.discipline,Number.MAX_SAFE_INTEGER).filter(record=>record.status==='active'),detained=active.filter(record=>record.sanction==='detain');
   const needsReview=!auto && data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
   const noted=auto?0:data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted' && !isUnseen(finding)).length,0);
   const waits=pendingWaits(ctx);
@@ -950,7 +958,7 @@ async function inboxView($,h,ctx,state,settings){
           focusOn(state,'jail');change($,state,{detail:{kind:'violation',id:record.id}});
         }}),
       ]})),
-      h.Button({key:'overview-jail',label:t('panel.viewDetentions',{count:detained.length}),plain:true,onPress:()=>{
+      h.Button({key:'overview-jail',label:t('panel.viewActive',{count:active.length}),plain:true,onPress:()=>{
         focusOn(state,'jail');change($,state,{detail:null});
       }}),
     ]:[]),
@@ -994,24 +1002,26 @@ export function registerRulesPane(on,failures=()=>0){
   on('session.attach',{surface:'desktop'},async($,e,next)=>{
     const result=await next(e);
     // Opening may wait for a render from the client, which needs the attach reply.
-    try{void maybeOpenPinnedPane($,await observationContext($,{recoverPreferences:true}),true);}catch{ /* Retry at the prompt. */ }
+    try{void maybeOpenPinnedPane($,await observationContext($),true);}catch{ /* Retry at the prompt. */ }
     return result;
   });
   on('ui.close',{id:PANE},async($,e,next)=>{
     if(e.origin.kind==='person'){
-      try{const state=stateFor(await observationContext($,{recoverPreferences:true}));state.dismissed=true;state.opened=false;}catch{ /* Close even without a project. */ }
+      try{const state=stateFor(await observationContext($));state.dismissed=true;state.opened=false;}catch{ /* Close even without a project. */ }
     }
     return next(e);
   });
   on('ui.render',{component:'Pane',requestId:PANE},async($,e)=>{
     const h=$.ui.resolve(e);let ctx;
-    try{ctx=await observationContext($,{recoverPreferences:true});}
+    try{ctx=await observationContext($);}
     catch(error){return h.Box({flexDirection:'column',children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(error.message)}),h.Button({key:'refresh-rules',label:t('pane.retry'),onPress:()=>redraw($)})]});}
     const state=stateFor(ctx);
-    const settings=ctx.preferencesError?null:ctx.preferences;
+    // With damaged settings the gate goes on, so what it recorded stays in reach. Tabs that edit
+    // the settings wait for the repair, and nothing that asks a model is offered.
+    const problem=ctx.preferencesError,settings=problem?{...ctx.preferences,judge:false}:ctx.preferences;
+    const closed=()=>Boolean(problem) && ['citizens','rules','settings'].includes(state.tab);
     let body;
     state.surface=e.surface;state.columns=Number.isFinite(e.props?.bodyColumns)?e.props.bodyColumns:60;
-    if(!settings)body=h.Box({flexDirection:'column',gap:1,children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(ctx.preferencesError.message)}),h.Button({key:'reset-rules',label:t('pane.reset'),onPress:()=>askConfirmation($,state,'reset')})]});
     // Navigation can change while a ledger or metadata request is in flight.
     // Return the controls and body for the latest view in the same tree.
     let revision;
@@ -1020,23 +1030,27 @@ export function registerRulesPane(on,failures=()=>0){
       try{
         if(state.confirm)body=confirmationView($,h,ctx,state);
         else if(state.tab==='progress')body=progressView($,h,ctx,state);
-        else if(settings)body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings,failures);
+        else if(closed())body=h.Text({dimColor:true,children:t('pane.closedTab')});
+        else body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings,failures);
       }catch(error){body=h.Text({children:errorText(error)});}
     }while(revision!==state.viewRevision);
-    const showScope=!['rules','settings'].includes(state.tab) && !(state.tab==='citizens' && state.agentSection==='lessons');
+    if(problem && !state.confirm)body=h.Box({flexDirection:'column',gap:1,children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(problem.message)}),
+      h.Button({key:'reset-rules',label:t('pane.reset'),onPress:()=>askConfirmation($,state,'reset')}),body]});
+    const showScope=!closed() && !['rules','settings'].includes(state.tab) && !(state.tab==='citizens' && state.agentSection==='lessons');
     const Svg=e.surface==='desktop'?svgOf(h,e.surface):null;
     return h.Box({flexDirection:'column',gap:1,children:[
       h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,justifyContent:'space-between',children:[
         h.Text({bold:true,children:ctx.projectRoot.split('/').filter(Boolean).at(-1) || '/'}),
         h.Box({key:'panel-status',flexDirection:'row',alignItems:'center',gap:1,children:[
-          h.Text({dimColor:true,children:!masterIsEnabled()?t('settings.disabledGlobally'):settings?t('panel.modeStatus',{mode:t('pane.modeLabel.'+settings.mode)}):t('pane.unavailable')}),
+          h.Text({dimColor:true,children:!masterIsEnabled()?t('settings.disabledGlobally'):emergencyStopped()?t('panel.modeStatus',{mode:t('pane.modeLabel.off')}):
+            problem?t('pane.unavailable'):t('panel.modeStatus',{mode:t('pane.modeLabel.'+settings.mode)})}),
           iconButton(h,'refresh-rules','↻',()=>refreshPane($,ctx,state)),
         ]}),
       ]}),
-      ...(settings && !state.confirm && !state.editor && (showScope || e.surface==='desktop')?[h.Box({flexDirection:'row',alignItems:'center',flexWrap:'wrap',gap:1,children:[
+      ...(!state.confirm && !state.editor && (showScope || !problem && e.surface==='desktop')?[h.Box({flexDirection:'row',alignItems:'center',flexWrap:'wrap',gap:1,children:[
         ...(showScope?[h.Select({key:'panel-scope',label:t('panel.scopeLabel'),value:state.scope,options:['thread','project'].map(value=>({value,label:t('panel.scope.'+value)})),
           onSelect:value=>{if(!state.pending && !state.autoRun)change($,state,{scope:value,data:null,pages:{},scoreScope:'project',historySession:null,detail:null,message:'',autoResult:null,translationMessage:null});}})]:[]),
-        ...(e.surface==='desktop'?[h.Button({key:'pin-project',label:t(settings.panelPinned?'panel.unpin':'panel.pin'),plain:true,
+        ...(!problem && e.surface==='desktop'?[h.Button({key:'pin-project',label:t(settings.panelPinned?'panel.unpin':'panel.pin'),plain:true,
           onPress:()=>mutate($,ctx,latest=>({...latest,panelPinned:!settings.panelPinned}))})]:[]),
       ]})]:[]),
       h.Box({key:'pane-menu',flexDirection:'row',alignItems:'center',gap:1,flexWrap:'wrap',children:Object.entries(MENU_ICONS).map(([tab,[glyph,shape]])=>{

@@ -1,6 +1,6 @@
 import { digest, storeMark } from './ledger.js';
 import { loadAuthentication } from './runtime.js';
-import { loadProjectSettings, withDisplaySettings } from './project-rules.js';
+import { gateSettings, withAutoReviews, withDisplaySettings } from './project-rules.js';
 
 function pluginDirectory($) {
   try { return $.plugin.root; } catch { return null; }
@@ -13,14 +13,25 @@ export async function configRoot($) {
   return path.replace(/\/+$/, '');
 }
 
-// Arbiter relies on POSIX paths and on /bin/ln, /bin/mv and /bin/rm for atomic
-// publication: macOS and Linux. Elsewhere it stays inactive instead of half working.
+// Arbiter relies on POSIX paths and on a few tools in /bin for atomic publication and deletion:
+// macOS and Linux. Elsewhere it stays inactive instead of half working.
 export async function platformSupported($) {
   try {
     if (/windows/i.test(String(await $.env.get('OS') ?? ''))) return false;
     await configRoot($);
-    return true;
   } catch { return false; }
+  return !(await missingTools($)).length;
+}
+
+const TOOLS = ['ln', 'mv', 'rm', 'mkdir', 'rmdir', 'sh'].map(name => `/bin/${name}`);
+// Some Linux systems, such as NixOS, keep only a shell in /bin. A host that shows no /bin at all
+// says nothing about its tools.
+export async function missingTools($) {
+  try {
+    if (!await $.fs.exists('/bin')) return [];
+    const there = await Promise.all(TOOLS.map(path => $.fs.exists(path)));
+    return TOOLS.filter((_, index) => !there[index]);
+  } catch { return []; }
 }
 
 export async function storageRoot($) {
@@ -41,12 +52,12 @@ export async function observationContext($, options = {}) {
   const configuredRoot=await realPath($,await configRoot($));
   const ctx={root,sessionRoot,projectRoot,sessionId:await $.session.id(),configRoot:configuredRoot,home:await $.env.get('HOME') || null,pluginRoot:pluginDirectory($),
     projectId:await digest(projectRoot),checkoutId:await digest(root),archiveRoot:`${configuredRoot}/plugins/data/agent-arbiter/v1`};
-  let preferences, preferencesError;
-  try{preferences=await withDisplaySettings($,ctx,await loadProjectSettings($,ctx));}
-  catch(error){if(!options.recoverPreferences)throw error;preferencesError=error;preferences={hardened:false,mode:'observe'};}
+  // Damaged preferences never take the context away: the gate still has rules to apply.
+  const {settings,problem}=await gateSettings($,ctx);
+  const preferences=await withDisplaySettings($,ctx,await withAutoReviews($,ctx,settings));
   const auth=preferences.hardened && preferences.mode==='enforce' || options.authentication ? await loadAuthentication($,ctx) : {signer:null,anchor:null,configured:false,authError:false,authReason:null};
   const dataRoot=auth.anchor?`${configuredRoot}/plugins/data/agent-arbiter/v2/${auth.anchor}`:ctx.archiveRoot;
   let mark;
   try{mark=await storeMark($,{...ctx,dataRoot});}catch{ /* Recording reports a ledger that cannot be read. */ }
-  return {...ctx,mark,preferences,...(preferencesError?{preferencesError}:{}),signer:auth.signer,anchor:auth.anchor,authConfigured:auth.configured,authError:auth.authError,authReason:auth.authReason,dataRoot};
+  return {...ctx,mark,preferences,...(problem?{preferencesProblem:problem,preferencesError:problem.error}:{}),signer:auth.signer,anchor:auth.anchor,authConfigured:auth.configured,authError:auth.authError,authReason:auth.authReason,dataRoot};
 }

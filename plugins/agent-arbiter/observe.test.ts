@@ -130,11 +130,11 @@ test('tool denial and tool error are preserved and recorded separately', async (
 
 test('startup registers the court command and verify reads the observed project', async ($, on) => {
   const w = world(on)
-  let registered = false
-  on('command.register', () => { registered = true; return { value: undefined } })
+  let registered: { name?: string, argumentHint?: string } = {}
+  on('command.register', (_$, e: any) => { registered = e; return { value: undefined } })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/fixture', surface: null, isInteractive: false })
-  expect(registered).toBe(true)
+  expect(registered).toMatchObject({ name: 'arbiter', argumentHint: 'empty: open panel | update | off | help' })
   expect(w.events().filter(e => e.kind === 'session.start')).toHaveLength(1)
   const result = await $.command.run({ command: 'arbiter', args: 'verify' })
   expect(result.text).toContain('Events: 1')

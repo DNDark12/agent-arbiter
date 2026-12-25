@@ -3,7 +3,7 @@
 // and checks its review names. What it cannot settle is noted, without effect. The person
 // can still change any answer from the review's details.
 import { emit, readProjectShared, withProjectEvents } from './events.js';
-import { decideExemplar, decideFinding, JUDGE_MODEL, reduceReviews, settlesReviews } from './judge.js';
+import { CHECK_LEASE_MS, decideExemplar, decideFinding, JUDGE_MODEL, reduceReviews, settlesReviews } from './judge.js';
 import { loadProjectSettings } from './project-rules.js';
 import { checkExemplar, checkFinding } from './review-assist.js';
 
@@ -11,7 +11,7 @@ import { checkExemplar, checkFinding } from './review-assist.js';
 // before it asks the model, so that no other session pays for it too. The item is free
 // again when the lease ends without an answer, and is left to expire after a few tries.
 // The answer is written only while that take is still the latest one (judge.js, mayAnswer).
-const PASS = 10, TRIES = 3, LEASE_MS = 90000;
+const PASS = 10, TRIES = 3;
 const running = new Map();
 
 function nextItem(events, ctx) {
@@ -22,7 +22,7 @@ function nextItem(events, ctx) {
   }
   const free = (review, index) => {
     const take = takes.get(`${review.id}:${index}`);
-    return !take || take.count < TRIES && Date.now() - take.at >= LEASE_MS;
+    return !take || take.count < TRIES && Date.now() - take.at >= CHECK_LEASE_MS;
   };
   for (const review of reduceReviews(events, ctx.projectId).reverse()) {
     // A finding is about files: only the working copy it was raised in can show them.

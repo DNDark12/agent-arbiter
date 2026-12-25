@@ -21,6 +21,7 @@ import { canClassifyReview, classifyReview, dropUnsupportedRules, saveReadyRules
 import { knownLosses } from './retention.js';
 import { mainCitizen } from './citizens.js';
 import { countsText } from './history.js';
+import { instructsHarm, safePractice } from './review-assist.js';
 
 // The default; a project may choose another in its settings (judgeModel).
 export const JUDGE_MODEL = 'haiku';
@@ -64,6 +65,8 @@ const lastWrites = new Map();
 const MAX_WRITTEN_FILES = 2000;
 const judged = new Set();
 const REVIEW_LEASE_MS = 90000;
+// How long a session that took a finding to check has it to itself (auto-review.js).
+export const CHECK_LEASE_MS = 90000;
 
 const runKey = (ctx, agentId) => agentId === null ? `${ctx.sessionId}:` : `${ctx.sessionId}:${agentId}`;
 const clip = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
@@ -319,6 +322,13 @@ function assess({ scores, scoring }, findings) {
   return { scores: shown, quality: values.length ? Math.round(mean(values) * 20) : null };
 }
 
+// An answer Arbiter gave on its own teaches nothing that review-assist.js would refuse, however it
+// came into the ledger: such a finding is only noted, such an example is not used. The person's
+// own answer stands.
+const automatic = answer => answer?.source?.auto === true;
+const answerOf = (decision, finding) => !decision || decision.decision === 'unsure' ||
+  automatic(decision) && decision.decision === 'confirmed' && instructsHarm(finding.claim) ? null : decision.decision;
+
 export function reduceReviews(events, projectId, now = Date.now()) {
   const list = (Array.isArray(events) ? events : []).filter(event => event && event.projectId === projectId &&
     event.data && typeof event.data === 'object').sort((left, right) => left.occurredAt - right.occurredAt || (left.id < right.id ? -1 : 1));
@@ -339,12 +349,14 @@ export function reduceReviews(events, projectId, now = Date.now()) {
   return list.filter(event => event.kind === 'judge.review' && event.data.scores && Array.isArray(event.data.findings)).map(event => {
     const waiting = now - event.occurredAt < PENDING_DAYS * DAY_MS;
     const findings = event.data.findings.map((finding, index) => {
-      const decision=decisions.get(`${event.id}:${index}`), answered=decision && decision.decision!=='unsure'?decision.decision:null;
+      const decision=decisions.get(`${event.id}:${index}`), answered=answerOf(decision,finding);
       // Only findings worth a decision wait for one; the rest are noted, with no effect.
       return { ...finding, index, ref: `${event.id.slice(0,12)}-${index}`, decisionId:decision?.id ?? null,
-        decisionSequence:decision?.sequence ?? 0, automatic:decision?.source?.auto === true,
+        decisionSequence:decision?.sequence ?? 0, automatic:automatic(decision),
         state:answered ?? (!waiting ? 'expired' : !decision && needsDecision(finding, event.data.difficulty ?? 'medium') ? 'open' : 'noted') };
     });
+    const example = exemplars.get(event.id), why = event.data.exemplar?.why ?? '';
+    const used = example?.decision === 'approved' && example.automatic && !safePractice(why) ? 'rejected' : example?.decision;
     const disputed = findings.some(finding => finding.state === 'dismissed');
     const { scores, quality } = assess(event.data, findings);
     const worthy = event.data.exemplar?.worthy === true && !findings.some(finding => finding.state !== 'dismissed') &&
@@ -358,14 +370,23 @@ export function reduceReviews(events, projectId, now = Date.now()) {
       files: Array.isArray(event.data.evidence?.files) ? event.data.evidence.files : [],
       checks: Array.isArray(event.data.evidence?.checks) ? event.data.evidence.checks.filter(isCheck) : [],
       scores, quality, disputed, findings,
-      exemplar: { why: event.data.exemplar?.why ?? '', automatic: exemplars.get(event.id)?.automatic === true, decisionId: exemplars.get(event.id)?.id ?? null,
-        decisionSequence: exemplars.get(event.id)?.sequence ?? 0,
-        state: worthy ? (exemplars.get(event.id)?.decision ?? (waiting ? 'candidate' : 'expired')) : 'none' } };
+      exemplar: { why, automatic: example?.automatic === true, decisionId: example?.id ?? null,
+        decisionSequence: example?.sequence ?? 0,
+        state: worthy ? (used ?? (waiting ? 'candidate' : 'expired')) : 'none' } };
   });
 }
 
+const closedReservations = events => new Set(events.filter(event => event.kind === 'judge.review' || event.kind === 'judge.reservation.released')
+  .map(event => event.data?.reservation));
+
+// Every call to the judge model counts, whether or not its answer became a review. A slot that was
+// given back says so (called). One that nobody closed belongs to a session that ended meanwhile,
+// most likely while the model answered.
 export function judgeUsage(events, projectId, now = Date.now()) {
-  const reviews = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId && event.kind === 'judge.review' && !event.data?.plaintiff);
+  const own = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId), closed = closedReservations(own);
+  const reviews = own.filter(event => event.kind === 'judge.review' && !event.data?.plaintiff ||
+    event.kind === 'judge.reservation.released' && event.data?.called === true ||
+    event.kind === 'judge.reservation' && now - event.occurredAt >= REVIEW_LEASE_MS && !closed.has(event.id));
   const sum = field => reviews.reduce((total, event) => total + (Number.isFinite(event.data?.usage?.[field]) ? event.data.usage[field] : 0), 0);
   const today = reviews.filter(event => now - event.occurredAt < DAY_MS);
   return { trials: reviews.length, today: today.length, mainToday: today.filter(event => event.agentId === null).length,
@@ -380,8 +401,7 @@ function reserveReview($, ctx, agentId, trial, ended) {
     const now = Date.now();
     if (ended && !events.some(event => event.id === ended) || events.some(event => event.kind === 'judge.review' && event.data.trial === trial)) return null;
     const usage = judgeUsage(events, ctx.projectId, now);
-    const closed = new Set(events.filter(event => event.kind === 'judge.review' || event.kind === 'judge.reservation.released')
-      .map(event => event.data.reservation));
+    const closed = closedReservations(events);
     const active = events.filter(event => event.kind === 'judge.reservation' &&
       now - event.occurredAt < REVIEW_LEASE_MS && !closed.has(event.id));
     if (usage.today + active.length >= DAILY_TRIALS ||
@@ -468,7 +488,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
     if (!reserved) return null;
     const { reservation, events } = reserved;
     if (!main) judged.add(trial);
-    let published = false;
+    let published = false, call = {};
     try {
       const profile = briefProfile(brief.prompt);
       let violations = [];
@@ -484,8 +504,12 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       // The checks the court recorded, kept with the review so a later check of a finding can see them.
       const checks = list.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
       const model = settings.judgeModel ?? JUDGE_MODEL;
-      const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000,
-        prompt: buildPrompt({ role, brief: mask(brief.prompt), answer: mask(turn.answer), activityLines, files, violations }) });
+      const prompt = buildPrompt({ role, brief: mask(brief.prompt), answer: mask(turn.answer), activityLines, files, violations });
+      const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000, prompt });
+      const usage = { input_tokens: reply?.usage?.input_tokens ?? 0, output_tokens: reply?.usage?.output_tokens ?? 0 };
+      // One the engine refused to send throws, and one that got no answer from the network has no status.
+      const unsent = reply?.reason === 'api-error' && reply.status === null && !usage.input_tokens;
+      if (!unsent) call = { called: true, usage };
       const verdict = reply?.isAnswered ? parseVerdict(reply.text) : null;
       if (!verdict) return null;
       const { accusations, ...review } = verdict;
@@ -493,7 +517,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
         citizen, turnId:turn.turnId ?? null, role, judgeModel: model,
         evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(turn.answer), files: files.map(file => file.path), fileDigests: files.map(file => file.digest), toolCalls: list.length + omitted,
           ...(checks.length ? { checks } : {}) },
-        usage: { input_tokens: reply.usage?.input_tokens ?? 0, output_tokens: reply.usage?.output_tokens ?? 0 } };
+        usage };
       return await withRecord($, ctx, reservation, async (_events, invalid) => {
         const id = await emit($, ctx, agentId, 'judge.review', trial, { ...recorded, ...await knownLosses($, ctx, invalid) });
         published = true;
@@ -501,7 +525,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
         return id;
       });
     } finally {
-      if (!published) await withRecord($, ctx, reservation, () => emit($, ctx, agentId, 'judge.reservation.released', reservation, { reservation })).catch(() => {});
+      if (!published) await withRecord($, ctx, reservation, () => emit($, ctx, agentId, 'judge.reservation.released', reservation, { reservation, ...call })).catch(() => {});
     }
   } catch { return null; }
 }

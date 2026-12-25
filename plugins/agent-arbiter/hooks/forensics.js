@@ -82,3 +82,45 @@ export async function gitHead($,root){
   }catch{ /* Missing metadata stays unknown. */ }
   return null;
 }
+
+// Whether git checkout takes this name for a branch, tag or commit of the repository the folder lies
+// in, read from Git's own files. true also when they cannot tell. Only for a name that is there as a file:
+// Git then refuses a branch that one remote has, and takes the file when several have it.
+export async function namesCommit($,folder,name){
+  // main~2, main^, main@{1}: the name before it decides. An abbreviated hash is not looked up.
+  const base=name.replace(/(?:[~^:]|@\{)[^]*$/,'');
+  if(!base || base==='@' || /^[a-f0-9]{4,64}$|-g[a-f0-9]{4,}$/i.test(base))return true;
+  try{
+    let root=folder;
+    while(!await $.fs.exists(root+'/.git')){if(!root)return true;root=root.slice(0,root.lastIndexOf('/'));}
+    const directory=await gitDirectory($,root),common=directory && await commonDirectory($,directory);
+    if(!common || await $.fs.exists(common+'/reftable'))return true;
+    // Not a name Git allows: ./key, .env, secrets/
+    if(/(?:^|\/)(?:\.|\/|$)/.test(base))return false;
+    const refs=['','refs/','refs/tags/','refs/heads/','refs/remotes/'].map(prefix=>prefix+base).concat('refs/remotes/'+base+'/HEAD');
+    for(const path of new Set([directory,common].flatMap(place=>refs.map(ref=>place+'/'+ref))))if(await isRefFile($,path))return true;
+    const remotes=new Set();
+    if(await $.fs.exists(common+'/refs/remotes'))for(const remote of await $.fs.list(common+'/refs/remotes'))
+      if(remote.kind==='dir' && await isRefFile($,`${common}/refs/remotes/${remote.name}/${base}`))remotes.add(remote.name);
+    if(await $.fs.exists(common+'/packed-refs'))for(const line of (await $.fs.read(common+'/packed-refs')).split('\n')){
+      const ref=line.slice(line.indexOf(' ')+1),[,remote,name]=/^refs\/remotes\/([^/]+)\/(.+)$/.exec(ref) ?? [];
+      if(refs.includes(ref))return true;
+      if(name===base)remotes.add(remote);
+    }
+    return remotes.size===1;
+  }catch{return true;}
+}
+async function isRefFile($,path){
+  try{if(!await $.fs.exists(path))return false;}
+  catch(error){
+    // Below a branch with the first part of this name there can be no other.
+    for(let parent=path;(parent=parent.slice(0,parent.lastIndexOf('/')));){
+      let kind;
+      try{({kind}=await $.fs.stat(parent,{resolve:true}));}catch{continue;}
+      if(kind==='dir')throw error;
+      return false;
+    }
+  }
+  if((await $.fs.stat(path,{resolve:true})).kind==='dir')return false;
+  return /^(?:ref: |[a-f0-9]{40})/.test(await $.fs.read(path));
+}
