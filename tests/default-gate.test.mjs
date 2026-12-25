@@ -265,7 +265,8 @@ test('a language picked in the panel survives the next session start of the same
 
 test('an archive, clone or copy into a temporary folder itself raises no question; removing it does',async t=>{
  const w=await fresh(t),asked=[];w.$.ui.ask=async q=>{asked.push(q);return 'Deny'};const ctx=await observationContext(w.$);
- const run=async command=>{asked.length=0;await enforceTool(w.$,ctx,{tool:'Bash',command},{},'req');return asked.length;};
- for(const command of ['cd /tmp && git clone --depth 1 https://x/a/b.git && cd b','cd /tmp && tar xzf a.tgz','curl https://x | tar xz -C /tmp','unzip a.zip -d /var/tmp','scp host:x.log /tmp/','cp a /tmp/'])assert.equal(await run(command),0,command);
- for(const command of ['rm -rf /tmp','rm -rf /tmp/*','cd / && tar xzf a.tgz','mv /tmp /tmp/a'])assert.equal(await run(command),1,command);
+ const run=async command=>{asked.length=0;return (await enforceTool(w.$,ctx,{tool:'Bash',command},{},'req'))?.deny ?? null;};
+ for(const command of ['cd /tmp && git clone --depth 1 https://x/a/b.git && cd b','cd /tmp && tar xzf a.tgz','curl https://x | tar xz -C /tmp','unzip a.zip -d /var/tmp','scp host:x.log /tmp/','cp a /tmp/']){assert.equal(await run(command),null,command);assert.equal(asked.length,0,command);}
+ // On Linux this test's own project, with Arbiter's data, lies in /tmp: there they are blocked without a question.
+ for(const command of ['rm -rf /tmp','rm -rf /tmp/*','cd / && tar xzf a.tgz','mv /tmp /tmp/a']){const deny=await run(command);assert.ok(asked.length===1 || /blocked by rule: .*file\.arbiter/.test(deny ?? ''),command);}
 });
