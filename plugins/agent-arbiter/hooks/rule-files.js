@@ -13,7 +13,8 @@ const scopePath = (ctx, scope) => scope === 'global'
 const repoFile = ctx => `${ctx.projectRoot}/${RULE_FILE}`;
 const memoryIndex = ctx => `${ctx.archiveRoot}/rule-memory.json`;
 const globalFile = ctx => `${ctx.configRoot}/${RULE_FILE}`;
-const emptyCatalog = () => ({ rules: [] });
+// references tells a new catalog from one that version 1.7.13 or earlier saved without it.
+const emptyCatalog = () => ({ rules: [], references: {} });
 export function withRuleLock($, ctx, apply) {
   return withProjectLock($, { ...ctx, projectId: 'arbiter-global-rules' }, ({ held }) => apply({ ...ctx, held }));
 }
@@ -56,14 +57,34 @@ async function writeFile($, update, recheck = async () => {}) {
 }
 
 // Deletes a file that holds nothing of the person's. It is moved aside and read there once more, so
-// what an editor saved in the meantime is put back.
+// what an editor saved in the meantime is put back. After the move, whatever goes wrong, the contents
+// go back to their place; where they cannot, the error says where they are, also as its aside.
 async function removeFile($, { path, text }) {
-  const aside = `${path}.${crypto.randomUUID()}.part`;
-  if ((await $.process.run(['/bin/mv', '-n', path, aside])).exitCode !== 0) throw new Error(`Could not remove ${path}.`);
-  const changed = await $.fs.read(aside) !== text;
-  if (changed && (await $.process.run(['/bin/ln', aside, path])).exitCode !== 0) throw new Error(`${path} changed. Its last contents are in ${aside}.`);
-  await $.process.run(['/bin/rm', '-f', aside]);
-  if (changed) throw new Error(`${path} changed in the editor. Review it before retrying.`);
+  const aside = `${path}.${crypto.randomUUID()}.part`, run = async args => {
+    try { return (await $.process.run(args)).exitCode === 0; } catch { return false; } // Judged by what is there.
+  };
+  // One failed check is asked again, so that nothing is named that is not there.
+  const there = async () => {
+    for (let left = 3; left; left -= 1) try { return await $.fs.exists(aside); } catch { /* Ask again. */ }
+    return true;
+  };
+  const moved = await run(['/bin/mv', '-n', path, aside]);
+  if (!await there()) throw new Error(`Could not remove ${path}.`);
+  // A second name for contents that are safe is asked away once more.
+  const drop = async () => {
+    for (let left = 2; left && await there(); left -= 1) await run(['/bin/rm', '-f', aside]);
+    return !await there();
+  };
+  let same;
+  try { same = await $.fs.read(aside) === text; } catch { /* Unread: it goes back. */ }
+  if (moved && same && await drop()) return;
+  let back = await run(['/bin/ln', aside, path]);
+  // It may have linked although the call failed.
+  if (!back) try { back = await $.fs.read(path) === await $.fs.read(aside); } catch { /* Not there. */ }
+  // Without hard links it is moved back, unless a new file stands there.
+  if (!back && !await $.fs.exists(path).catch(() => true)) back = await run(['/bin/mv', '-n', aside, path]) && !await there();
+  if (!back || !await drop()) throw Object.assign(new Error(`${path} changed. Its last contents are in ${aside}.`), { aside });
+  throw new Error(same === false ? `${path} changed in the editor. Review it before retrying.` : `Could not remove ${path}.`);
 }
 
 async function readJson($, path, fallback) {
@@ -198,6 +219,7 @@ const plainLine = rule => '- ' + rule.text;
 const ruleLine = rule => plainLine(rule) + (rule.marked ? ` <!-- arbiter:${rule.id} -->` : '');
 const withoutMarker = line => line.replace(/ <!-- arbiter:[a-z0-9-]+ -->$/, '');
 const fullDocument = rules => HEADING + '\n\n' + rules.map(ruleLine).join('\n') + '\n';
+const INDEX_LINE = '- [Agent Arbiter project rules](ARBITER.md)';
 const linkText = 'Read and follow the [Agent Arbiter rules]';
 const hasGlobalImport = (text, ctx) => markdownLines(text).some(line =>
   /^\s*@(?:\.\/)?ARBITER\.md\s*$/.test(line) || line.trim() === '@' + globalFile(ctx));
@@ -258,12 +280,30 @@ async function traced(traces, updates, lines) {
   return traces;
 }
 const tracesOf = (catalog, path) => (Array.isArray(catalog.traces) ? catalog.traces : []).filter(trace => trace && (!path || trace.path === path));
+// Who wrote the line that has a rule file read, by the file it is in: the line Arbiter wrote, or false
+// for the person's, so that a purge takes back the first only. A line that already stands is the
+// person's where nothing shows that Arbiter ever wrote in this scope. Without a note it is otherwise
+// taken for Arbiter's, as is every one in a catalog saved by version 1.7.13 or earlier, even an empty one.
+// A reference that a purge kept, for text in ARBITER.md, is later the person's too: the catalog that knew is gone.
+function references(catalog, path, line, stands) {
+  const noted = catalog.references?.[path];
+  const owner = !stands ? line : noted ?? (!catalog.references || catalog.rules.length || catalog.removed?.length || tracesOf(catalog).length ? undefined : false);
+  return owner === undefined ? catalog.references : { ...catalog.references, [path]: owner };
+}
 function publishDocument(text, current, retained, additions) {
   if (!text) return fullDocument(additions);
   // Without a rule in it the document is not one Arbiter wrote: the person added an empty line.
-  if ([current, retained].some(rules => rules.length && text === fullDocument(rules))) return fullDocument([...retained, ...additions]);
+  // Nor may writing it anew drop a line the person wrote.
+  const written = new Set([...retained, ...additions].map(plainLine));
+  const kept = current.every(rule => !theirs(rule) || written.has(plainLine(rule)));
+  if ([kept ? current : [], retained].some(rules => rules.length && text === fullDocument(rules))) return fullDocument([...retained, ...additions]);
   return appendLines(text, additions.map(ruleLine), HEADING);
 }
+
+// What a person wrote and a rule then used: a purge leaves it, and no rewrite drops it.
+const theirs = rule => rule.standing || rule.auto && !rule.marked;
+// The lines a publication that has not finished was writing. They are Arbiter's wherever they stand.
+const writingOf = catalog => Array.isArray(catalog.writing) ? catalog.writing : [];
 
 // Preflight each file before committing a batch intent. Keep the catalog last
 // so an interrupted write can resume without duplicate lines.
@@ -272,24 +312,37 @@ async function prepareScope($, ctx, scope, additions, catalog) {
   const date = Date.now();
   const retained = catalog.rules.filter(rule => !additions.some(item => item.id === rule.id || sameText(item.text, rule.text)));
   const publish = text => publishDocument(text, catalog.rules, retained, additions);
-  let updates;
+  let updates, noted;
+  // A rule whose line already stands uses the person's words, unless Arbiter wrote them for this rule
+  // before. It is noted on the rule, and a purge leaves that line. An automatic rule stays unmarked.
+  function owned(text) {
+    const started = new Set(writingOf(catalog));
+    const standing = new Set(markdownLines(text).filter(line => !started.has(line)));
+    additions = additions.map(rule => {
+      const line = plainLine(rule);
+      if (rule.auto) return standing.has(line) ? rule : { ...rule, marked: true };
+      const before = catalog.rules.find(item => !item.marked && plainLine(item) === line);
+      return standing.has(line) && (!before || before.standing || before.auto) ? { ...rule, standing: true } : rule;
+    });
+  }
   if (scope === 'global') {
     const file = await inspectFile($, globalFile(ctx));
     const entry = await globalEntry($, ctx);
+    owned(file.text);
     const text = publish(file.text);
     if (size(text) > CONTEXT_LIMIT) throw new Error('Global ARBITER.md exceeds the context budget.');
     const reference = hasGlobalImport(entry.text, ctx);
     const link = entry.linked ? '@' + globalFile(ctx) : '@ARBITER.md';
+    noted = references(catalog, `${ctx.configRoot}/CLAUDE.md`, link, reference);
     updates = [prepare(file, text), reference ? null : prepare(entry, appendLines(entry.text, [link]))];
   } else {
     const memory = await resolveMemory($, ctx);
     const file = await inspectFile($, `${memory}/${RULE_FILE}`);
-    // Words that already stand there are the person's: the rule uses that line, unmarked.
-    const standing = new Set(markdownLines(file.text));
-    additions = additions.map(rule => rule.auto && !standing.has(plainLine(rule)) ? { ...rule, marked: true } : rule);
+    owned(file.text);
     const entry = await inspectFile($, `${memory}/MEMORY.md`);
     const local = prepare(file, publish(file.text));
-    const index = prepare(entry, appendLines(entry.text, ['- [Agent Arbiter project rules](ARBITER.md)']));
+    const index = prepare(entry, appendLines(entry.text, [INDEX_LINE]));
+    noted = references(catalog, entry.path, INDEX_LINE, markdownLines(entry.text).includes(INDEX_LINE));
     updates = [local, index];
     // Only manual approval can update the repository, even if a copy appears during preparation.
     if (additions.every(rule => !rule.auto)) {
@@ -298,9 +351,14 @@ async function prepareScope($, ctx, scope, additions, catalog) {
     }
   }
   const removed = (catalog.removed ?? []).filter(entry => !additions.some(rule => rule.id === entry.id));
-  return { updates, value: { ...catalog, rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))],
+  // Saved before the files are written: a publication that stops halfway is then not mistaken for
+  // the person's own lines when it is saved again, and a purge can take it back.
+  const lines = additions.filter(rule => !theirs(rule)).map(ruleLine);
+  const begun = { ...catalog, writing: [...new Set([...writingOf(catalog), ...lines])], ...(noted && { references: noted }) };
+  const { writing: _, ...settled } = catalog, others = writingOf(catalog).filter(line => !lines.includes(line));
+  return { updates, begun, value: { ...settled, ...(others.length && { writing: others }), rules: [...retained, ...additions.map(rule => ({ ...rule, activeAt: date }))],
     // The repository's copy is the person's own.
-    ...(catalog.removed && { removed }), traces: await traced(tracesOf(catalog), updates.slice(0, 2), catalog.rules.map(ruleLine)) } };
+    ...(catalog.removed && { removed }), ...(noted && { references: noted }), traces: await traced(tracesOf(catalog), updates.slice(0, 2), catalog.rules.map(ruleLine)) } };
 }
 
 export async function publishRuleSelections($, ctx, items, beforeWrite) {
@@ -322,17 +380,41 @@ export async function publishRuleSelections($, ctx, items, beforeWrite) {
   if (await beforeWrite() === false) return 0;
   for (const [index, changes] of prepared.entries()) {
     if (!changes) continue;
+    const path = scopePath(ctx,scopes[index]);
     try {
+      if (changes.updates.some(Boolean)) await saveJson($,ctx,path,changes.begun);
       for (const update of changes.updates) await writeFile($,update);
-      await saveJson($,ctx,scopePath(ctx,scopes[index]),changes.value);
-    } catch (error) {
+      await saveJson($,ctx,path,changes.value);
+    } catch (failed) {
+      let error = failed;
+      const standing = new Set(); // The lines of this publication that may be left.
       // Without its catalog entry nobody manages a line: take it out where the file is still as written.
       for (const update of changes.updates.filter(Boolean).reverse()) {
-        try {
-          const file = await inspectFile($,update.path);
-          if (file.text === update.next) await (update.exists ? writeFile($,prepare(file,update.text)) : removeFile($,file));
-        } catch { /* The failure to report is the first one. */ }
+        let done = false;
+        for (let left = 3; left && !done; left -= 1) {
+          try {
+            const file = await inspectFile($,update.path);
+            if (file.text === update.next) await (update.exists ? writeFile($,prepare(file,update.text)) : removeFile($,file));
+            done = file.text === update.next || (update.exists ? file.text === update.text : !file.exists);
+            if (!done) break; // Saved by the person since: it stays.
+          } catch (failure) { // The failure to report is the first one, with where contents went aside.
+            if (failure.aside) error = new Error(`${error.message} ${failure.message}`);
+          }
+        }
+        if (done || update === changes.updates[2]) continue; // The repository's copy is the person's own.
+        const before = new Set(update.text.split(/\r?\n/)), added = update.next.split(/\r?\n/).filter(line => line && !before.has(line));
+        let found = added;
+        try { const now = new Set((await inspectFile($,update.path)).text.split(/\r?\n/)); found = added.filter(line => now.has(line)); }
+        catch { /* Unread: all of them may be there. */ }
+        for (const line of found) standing.add(line);
       }
+      // Of what was begun, the catalog keeps the notes on lines that may be left, and on the person's.
+      const catalog = catalogs[scopes[index]], earlier = new Set(writingOf(catalog));
+      const writing = writingOf(changes.begun).filter(line => earlier.has(line) || standing.has(line));
+      const references = { ...catalog.references, ...Object.fromEntries(Object.entries(changes.begun.references ?? {})
+        .filter(([, line]) => line === false || standing.has(line))) };
+      try { await saveJson($,ctx,path,{ ...catalog, ...(writing.length && { writing }), ...(Object.keys(references).length && { references }) }); }
+      catch { /* Keep the first failure. */ }
       throw error;
     }
   }
@@ -374,16 +456,27 @@ const isEmpty = line => /^\r?\n$/.test(line);
 // traces: the empty lines Arbiter put in this file. One goes with the line it stands before, unless
 // it now keeps two texts of the person apart, or anything before it was changed since: the person may
 // have written the line breaks there, and they stay.
+// Arbiter writes a line once: where it stands several times, the copy its trace points at goes, else
+// the last one. An indented copy is the person's.
 async function withoutLines(text, remove, traces = []) {
-  const lines = text.split(/(?<=\n)/), removed = new Set(markdownLines(text, (line, index) => remove.has(line.trim()) ? index : -1));
+  const lines = text.split(/(?<=\n)/), places = new Map(), traced = new Map();
+  markdownLines(text, (line, index) => { const key = line.trimEnd(); if (remove.has(key)) places.set(key, [...places.get(key) ?? [], index]); });
+  for (const [line, found] of places) {
+    let chosen = found.at(-1);
+    for (const trace of traces.filter(trace => trace.line === line)) for (const at of found) {
+      if (at < 2 || !isEmpty(lines[at - 1])) continue;
+      const before = lines.slice(0, at - 1).join(''), open = String(trace.gap).split('\n').length > 2;
+      if (await digest(open ? before.replace(/\r?\n$/, '') : before) === trace.after) { chosen = at; traced.set(trace, at); }
+    }
+    places.set(line, chosen);
+  }
+  const removed = new Set(places.values());
   let unfinished = false;
-  for (const { line, gap, after } of traces.toReversed()) { // From the end, where the last one was added.
-    const places = lines.flatMap((item, index) => removed.has(index) && item.replace(/\r?\n$/, '') === line ? [index] : []);
-    const [at] = places, next = lines.findIndex((_, index) => index > at && !removed.has(index));
-    if (places.length !== 1 || at < 2 || !isEmpty(lines[at - 1]) || next >= 0 && !isEmpty(lines[next])) continue;
+  for (const trace of traces.toReversed()) { // From the end, where the last one was added.
+    const at = traced.get(trace), next = lines.findIndex((_, index) => index > at && !removed.has(index));
+    if (at === undefined || !removed.has(at) || next >= 0 && !isEmpty(lines[next])) continue;
     // The person's last line had no line break before Arbiter added its own.
-    const open = String(gap).split('\n').length > 2, before = lines.slice(0, at - 1).join('');
-    if (await digest(open ? before.replace(/\r?\n$/, '') : before) !== after) continue;
+    const open = String(trace.gap).split('\n').length > 2;
     removed.add(at - 1);
     unfinished ||= open && next < 0 && !removed.has(at - 2);
   }
@@ -447,19 +540,45 @@ async function takeBackRule($, ctx, catalog, rule, files, declined) {
 // lock and delete the catalogs under the same one: a rule saved in between would leave a line
 // nobody manages.
 export async function purgeManagedRuleFiles($, ctx, all) {
-  const skipped = [];
+  const failed = [], asides = [];
+  const there = path => $.fs.exists(path).catch(() => true);
+  // The catalog is deleted after this, so what failed is read and tried again before it is left.
   async function attempt(path, work) {
-    try { return await work(); }
-    catch { skipped.push(path); return null; }
+    for (let left = 3; left; left -= 1) {
+      try { return await work(); }
+      catch (error) {
+        if (error?.aside) asides.push(error.aside);
+        if (left === 1) failed.push(path);
+      }
+    }
+    return null;
   }
+  // Notes what was taken back: the catalog stays when a later step fails, and a second purge must
+  // not take the person's copy for Arbiter's. Saved even when the lock was taken over meanwhile, but
+  // not over what another session wrote or deleted since it was read.
+  async function note(projectId, scope, change) {
+    try {
+      const path = scopePath({ ...ctx, projectId }, scope), read = await inspectFile($, path);
+      const held = async () => { if ((await inspectFile($, path)).text !== read.text) throw new Error('The catalog changed.'); };
+      if (read.exists) await saveJson($, { held }, path, change(JSON.parse(read.text)));
+    } catch { /* The catalog is about to be deleted anyway. */ }
+  }
+  const unreferenced = path => ({ references, ...catalog }) => ({ ...catalog, references: { ...references, [path]: false } });
   const claims = await attempt(memoryIndex(ctx), async () => {
     const index = await readJson($, memoryIndex(ctx), {});
     if (!index || typeof index !== 'object' || Array.isArray(index)) throw new Error('Invalid rule memory index.');
     return index;
   });
+  // How often each line stood when its file was first read: a later try takes no second copy.
+  const counted = new Map();
   // Takes the lines and what stood around them out of a file; a file Arbiter made goes when nothing else is left.
   async function takeOut(file, lines, catalog) {
-    const traces = tracesOf(catalog, file.path), next = await withoutLines(file.text, new Set(lines), traces.filter(trace => typeof trace.line === 'string'));
+    const found = markdownLines(file.text).map(line => line.trimEnd()), count = line => found.filter(item => item === line).length;
+    const had = counted.get(file.path) ?? new Map();
+    counted.set(file.path, had);
+    for (const line of lines) if (!had.has(line)) had.set(line, count(line)); // A rule saved since counts from now.
+    const left = lines.filter(line => had.get(line) && count(line) >= had.get(line));
+    const traces = tracesOf(catalog, file.path), next = await withoutLines(file.text, new Set(left), traces.filter(trace => typeof trace.line === 'string'));
     // Arbiter's heading and the empty line below it, still where it put them.
     const head = fullDocument([]).slice(0, -1), bare = !next || next === head && file.text.startsWith(head), begun = traces.find(trace => typeof trace.created === 'boolean');
     if (file.exists && bare && begun?.created) await removeFile($, file);
@@ -470,28 +589,50 @@ export async function purgeManagedRuleFiles($, ctx, all) {
   async function clean(filePath, projectId, global = false) {
     return attempt(filePath, async () => {
       const catalog = await getCatalog($, { ...ctx, projectId }, global ? 'global' : 'project');
-      if (!catalog.rules.length && !tracesOf(catalog, filePath).length) return null;
+      // A reference Arbiter wrote can outlive the rules and the traces, so it alone is reason to look.
+      if (!catalog.rules.length && !writingOf(catalog).length && !tracesOf(catalog, filePath).length && !Object.values(catalog.references ?? {}).some(Boolean)) return null;
       if (!global) {
         const directory = filePath.slice(0, -(RULE_FILE.length + 1));
         if (!await $.fs.exists(directory)) return null;
         await verifyMemoryPath($, ctx, directory);
       }
-      // An automatic rule without a marker uses a line the person wrote: it stays.
-      const next = await takeOut(await inspectFile($, filePath), catalog.rules.filter(rule => !rule.auto || rule.marked).map(ruleLine), catalog);
+      // A line the person wrote stays.
+      const written = [...new Set([...catalog.rules.filter(rule => !theirs(rule)).map(ruleLine), ...writingOf(catalog)])];
+      const next = await takeOut(await inspectFile($, filePath), written, catalog);
+      // Only what this purge read is noted: another session may have saved a rule since.
+      if (written.length) await note(projectId, global ? 'global' : 'project', now => ({ ...now,
+        writing: writingOf(now).filter(line => !written.includes(line)),
+        rules: now.rules.map(rule => written.includes(ruleLine(rule)) ? { ...rule, standing: true } : rule) }));
       return markdownLines(next).some(line => line.trim() && line.trim() !== HEADING) ? null : catalog;
     });
   }
   for (const [directory, projectId] of Object.entries(claims ?? {})) {
     if ((!all && projectId !== ctx.projectId) || !/^[a-f0-9]{64}$/.test(projectId)) continue;
-    const catalog = await clean(`${directory}/${RULE_FILE}`, projectId);
-    if (!catalog) continue;
+    const file = `${directory}/${RULE_FILE}`, catalog = await clean(file, projectId);
     const path = `${directory}/MEMORY.md`;
-    await attempt(path, async () => { await takeOut(await inspectFile($, path), ['- [Agent Arbiter project rules](ARBITER.md)'], catalog); });
+    // A rule file that could not be cleared keeps the line that has it read.
+    if (failed.includes(file) && await there(path)) failed.push(path);
+    if (catalog && catalog.references?.[path] !== false) await attempt(path, async () => {
+      await takeOut(await inspectFile($, path), [INDEX_LINE], catalog);
+      await note(projectId, 'project', unreferenced(path));
+    });
   }
   const catalog = all && await clean(globalFile(ctx), ctx.projectId, true);
-  if (catalog) await attempt(`${ctx.configRoot}/CLAUDE.md`, async () => {
-    await takeOut(await globalEntry($, ctx), ['@ARBITER.md', '@./ARBITER.md', '@' + globalFile(ctx)], catalog);
+  const path = `${ctx.configRoot}/CLAUDE.md`, noted = catalog?.references?.[path];
+  let link = noted;
+  if (failed.includes(globalFile(ctx)) && await there(path)) failed.push(path);
+  if (catalog && noted !== false) await attempt(path, async () => {
+    const entry = await globalEntry($, ctx);
+    // Without a note: the form Arbiter writes for this kind of file, else the other one.
+    const forms = entry.linked ? ['@' + globalFile(ctx), '@ARBITER.md'] : ['@ARBITER.md', '@' + globalFile(ctx)];
+    link ??= forms.find(form => markdownLines(entry.text).some(line => line.trimEnd() === form)) ?? forms[0];
+    await takeOut(entry, [link], catalog);
+    await note(ctx.projectId, 'global', unreferenced(path));
   });
+  // Each is named where its contents are: an aside that is there, and the path unless it is gone.
+  const skipped = [];
+  for (const aside of asides) if (await there(aside)) skipped.push(aside);
+  for (const path of failed) if (!skipped.some(aside => aside.startsWith(path + '.')) || await there(path)) skipped.push(path);
   return skipped;
 }
 

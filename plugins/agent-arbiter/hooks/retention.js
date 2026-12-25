@@ -14,9 +14,10 @@ const ROUTINE = new Set(['tool.request', 'tool.result', 'turn.complete', 'sessio
 
 // The losses that may have changed what the ledger says about findings, practices and rules: a
 // finding marked wrong reads as confirmed again once that answer is damaged. Routine records
-// never hold an answer. key names one loss, wherever the damaged record lies by now.
+// never hold an answer, and neither does the claim of a comparison, which is kept all the same:
+// without it its questions would be asked anew. key names one loss, wherever the damaged record lies by now.
 export async function lostRecords($, ctx, invalid) {
-  return (await damagedRecords($, ctx, invalid)).filter(record => !ROUTINE.has(record.kind))
+  return (await damagedRecords($, ctx, invalid)).filter(record => !ROUTINE.has(record.kind) && record.kind !== 'rule.compare.started')
     .map(({ id, at }) => ({ key: `${id.slice(0, 16)}@${Number.isFinite(at) ? Math.floor(at) : ''}`, at }));
 }
 

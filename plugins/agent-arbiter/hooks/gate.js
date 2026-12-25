@@ -320,11 +320,13 @@ function receivedFiles(landings,index,looped,removed){
 const rebuilt=(path,base)=>base!==null && path!==base && path.slice(base.length+1).split('/').some(name=>REGENERABLE.has(name));
 async function leaving($,ctx,input,entered,{resolved,base},how,trees){
   const cut=input.lastIndexOf('/'),name=input.slice(cut+1);
+  // find holds a name against the folder it searches as that folder was written, a link by its own name.
+  if(how.only?.name)how={...how,only:{...how.only,root:input.replace(/\/+$/,'').split('/').pop()}};
   if(name && name!=='..'){
     let link=false;
     try{link=(await $.fs.stat(input,{resolve:true})).isLink===true;}catch{ /* A wildcard, or not there. */ }
     const parent=link && !entered?await placeOf($,ctx,input.slice(0,cut) || '/',{trees}):null;
-    if(parent?.resolved)return takes((parent.resolved==='/'?'':parent.resolved)+'/'+name,parent.base,{itself:true});
+    if(parent?.resolved)return takes((parent.resolved==='/'?'':parent.resolved)+'/'+name,parent.base,{itself:true,only:how.only});
   }
   return takes(resolved,base,how);
 }
@@ -349,11 +351,16 @@ async function defaultActions($,ctx,event){
   for(const item of linking)if(actions.some(other=>other!==item && other.action==='file.write'))result.push(...await linkedPlaces($,ctx,item,trees));
   // Removing a path below a new link empties the folder it leads to.
   const throughLink=path=>linking.length>0 && (path.split('/').includes('..') || actions.some(item=>item.from?.length) || linking.some(item=>fold(path).startsWith(fold(item.target)+'/')));
-  for(const [index,{pathHint,into:names=[],tree,from=[],moved,links:_,taken,open,rest='',remote,entered=false,hard=false,untracked=false,only=null,removes=false,...item}] of actions.entries()){
+  for(const [index,{pathHint,into:names=[],tree,from=[],moved,links:_,taken,open,rest='',remote,entered=false,hard=false,untracked=false,replaces=false,only=null,removes=false,...item}] of actions.entries()){
     if(item.action==='git.discard' && item.target.startsWith('/')){
       result.push(item);
       const {resolved,base}=await placeOf($,ctx,item.target,{subtree:true,trees});
-      if(resolved)result.push(await leaving($,ctx,item.target,entered,{resolved,base},{discard:true,untracked},trees));
+      if(resolved)result.push(await leaving($,ctx,item.target,entered,{resolved,base},{discard:true,untracked,replaces},trees));
+      continue;
+    }
+    if(item.action==='dir.sweep'){
+      const {resolved,base}=await placeOf($,ctx,item.target,{subtree:true,trees});
+      if(resolved)result.push(takes(resolved,base,{sweep:true,...(item.below && {only:{below:item.below}})}));
       continue;
     }
     // Perhaps a branch, perhaps a path: customWrites finds out, for a rule that covers the path.
@@ -438,8 +445,8 @@ const TOO_MANY=Symbol('more files than are searched'),PERHAPS=Symbol('the comman
 // What a folder holds, read once for all the rules of one pass.
 async function folderEntries($,folder,listed){
   if(!listed.has(folder)){
-    let entries=[];
-    try{entries=await $.fs.list(folder);}catch{ /* A file, or gone. */ }
+    let entries=null;
+    try{entries=await $.fs.list(folder);}catch{ /* A file, gone, or not readable now. */ }
     listed.set(folder,entries);
   }
   return listed.get(folder);
@@ -455,10 +462,58 @@ function reachesBelow(parts,folder){
   }
   return parts.length>names.length;
 }
+// Whether find's -name, or -iname, takes this name. Its patterns hold no set of letters or braces.
+function named(only,name){
+  if(!only?.name)return true;
+  const {pattern,fold:anyCase}=only.name;
+  return new RegExp('^'+pattern.replace(/[.+^$(){}|\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.')+'$',anyCase?'is':'s').test(name);
+}
+// A folder, and no link to one. Where nothing was looked up (guessed), nothing is known to be one.
+async function isFolder($,path){
+  try{const info=await $.fs.stat(path,{resolve:true});return info.kind==='dir' && !info.isLink && !info.guessed;}
+  catch{return false;} // A wildcard, or not there.
+}
+// What -type f leaves: a folder, and, unless find follows links (links), a link.
+async function leftByType($,path,links){
+  try{const info=await $.fs.stat(path,{resolve:true});return !info.guessed && (info.isLink?!links:info.kind==='dir');}
+  catch{return false;}
+}
+// Whether what stands at the path is sure to stay, whatever goes from inside it: Git puts files back
+// from the index into a folder, but files from a commit may take it away (replaces); find keeps one that
+// its conditions leave out.
+async function staysPut($,{target,gone:{discard,replaces,itself,only}}){
+  if(discard)return !replaces && !itself && await isFolder($,target);
+  const name=only?.root ?? target.slice(target.lastIndexOf('/')+1);
+  return Boolean(only?.below || !PATTERN.test(name) && !named(only,name) || only?.files && !only.more && (itself || await isFolder($,target)));
+}
+// Whether find -name takes all that a folder holds, and so, coming to it last, the folder too. PERHAPS
+// when a folder in it cannot be listed.
+async function emptied($,folder,only,listed){
+  const entries=await folderEntries($,folder,listed);
+  let all=entries?true:PERHAPS;
+  for(const entry of entries ?? []){
+    const goes=named(only,entry.name) && (entry.kind!=='dir' || entry.isLink || await emptied($,folder+'/'+entry.name,only,listed));
+    if(!goes)return false;
+    if(goes===PERHAPS)all=PERHAPS;
+  }
+  return all;
+}
+// The name a path has on the disk, where the rule may spell it in another case; null when the folder does not say.
+async function diskName($,path,listed){
+  const cut=path.lastIndexOf('/'),name=path.slice(cut+1),entries=await folderEntries($,path.slice(0,cut) || '/',listed) ?? [];
+  return entries.some(entry=>entry.name===name)?name:entries.find(entry=>fold(entry.name)===fold(name))?.name ?? null;
+}
+// Whether find -name passes over the path a rule spells out. It goes by the name on the disk.
+async function passedOver($,only,path,listed){
+  if(!only?.name)return false;
+  const name=await diskName($,path,listed);
+  return name===null?!named({name:{...only.name,fold:true}},path.slice(path.lastIndexOf('/')+1)):!named(only,name);
+}
 // A file below what is taken that this rule names, or null. A place the rule spells out is looked up;
 // for a name such as **/*.pem the folder is searched, up to SEARCH_LIMIT entries for each rule.
-// flat: the entries of one folder, all of them.
-async function takenFile($,{target,gone:{base,discard,routine,flat,itself,untracked,only}},rule,listed){
+// flat: the entries of one folder, all of them. whole: the rule names the folder itself, which stays, so
+// only this search can tell what the rule loses: nothing is passed over that the command can take.
+async function takenFile($,{target,gone:{base,discard,replaces,routine,flat,itself,untracked,only,sweep}},rule,listed,whole=false){
   if(itself)return null;
   if(!rule.target.startsWith('/') && base===null && !rule.target.startsWith('**'))return null;
   const parts=(rule.target.startsWith('/')?rule.target:(base ?? '')+'/'+rule.target).split('/'),wild=parts.findIndex(part=>part.includes('*'));
@@ -467,45 +522,82 @@ async function takenFile($,{target,gone:{base,discard,routine,flat,itself,untrac
   // Git touches only files it tracks and a rebuildable folder holds nothing of the person's own:
   // there only a place the rule spells out counts, and for Git not when it is told to go over everything.
   const everything=discard && (base===null || within(base,target));
-  if(!inside && (everything || !touches(target,head,true,true)) || (discard || routine) && !spelled)return null;
+  if(!inside && (everything || !touches(target,head,true,true)) || (discard || routine) && !spelled && !whole)return null;
   if(!inside && flat && (wild>=0 || head.split('/').length!==target.split('/').length))return null;
   // git clean leaves what Git tracks, so what a rule names may well stay.
   if(!inside && !await $.fs.exists(head))return null;
   if(!inside && untracked)return PERHAPS;
-  const named=name=>!only?.name || nameMatches(only.name.fold?only.name.pattern.toLowerCase():only.name.pattern,only.name.fold?name.toLowerCase():name);
-  if(wild<0)return inside || !named(head.slice(head.lastIndexOf('/')+1))?null:head;
-  if(!only?.name && (!inside || target===head) && parts.slice(wild).join('/')==='**')return parts.join('/');
+  // How many levels below the folder searched a path lies; -mindepth leaves what lies above its number.
+  const depth=path=>path.split('/').length-target.split('/').length,below=only?.below ?? 0;
+  const putsBack=discard && !replaces && !untracked;
+  // A folder spelled out below is not taken with -type f, nor one Git only puts files back into.
+  if(wild<0)return inside || depth(head)<below || await passedOver($,only,head,listed) || sweep && !await isFolder($,head) ||
+    only?.files && await leftByType($,head,only.links) || putsBack && await isFolder($,head)?null:head;
+  if(!only?.name && below<2 && (!inside || target===head || whole) && parts.slice(wild).join('/')==='**')return parts.join('/');
   const cut=target.lastIndexOf('/'),pattern=target.slice(cut+1),some=inside && PATTERN.test(pattern);
   const folders=[inside?some?target.slice(0,cut) || '/':target:head],first=folders[0];
   if(!reachesBelow(parts,first))return null;
-  let seen=0;
+  let seen=0,unlisted=false;
   for(const folder of folders){
-    for(const entry of await folderEntries($,folder,listed)){
+    const entries=await folderEntries($,folder,listed);
+    if(!entries && whole && await isFolder($,folder))unlisted=true;
+    for(const entry of entries ?? []){
       if(some && folder===first && !wildcardMatches(pattern,entry.name))continue;
       if(!flat && ++seen>SEARCH_LIMIT)return TOO_MANY;
       const path=(folder==='/'?'':folder)+'/'+entry.name;
-      if((!flat && !only || entry.kind!=='dir') && named(entry.name) && ruleApplies(rule,{action:'file.write',target:path,...(base===null?{}:{relativeTarget:path.slice(base.length+1)})}))return untracked?PERHAPS:path;
-      if(!flat && entry.kind==='dir' && !entry.isLink && entry.name!=='.git' && (!REGENERABLE.has(entry.name) || parts.slice(wild).join('/')==='**') && reachesBelow(parts,path))folders.push(path);
+      // Neither a folder Git puts files back into is written, nor what -type f leaves.
+      // What takes empty folders takes nothing else.
+      const left=sweep?entry.kind!=='dir' || entry.isLink:entry.kind==='dir'?flat || putsBack || only?.files:only?.files && !only.links && entry.isLink;
+      if(!left && depth(path)>=below && named(only,entry.name) && ruleApplies(rule,{action:'file.write',target:path,...(base===null?{}:{relativeTarget:path.slice(base.length+1)})})){
+        // A folder -name matches goes only when all in it does; other conditions do not tell.
+        const goes=entry.kind!=='dir' || !only?.name || only.unread || await emptied($,path,only,listed);
+        if(goes===PERHAPS)unlisted=true;
+        else if(goes)return untracked?PERHAPS:path;
+      }
+      // Git never touches .git.
+      if(!flat && entry.kind==='dir' && !entry.isLink && (entry.name!=='.git' || whole && !discard) && (!REGENERABLE.has(entry.name) || whole || parts.slice(wild).join('/')==='**') && reachesBelow(parts,path))folders.push(path);
     }
   }
-  return null;
+  return unlisted?PERHAPS:null;
 }
 // listed: the folders read so far in this pass. unsearched: what was too large to search to the end, with
-// the rule that may cover something in it.
-async function customWrites($,actions,settings,listed=new Map()){
+// the rule that may cover something in it. byWords: nothing can be looked up or asked, so what a command
+// names counts as written.
+async function customWrites($,actions,settings,listed=new Map(),byWords=false){
   const rules=(settings.rules ?? []).filter(rule=>rule.action==='file.write'),result=[],unsearched=[];
   for(const item of actions){
     if(!item.gone){result.push(item);continue;}
     if(!rules.length)continue;
-    const {gone,...own}=item,open=rules.filter(rule=>!ruleApplies(rule,own));
-    const found=[],unsure=[];
-    for(const rule of open){
-      const target=await takenFile($,item,rule,listed);
-      if(target===TOO_MANY || target===PERHAPS || target!==null && gone.only?.unread)unsure.push({...own,rule,...(target!==TOO_MANY && {filtered:true})});
+    // Folders taken once empty: asked about where the rest of the command takes something from them.
+    if(item.gone.sweep){
+      // By the folders before any wildcard.
+      const {gone:{only},...own}=item,fixed=path=>path.replace(/\/[^/]*[*?[].*$/,''),at=fixed(own.target);
+      const touched=other=>other.gone && !other.gone.sweep && !other.gone.discard && (within(fixed(other.target),at) || within(at,fixed(other.target)));
+      if(byWords || !actions.some(touched))continue;
+      for(const rule of rules)if(!only && ruleApplies(rule,own) || await takenFile($,item,rule,listed)!==null)unsearched.push({...own,rule,filtered:true});
+      continue;
+    }
+    const {gone,...own}=item,naming=rules.filter(rule=>ruleApplies(rule,own)),stays=!byWords && naming.length>0 && await staysPut($,item);
+    const {only}=gone,unread=!byWords && (only?.unread || only?.more);
+    // The folder is written for the rules that name it, unless it stays or that cannot be told. Where
+    // git clean may take it whole, or files go for certain and the folder perhaps, what lies in it
+    // still settles a rule about everything there.
+    const perhaps=(stays?gone.untracked:unread)?naming.filter(rule=>!((stays || only.more) && rule.target.endsWith('**'))):[];
+    const kept=stays || unread?[]:naming;
+    const found=[],unsure=perhaps.map(rule=>({...own,rule,filtered:true}));
+    // Judged by words no folder is searched, so -mindepth leaves nothing out.
+    const searched=byWords && only?.below?{...item,gone:{...gone,only:{...only,below:0}}}:item;
+    for(const rule of rules.filter(rule=>!kept.includes(rule) && !perhaps.includes(rule))){
+      const whole=(stays || only?.more) && naming.includes(rule);
+      let target=await takenFile($,searched,rule,listed,whole),sure=!only?.unread;
+      // Past the files that certainly go, what else may.
+      if(target===null && only?.more){target=await takenFile($,{...item,gone:{...gone,only:{unread:true,below:only.below}}},rule,listed,whole);sure=false;}
+      if(target===TOO_MANY || target===PERHAPS || target!==null && !sure)unsure.push({...own,rule,...(target!==TOO_MANY && {filtered:true})});
       else if(target!==null)found.push({action:'file.write',target,...(gone.base===null?{}:{relativeTarget:target.slice(gone.base.length+1) || '.'})});
     }
-    if(gone.checkout && (open.length===rules.length && !found.length && !unsure.length || !gone.checkout.path && await namesCommit($,gone.checkout.folder,gone.checkout.name)))continue;
-    result.push(own,...found);unsearched.push(...unsure);
+    if(gone.checkout && (!kept.length && !found.length && !unsure.length || !gone.checkout.path && await namesCommit($,gone.checkout.folder,gone.checkout.name)))continue;
+    if(!stays && !perhaps.length)result.push(own);
+    result.push(...found);unsearched.push(...unsure);
   }
   return {actions:result,unsearched};
 }
@@ -693,7 +785,7 @@ async function enforceDefault($,ctx,event,state,requestId){
 // or ask about is blocked, everything else goes on. ctx is the one this session last had here;
 // without one there is no telling which folder is the project.
 const NO_PROJECT={root:'/the-project',projectRoot:'/the-project'};
-const lexicalHost=root=>({session:{cwd:async()=>root},fs:{stat:async path=>({kind:'dir',isLink:false,realPath:path}),
+const lexicalHost=root=>({session:{cwd:async()=>root},fs:{stat:async path=>({kind:'dir',isLink:false,realPath:path,guessed:true}),
   exists:async()=>true,list:async()=>[],read:async()=>{throw new Error('No disk');}}});
 export async function fallbackTool(event,ctx=null){
   if(!['Bash','Write','Edit','MultiEdit','NotebookEdit'].includes(event.tool))return null;
@@ -702,7 +794,7 @@ export async function fallbackTool(event,ctx=null){
   let decision;
   try{
     const host=lexicalHost(place.root);
-    let {actions}=await customWrites(host,await defaultActions(host,place,event),settings);
+    let {actions}=await customWrites(host,await defaultActions(host,place,event),settings,new Map(),true);
     if(!ctx)actions=actions.flatMap(item=>item.action!=='file.external' || item.target==='*'?[item]:
       /\/plugins\/data\/agent-arbiter(?:\/|$)/i.test(item.target)?[{...item,action:'file.arbiter'}]:CLAUDE_REST.test(item.target)?[{...item,action:'file.protected'}]:[]);
     decision=matchRules(actions,settings,trustWaiver(place,settings));

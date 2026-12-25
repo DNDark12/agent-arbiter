@@ -522,25 +522,35 @@ function runsInput(words) {
   return true;
 }
 // What a shell is given to run: the place of the text of its -c, or of its script. What follows a script belongs to that script.
-// Which files below the folders find -delete takes: those of this name, or, where unread is set, not
-// all of them for a reason its words do not settle. null when it takes them all. Only what stands before
-// -delete limits it.
+// Which files below the folders find -delete takes: those of this name, only files (-type f), only
+// what lies that many levels down (below, from -mindepth), or, where unread is set, not all of them
+// for a reason its words do not settle. more: all the files, and perhaps something besides. null when
+// it takes everything. Only what stands before -delete limits it, except -mindepth, which holds for
+// the whole search wherever it stands.
 function findFilter(expression) {
-  let name = null, unread = false;
+  let name = null, files = false;
+  // The last -mindepth counts. What -exec or -fprintf is given may only look like one.
+  const depth = expression.some(word => /^-(?:exec|execdir|ok|okdir|fprintf)$/.test(word.value)) ? null : expression.findLast((_, at) => expression[at - 1]?.value === '-mindepth');
+  const known = !depth || depth.literal && /^\d+$/.test(depth.value), below = known && depth ? Number(depth.value) : 0;
+  let unread = !known;
+  const unsettled = () => ({ unread: true, ...(below && { below }) });
   for (let i = 0; i < expression.length; i++) {
     const { value, literal, glob } = expression[i], next = expression[i + 1];
     if (value === '-delete') {
       // Another branch behind it may delete by other conditions.
-      if ((name || unread) && expression.slice(i + 1).some(word => !word.literal || word.glob || /^(?:-delete|-o|-or|,)$/.test(word.value))) return { unread: true };
+      const rest = expression.slice(i + 1), unknown = word => !word.literal || word.glob;
+      if ((name || unread) && rest.some(word => unknown(word) || /^(?:-delete|-o|-or|,)$/.test(word.value))) return unsettled();
+      if (files && rest.some(word => unknown(word) || word.value === '-delete')) return { files, more: true, ...(below && { below }) };
       break;
     }
     if (/^-(?:print0?|ls|depth|d|a|and|follow|x?dev|mount|noleaf)$/.test(value)) continue;
-    if (value === '-mindepth' || value === '-type' && next?.value === 'f') i++;
+    if (value === '-mindepth') i++;
+    else if (value === '-type' && next?.value === 'f') { files = true; i++; }
     else if (/^-i?name$/.test(value) && name === null && next?.literal && !/[[\\{]/.test(next.value)) { name = { pattern: next.value, fold: value === '-iname' }; i++; }
-    else if (/^-(?:i?name|o|or|not|prune|exec|execdir|ok|okdir)$|^[!(),]$/.test(value) || !literal || glob) return { unread: true };
+    else if (/^-(?:i?name|o|or|not|prune|exec|execdir|ok|okdir)$|^[!(),]$/.test(value) || !literal || glob) return unsettled();
     else { unread = true; if (/^-(?:maxdepth|type|size|user|group|perm|newer\w*|[acm](?:time|min)|i?path|i?wholename|i?regex)$/.test(value)) i++; }
   }
-  return name || unread ? { ...(name && { name }), ...(unread && { unread }) } : null;
+  return name || unread || files || below ? { ...(name && { name }), ...(files && { files }), ...(below && { below }), ...(unread && { unread }) } : null;
 }
 function shellCode(name, args) {
   // "$RUN" is one word whatever it holds, so it is the script, unless an option with code comes after it.
@@ -1193,6 +1203,11 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     return found;
   };
   const remove = (word, base) => add('fs.remove', word, true, base);
+  // rmdir, and find -empty -delete, take a folder only once it is empty. For the person's own rules the
+  // gate notes where, as what else the command removes may empty it.
+  const sweep = (word, base, below = 0) => {
+    for (const { target: place } of locate(word, base)) if (place !== '*') result.optional.push({ action: 'dir.sweep', target: place, ...(below && { below }) });
+  };
   // A copy, move or link. into: the names the sources get inside the destination.
   // tree: a folder may arrive whole. from: what a move takes away. moved: the only
   // copy of something now lies there, so removing that place is no longer routine.
@@ -1368,7 +1383,11 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
         const plain = operands(rest, ['-b', '-B', '--orphan']);
         // git checkout HEAD src: a commit, then the paths to take from it.
         if (dash < 0 && !moves && plain.length > 1) after.push(...plain.slice(1));
+        // Paths taken from a commit may remove a folder; those from the index are only put back.
+        const written = result.actions.length;
+        const replaces = dash < 0 ? !moves && plain.length > 1 : operands(rest.slice(0, dash), ['-b', '-B', '--orphan']).length > 0;
         for (const word of after) add('git.discard', word, true, childDirectory);
+        if (replaces) for (const item of result.actions.slice(written)) item.replaces = true;
         // A branch, or a path to put back: the words do not tell. For the person's own rules the gate
         // looks it up. With --ours or --theirs each word is a path.
         const sides = moves && !flags.some(flag => /^-(?:[^-]*[bBtd]|-orphan|-track|-detach)/.test(flag));
@@ -1381,10 +1400,16 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
         }
         if (!after.length && (flags.some(flag => flag === '--force' || /^-[^-bB]*f/.test(flag)) ||
             (plain.length === 1 && plain[0].value === '.'))) {
-          add('git.discard', plain.find(word => word.value === '.') ?? literalWord('.'), true, childDirectory);
+          const dot = plain.find(word => word.value === '.');
+          add('git.discard', dot ?? literalWord('.'), true, childDirectory);
+          // Forced without a path it goes to a commit, which may not have a folder.
+          if (!dot) result.actions.at(-1).replaces = true;
         }
       }
-      if (subcommand === 'switch' && flags.some(flag => ['--force', '--discard-changes'].includes(flag) || /^-[^-cC]*f/.test(flag))) add('git.discard', literalWord('.'), true, childDirectory);
+      if (subcommand === 'switch' && flags.some(flag => ['--force', '--discard-changes'].includes(flag) || /^-[^-cC]*f/.test(flag))) {
+        add('git.discard', literalWord('.'), true, childDirectory);
+        result.actions.at(-1).replaces = true;
+      }
       if (subcommand === 'rm' && !flags.some(flag => ['--cached', '--dry-run'].includes(flag) || /^-[^-]*n/.test(flag))) {
         const recursive = flags.some(flag => /^-[^-]*r/.test(flag));
         for (const word of operands(rest, ['--pathspec-from-file'])) add(recursive ? 'fs.remove' : 'file.write', word, true, childDirectory);
@@ -1395,9 +1420,11 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       }
       if (subcommand === 'restore' && (!flags.some(flag => ['--staged', '-S'].includes(flag)) ||
           flags.some(flag => ['--worktree', '-W'].includes(flag)))) {
-        const paths = operands(rest, ['-s', '--source']);
+        const paths = operands(rest, ['-s', '--source']), written = result.actions.length;
         if (!paths.length) add('git.discard');
         for (const word of paths) add('git.discard', word, true, childDirectory);
+        // --source, or --staged which takes from HEAD, may remove a folder.
+        if (flags.some(flag => /^(?:--(?:so|st)|-[^-]*[sS])/.test(flag))) for (const item of result.actions.slice(written)) item.replaces = true;
       }
       if (subcommand === 'branch' && (flags.some(flag => /^-[^-]*D/.test(flag)) ||
           flags.some(flag => flag === '--delete' || /^-[^-u]*d/.test(flag)) && flags.some(flag => flag === '--force' || /^-[^-u]*f/.test(flag)))) {
@@ -1419,6 +1446,14 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       if (!recursive) for (const item of result.actions.slice(written)) if (/[*?[]/.test(item.target) && item.target !== '*') item.removes = true;
       return;
     }
+    if (name === 'rmdir') {
+      const parents = args.some(word => /^(?:--parents|-[^-]*p)/.test(word.value));
+      for (const word of operands(args)) {
+        // What find or xargs hands on is some folder below where it looks.
+        const value = word.found ? word.value.replace(/\/[^/]*$/, '') : word.value.includes('{}') ? '.' : parents && !isAbsolute(word.value) ? word.value.replace(/^((?:\.\/)*[^/]+).*/, '$1') : null;
+        sweep(value === null ? word : literalWord(value), childDirectory);
+      }
+    }
     if (name === 'find') {
       let i = 0;
       while (['-H', '-L', '-P'].includes(args[i]?.value)) i++;
@@ -1428,12 +1463,16 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       // Only this simple conjunction proves the emptiness check precedes deletion.
       const emptyOnly = expression.every(word => word.literal) &&
         expression.map(word => word.value).join(' ') === '-type d -empty -delete';
-      if (expression.some(word => word.value === '-delete') && !emptyOnly) {
+      if (emptyOnly) for (const word of roots.length ? roots : [literalWord('.')]) sweep(word, childDirectory, /(?:^|\/)\.\.?\/*$/.test(word.value) ? 1 : 0);
+      else if (expression.some(word => word.value === '-delete')) {
         const follows = args.slice(0, i).some(word => ['-H', '-L'].includes(word.value)) || expression.some(word => word.value === '-follow');
-        const written = result.actions.length, only = findFilter(expression);
-        if (!roots.length) remove(literalWord('.'), childDirectory);
-        for (const word of roots) remove(follows && !enters(word) ? { ...word, value: word.value + '/' } : word, childDirectory);
-        if (only) for (const item of result.actions.slice(written)) item.only = only;
+        const only = findFilter(expression);
+        for (const word of roots.length ? roots : [literalWord('.')]) {
+          remove(follows && roots.length && !enters(word) ? { ...word, value: word.value + '/' } : word, childDirectory);
+          // find removes no root written as . or .., whatever it takes from inside it.
+          const limits = { ...only, ...(follows && only?.files && { links: true }), ...(/(?:^|\/)\.\.?\/*$/.test(word.value) && { below: only?.below || 1 }) };
+          if (Object.keys(limits).length) result.actions.at(-1).only = limits;
+        }
       }
       for (let k = 0; k < expression.length; k++) {
         if (!['-exec', '-execdir', '-ok', '-okdir'].includes(expression[k].value)) continue;

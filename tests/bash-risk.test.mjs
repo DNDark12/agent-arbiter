@@ -292,6 +292,23 @@ test('container option groups preserve a bind mount and find applies predicates 
   assert.deepEqual(actions('find scratch -type d -empty -delete'),[]);
 });
 
+test('find -delete says which of what it searches it leaves in place',()=>{
+  const only=expression=>actions(`find reports ${expression}`)[0].only;
+  assert.deepEqual(only('-type f -delete'),{files:true});
+  assert.deepEqual(only('-mindepth 1 -delete'),{below:1});
+  assert.deepEqual(only('-delete -mindepth 1'),{below:1},'-mindepth holds wherever it stands');
+  assert.deepEqual(only('-delete -fprintf -mindepth 9'),undefined,'a file and a format, no condition');
+  assert.deepEqual(only('-type f -mtime +7 -delete'),{files:true,unread:true});
+  assert.deepEqual(only('-mindepth 1 -name a -o -name b -delete'),{below:1,unread:true});
+  assert.deepEqual(only('-type f -o -delete'),{unread:true});
+  assert.deepEqual(only('-mindepth 1 -delete -mindepth 0'),undefined);
+  assert.deepEqual(only('-type f -delete -o -delete'),{files:true,more:true});
+  assert.deepEqual(only("-type f -delete -o -name '*.x' -print"),{files:true});
+  assert.deepEqual(only('-mindepth 02 -delete'),{below:2});
+  assert.deepEqual(only('-mindepth "$1" -delete'),{unread:true});
+  for(const command of ['find . -delete','find -delete','find reports/sub/.. -delete'])assert.deepEqual(actions(command)[0].only,{below:1},command);
+});
+
 test('cd and git -C resolve later literal file writes against their directory', () => {
   assert.deepEqual(actions('cd /tmp && touch file; cd ../project && rm -rf cache'), [
     action('file.write', '/tmp/file'), action('fs.remove', '/project/cache')]);
@@ -532,8 +549,8 @@ test('files written through an option are followed; output, lists and trial runs
 });
 
 test('git and SQL in their other spellings', () => {
-  assert.deepEqual(actions('git checkout HEAD .'), [action('git.discard', '/project')]);
-  assert.deepEqual(actions('git checkout origin/main src/a.js b'), [action('git.discard', '/project/src/a.js'), action('git.discard', '/project/b')]);
+  assert.deepEqual(actions('git checkout HEAD .'), [{ ...action('git.discard', '/project'), replaces: true }]);
+  assert.deepEqual(actions('git checkout origin/main src/a.js b'), ['src/a.js', 'b'].map(path => ({ ...action('git.discard', '/project/' + path), replaces: true })));
   each('git.discard', ['git switch -f main', 'git switch --force main', 'git switch --discard-changes main', 'git checkout -qf main', 'git branch -d -f old', 'git branch -df old', 'git branch --delete -f old']);
   assert.deepEqual(actions('git rm -rf src'), [action('fs.remove', '/project/src')]);
   assert.deepEqual(actions('git rm .claude/settings.json'), [action('file.write', '/project/.claude/settings.json')]);
@@ -643,4 +660,14 @@ test('only options before a script belong to the interpreter or shell', () => {
 test('a long printf keeps its last values', () => {
   const command = "printf '%s\\n' " + 'ls '.repeat(9000) + "'git reset --hard' | bash";
   assert.ok(actions(command).some(item => item.action === 'git.reset-hard'));
+});
+
+test('where only empty folders are taken is noted for the person’s own rules',()=>{
+  const sweeps=command=>full(command).optional.filter(item=>item.action==='dir.sweep').map(item=>item.target+(item.below?' below':''));
+  assert.deepEqual(sweeps('rmdir a b/c'),['/project/a','/project/b/c']);
+  assert.deepEqual(sweeps('rmdir -p a/b/c; rmdir --parents ./d/e'),['/project/a','/project/d']);
+  assert.deepEqual(sweeps('find a b -type d -empty -delete'),['/project/a','/project/b']);
+  assert.deepEqual(sweeps('find . -type d -empty -delete'),['/project below']);
+  for(const command of ['find a -type d -exec rmdir {} +','find a -depth -exec rmdir {} \\;'])assert.deepEqual(sweeps(command),['/project/a'],command);
+  assert.deepEqual(sweeps('find a -type d | xargs rmdir'),['/project']);
 });

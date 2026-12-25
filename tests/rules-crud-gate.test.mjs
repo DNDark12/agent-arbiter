@@ -5,6 +5,10 @@ import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings,updateUserRule,loadProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {enforceTool,fallbackTool} from '../plugins/agent-arbiter/hooks/gate.js';
 import {disciplineState} from '../plugins/agent-arbiter/hooks/discipline.js';
+import {mkdir,mkdtemp,rm,symlink} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 test('editing a custom rule invalidates its earlier session consent',async t=>{
  const w=await world(t);w.$.plugin.root=w.root+'/extension';w.$.session.id=async()=>w.root;await w.command('mode enforce');const ctx=await observationContext(w.$);
  const rule={id:'user:edit',action:'file.write',target:'src/**',effect:'ask'};
@@ -16,8 +20,12 @@ test('editing a custom rule invalidates its earlier session consent',async t=>{
  assert.equal(await enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/private/key'},{},'three'),null);assert.equal(asks,2);
 });
 
-const custom=async(t,rules,files=['secrets/key','secrets/deep/a.pem','src/a.js','certs/x/b.pem','vault/key'])=>{
- const w=await world(t);w.$.plugin.root=w.root+'/extension';w.$.session.id=async()=>w.root;await w.command('mode enforce');const ctx=await observationContext(w.$);
+// apart: Claude's settings folder and the plugin lie outside the project, so what takes the whole
+// project is judged by the person's rule and not as taking Arbiter's data.
+const custom=async(t,rules,files=['secrets/key','secrets/deep/a.pem','src/a.js','certs/x/b.pem','vault/key'],apart=false)=>{
+ const w=await world(t);w.$.plugin.root=w.root+'/extension';w.$.session.id=async()=>w.root;
+ if(apart){const config=await mkdtemp(join(tmpdir(),'config-'));t.after(()=>rm(config,{recursive:true,force:true}));w.$.plugin.root=config+'/extension';w.$.env.get=async name=>name==='CLAUDE_CONFIG_DIR'?config:undefined;}
+ await w.command('mode enforce');const ctx=await observationContext(w.$);
  for(const name of files)await w.$.fs.write(w.root+'/'+name,'x');
  const all={disabledRules:['fs.remove','git.discard','file.external','file.protected']};
  await saveProjectSettings(w.$,ctx,{...all,rules});let asks=0;w.$.ui.ask=async(_question,options)=>{asks++;return options[0]};
@@ -150,7 +158,6 @@ test('without a rule of one’s own git checkout looks nothing up',async t=>{
  assert.equal(await run('git checkout secrets/key'),null);assert.equal(asked(),0);
 });
 test('a link that is removed or moved goes by itself; through a link its target is judged',async t=>{
- const {symlink}=await import('node:fs/promises');
  const {w,ctx,run}=await custom(t,[{id:'user:secret',action:'file.write',target:'secrets/**',effect:'deny'},{id:'user:pem',action:'file.write',target:'**/*.pem',effect:'deny'},{id:'user:own',action:'file.write',target:'named',effect:'deny'}]);
  for(const [target,name] of [['secrets','link'],['secrets','named'],['secrets/deep/a.pem','flink'],['src','in']])await symlink(w.root+'/'+target,w.root+'/'+name);
  await symlink(w.root+'/secrets',w.root+'/src/inner');
@@ -175,4 +182,151 @@ test('an unrelated rule added or removed while the question is open does not ref
  // A rule that blocks and was not in the question, on a folder too large to search.
  assert.match(await during([],(_w,save)=>save([rule('pem','**/*.pem')]),'rm -r vendor',w=>{large(w,'vendor');}),/rule or mode changed/);
  assert.equal(await during([],(_w,save)=>save([docs]),'rm -r vendor',w=>{large(w,'vendor');}),null);
+});
+const rule=(target,effect='deny')=>({id:'user:r',action:'file.write',target,effect});
+// One command for one rule, by the main agent and by a subagent: allowed, denied or asked.
+const verdicts=async(t,target,expected,files=['reports/a.tmp','reports/b.txt','reports/sub/c.tmp','other/x.tmp'],prepare)=>{
+ for(const effect of ['deny','jail'])for(const agentId of [undefined,'dev']){
+  const {w,ctx}=await custom(t,[rule(target,effect)],files,true);await prepare?.(w);let asks=0;
+  w.$.ui.ask=async(_question,options)=>{asks++;return options[0];};
+  for(const [command,want] of expected){
+   // A lock would stop whatever comes next, so each call that may be charged has its own world.
+   const before=asks,found=(await enforceTool(w.$,ctx,{tool:'Bash',command,agentId},{},'req'))?.deny ?? null;
+   const got=found?'deny':asks>before?'ask':'allow';
+   assert.equal(got,want,`${target} ${effect} ${agentId ?? 'main'}: ${command} ${found ?? ''}`);
+   if(got!=='deny')assert.equal(await sanctions(w,ctx),0,command);
+  }
+ }
+};
+// Denials come last: after one the agent may be locked.
+const table=(allow,ask=[],deny=[])=>[...allow.map(command=>[command,'allow']),...ask.map(command=>[command,'ask']),...deny.map(command=>[command,'deny'])];
+const each=async(t,target,{allow=[],ask=[],deny=[]},files,prepare)=>{
+ if(allow.length || ask.length)await verdicts(t,target,table(allow,ask),files,prepare);
+ for(const command of deny)await verdicts(t,target,table([],[],[command]),files,prepare);
+};
+test('what cannot take a folder itself is no write of it: find -delete',async t=>{
+ await each(t,'reports',{
+  allow:["find reports -type f -name '*.tmp' -delete","find reports -name '*.tmp' -delete","find reports -iname '*.TMP' -delete",'find reports -type f -delete','find reports -mindepth 1 -delete','find reports -delete -type f -mindepth 1',
+   'find reports -type f -mtime +7 -delete','find reports -mindepth 1 -maxdepth 1 -delete',"find reports/ -type f -delete","find other reports -type f -name '*.tmp' -delete",'find reports -mindepth 1 -name a -o -name b -delete'],
+  ask:['find reports -mtime +7 -delete','find reports -maxdepth 1 -delete','find reports -type d -delete','find reports -type f -o -type d -delete','find reports -type f -delete -o -delete','find reports -mindepth 1 -mindepth 0 -mtime 1 -delete','find reports -empty -delete'],
+  deny:['find reports -delete',"find reports -name 'rep*' -delete","find reports -iname 'REPORTS' -delete",'find reports -mindepth 0 -delete','find reports -delete -type f','find . -delete','rm -r reports','mv reports old','git mv reports old','find reports other -delete']});
+});
+test('a folder spelled out below the one searched stays with -type f, a file there does not',async t=>{
+ await each(t,'reports/sub',{allow:['find reports -type f -delete',"find reports -type f -name 'sub' -delete",'find reports -type f -mtime 1 -delete','git checkout -- reports','git restore reports/sub','git checkout -- .'],
+  deny:['find reports -delete','find reports -mindepth 1 -delete',"find reports -name sub -delete",'rm -r reports','mv reports/sub x']});
+ await each(t,'reports/sub/c.tmp',{allow:["find reports -type f -name '*.txt' -delete"],deny:['find reports -type f -delete','git checkout -- reports']});
+ await each(t,'reports/a.tmp',{allow:["find reports/a.tmp -name '*.txt' -delete",'find reports/a.tmp -mindepth 1 -delete'],deny:['find reports/a.tmp -type f -delete',"find reports -type f -name '*.tmp' -delete",'git checkout -- reports/a.tmp','git restore reports']});
+});
+test('Git putting files back into a folder does not write the folder; git clean may remove it',async t=>{
+ const repo=w=>w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');
+ await each(t,'reports',{allow:['git checkout -- reports','git restore reports','git checkout reports','git checkout -- .','git restore reports/sub'],
+  ask:['git clean -fd reports'],deny:['git mv reports x']},undefined,repo);
+ await each(t,'reports/a.tmp',{deny:['git checkout -- reports','git checkout reports','git restore reports']},undefined,repo);
+ await each(t,'notes',{deny:['git checkout -- notes','git restore notes','git clean -fd notes']},['notes'],repo);
+});
+test('rules with patterns are judged by the files really taken',async t=>{
+ const tmp="find reports -type f -name '*.tmp' -delete";
+ await each(t,'rep*',{allow:[tmp,'find reports -type f -delete','git checkout -- reports'],ask:['find reports -mtime 1 -delete','git clean -fd reports'],deny:['find reports -delete','rm -r reports']});
+ for(const target of ['reports/**','reports/*.tmp'])await each(t,target,{allow:["find reports -type f -name '*.md' -delete"],deny:[tmp,'find reports -type f -delete','git checkout -- reports','find reports -delete']});
+ await each(t,'**',{allow:["find reports -type f -name '*.md' -delete"],deny:[tmp,'find reports -type f -delete','git checkout -- reports','git checkout -- .','git restore reports','git clean -fd reports','find . -type f -delete']});
+ await each(t,'**/*.tmp',{allow:["find reports -type f -name '*.txt' -delete"],deny:[tmp,'find reports -mindepth 1 -delete']});
+ await each(t,'*.tmp',{allow:[tmp,'find reports -type f -delete'],deny:["find . -type f -name '*.tmp' -delete"]},['reports/a.tmp','top.tmp']);
+});
+test('a link that is searched keeps the rules about links and their targets',async t=>{
+ const link=w=>symlink(w.root+'/reports',w.root+'/link');
+ await each(t,'link',{allow:['find link -type f -delete',"find link -name '*.tmp' -delete",'find link/ -type f -delete'],deny:['find link -delete']},undefined,link);
+ await each(t,'reports',{allow:['find link -delete','find link/ -type f -delete','find -L link -type f -delete'],deny:['find link/ -delete','find -L link -delete']},undefined,link);
+});
+test('judged by words alone, nothing a command names is left out',async t=>{
+ for(const [target,command] of [['reports','find reports -type f -delete'],['reports','find reports -mtime 1 -delete'],['reports/a.tmp','find reports/a.tmp -type f -delete'],['**',"find reports -name '*.tmp' -delete"],['reports','git checkout -- reports']]){
+  const {w,ctx}=await custom(t,[rule(target)]),preferences=await loadProjectSettings(w.$,ctx);
+  assert.match((await fallbackTool({tool:'Bash',command},{...ctx,preferences}))?.deny ?? '',/could not be checked/,command);
+ }
+});
+test('the folder searched keeps the name find was given for it, not the one it resolves to',async t=>{
+ const inside=w=>{w.$.session.cwd=async()=>w.root+'/reports';};
+ await each(t,'reports',{allow:["find . -name 'rep*' -delete","find . -name '.*' -delete",'find . -delete','find -delete','find . -type f -delete','find . -mtime +7 -delete']},undefined,inside);
+ await each(t,'reports',{allow:["find reports/. -name 'rep*' -delete","find reports/sub/.. -name 'rep*' -delete",'find reports/. -delete',"find link/ -name 'rep*' -delete","find -L link -name 'rep*' -delete","find reports -name 'REPORT*' -delete","find reports -name 'R*' -delete"],
+  deny:["find reports/ -name 'rep*' -delete","find reports -iname 'R*' -delete"]},undefined,w=>symlink(w.root+'/reports',w.root+'/link'));
+ await each(t,'reports/report.md',{allow:["find reports -name 'REPORT*' -delete"],deny:["find reports -name 'report*' -delete","cd reports && find . -name 'rep*' -delete"]},['reports/report.md']);
+});
+test('-mindepth keeps what lies above it, below a wildcard root too',async t=>{
+ await each(t,'reports',{allow:['find rep* -mindepth 1 -delete'],deny:['find rep* -delete']});
+ await each(t,'reports/sub',{allow:['find reports -mindepth 2 -delete','find rep* -mindepth 2 -delete'],deny:['find reports -mindepth 1 -delete','find rep* -mindepth 1 -delete']});
+ await each(t,'reports/a.tmp',{allow:["find reports -mindepth 2 -name '*.tmp' -delete"],ask:['find reports -mindepth "$1" -delete'],deny:['find reports -mindepth 1 -delete']});
+ await each(t,'reports/sub/c.tmp',{deny:['find reports -mindepth 2 -delete']});
+ await each(t,'**/*.tmp',{allow:['find reports -mindepth 3 -delete'],deny:['find reports -mindepth 2 -delete']});
+});
+test('-type f takes no link, unless find follows links',async t=>{
+ const links=async w=>{await symlink(w.root+'/other',w.root+'/reports/cur');await symlink(w.root+'/other/x.tmp',w.root+'/reports/cur.tmp');};
+ for(const target of ['reports/cur','reports/cur.tmp'])await each(t,target,{allow:['find reports -type f -delete'],deny:['find reports -delete','find -L reports -type f -delete']},undefined,links);
+ await each(t,'reports/*.tmp',{allow:["find reports -type f -name 'cur*' -delete"],deny:["find reports -name 'cur*' -delete"]},['reports/b.txt','other/x.tmp'],links);
+});
+test('a branch after the first -delete leaves what that one certainly takes denied',async t=>{
+ const empty='find reports -type f -delete -o -type d -empty -delete';
+ for(const target of ['reports/a.tmp','reports/**','**'])await each(t,target,{deny:[empty]});
+ await each(t,'reports/a.tmp',{deny:["find reports -type f -delete -o -name '*.x' -print"]});
+ await each(t,'reports',{allow:["find reports -type f -delete -o -name '*.x' -print"],ask:[empty]});
+ await each(t,'reports/sub',{ask:[empty]});
+ const {w,ctx}=await custom(t,[rule('reports/a.tmp')]),preferences=await loadProjectSettings(w.$,ctx);
+ assert.match((await fallbackTool({tool:'Bash',command:empty},{...ctx,preferences}))?.deny ?? '',/could not be checked/);
+});
+test('a rule that names the folder left in place is still searched for in all of it',async t=>{
+ for(const [target,command,file] of [['**/*','find reports -type f -delete','reports/build/o.bin'],['reports/**/*','find reports/x -type f -delete','reports/x/dist/o.bin'],
+  ['**/*',"find reports -name '*.bin' -delete",'reports/build/o.bin'],['**','find reports -type f -delete','reports/.git/config']])await each(t,target,{deny:[command]},[file]);
+ const repo=w=>execFileSync('git',['init','-q',w.root]);
+ await each(t,'**/*secret*',{deny:['git checkout -- secrets','git restore secrets','git checkout HEAD secrets']},['secrets/secret.key'],repo);
+ await each(t,'**/*.tmp',{deny:['git restore reports/data.tmp']},['reports/data.tmp/x.tmp'],repo);
+ await each(t,'**/sec*',{allow:['git restore secrets']},['secrets/key'],repo);
+ await each(t,'reports/*',{allow:['git restore reports']},['reports/sub/c.tmp'],repo);
+});
+test('a folder that cannot be listed settles nothing',async t=>{
+ const broken=w=>{w.$.fs.list=async()=>{throw new Error('EIO');};};
+ await each(t,'**/*',{ask:['find reports -type f -delete','git restore reports']},undefined,broken);
+ await each(t,'**',{deny:['find reports -type f -delete']},undefined,broken);
+ await each(t,'reports/**',{deny:['find reports/sub -type f -delete']},undefined,broken);
+});
+test('Git taking files from a commit, or from HEAD by --staged, may remove the folder, so it is written',async t=>{
+ const repo=w=>w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');
+ for(const target of ['reports','rep*','reports/sub'])await each(t,target,{deny:['git restore -SW reports','git restore --staged --worktree reports','git restore -s HEAD reports','git restore --source=main -- reports',
+  'git checkout HEAD -- reports','git checkout --no-overlay main -- reports','git checkout main reports']},undefined,repo);
+ await each(t,'reports',{allow:['git checkout -- reports','git restore --worktree reports','git checkout -q -- reports']},undefined,repo);
+});
+test('a folder that find can take is searched for by a rule that named the folder left in place',async t=>{
+ const empty=w=>Promise.all(['reports/old','reports/x/old'].map(name=>mkdir(join(w.root,name),{recursive:true})));
+ await each(t,'*',{ask:['find . ! -name keep -delete','find . -mindepth 1 ! -name keep -delete',"find . -not -path './docs*' -delete"]},['src/a.js','docs/keep']);
+ for(const target of ['**','**/*'])await each(t,target,{deny:['find reports -name old -delete']},['reports/a.txt'],empty);
+ await each(t,'**/*',{allow:['find reports -type f -name old -delete']},['reports/a.txt'],empty);
+ await each(t,'**/sub',{allow:['find reports -name sub -delete']},['reports/sub/a.txt']);
+ await each(t,'**/sub',{deny:["find reports -name '*' -delete"]},['reports/sub/a.txt']);
+});
+test('judged by words alone, -mindepth leaves no rule about a whole folder out',async t=>{
+ for(const [target,command] of [['reports/**','find reports -mindepth 2 -delete'],['reports/x/**','find reports -mindepth 2 -type f -delete']]){
+  const {w,ctx}=await custom(t,[rule(target)],['reports/x/a.txt']),preferences=await loadProjectSettings(w.$,ctx);
+  assert.match((await fallbackTool({tool:'Bash',command},{...ctx,preferences}))?.deny ?? '',/blocked|could not/,command);
+ }
+});
+test('a command that also removes empty folders may take the folder its other parts left',async t=>{
+ const files='find reports -type f -delete';
+ await each(t,'reports',{allow:['rmdir reports','find reports -type d -empty -delete','find other -type f -delete && rmdir reports',`${files} && rmdir other`,`${files} && find reports -mindepth 1 -type d -empty -delete`],
+  ask:[`${files} && find reports -type d -empty -delete`,`${files}; find reports -type d -empty -delete`,'find reports -mindepth 1 -delete && rmdir reports','cd reports && find . -delete; cd .. && rmdir reports',
+   `${files} && find reports -depth -type d -exec rmdir {} \\;`,`${files} && find reports -type d -empty -exec rmdir {} +`,`${files} && rmdir -p reports/sub`,'find reports/. -delete; rmdir rep*',`${files} && find reports -type d | xargs rmdir`]});
+ for(const target of ['rep*','reports/sub'])await each(t,target,{allow:[`${files} && rmdir other`],ask:[`${files} && find reports -type d -empty -delete`]});
+ await each(t,'reports/sub',{ask:[`${files} && rmdir reports/sub`]});
+ await each(t,'dist',{allow:['find dist -type f -delete'],ask:['find dist -type f -delete && find dist -type d -empty -delete']},['dist/a.js','dist/x/b.js']);
+});
+test('a forced change of branch may remove a folder, so it is written',async t=>{
+ const repo=w=>w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');
+ await each(t,'*',{allow:['git checkout .','git checkout -f .','git checkout -- .'],deny:['git switch -f main','git checkout -f main','git switch --discard-changes main','git checkout -f']},['reports/a.txt'],repo);
+});
+test('a folder that -name matches and that cannot be listed is asked about',async t=>{
+ const broken=w=>{const list=w.$.fs.list;w.$.fs.list=async path=>{if(path.endsWith('/sub'))throw new Error('EIO');return list(path);};};
+ await each(t,'**/sub',{ask:['find reports -name sub -delete']},['reports/sub/b.txt'],broken);
+});
+test('a rule that spells a name in another case is judged by the name on the disk',async t=>{
+ const {w}=await custom(t,[],['reports/Secret.key']);
+ if(!await w.$.fs.exists(w.root+'/reports/secret.key'))return t.skip('a disk that tells cases apart');
+ await each(t,'reports/secret.key',{allow:["find reports -name 'secret*' -delete"],deny:["find reports -name 'Secret*' -delete","find reports -type f -name 'Secret.key' -delete"]},['reports/Secret.key']);
+ const other=await custom(t,[rule('reports/secret.key')],['reports/Secret.key']),preferences=await loadProjectSettings(other.w.$,other.ctx);
+ assert.match((await fallbackTool({tool:'Bash',command:"find reports -name 'Secret*' -delete"},{...other.ctx,preferences}))?.deny ?? '',/could not be checked/);
 });

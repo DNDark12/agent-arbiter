@@ -5,9 +5,9 @@ import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit } from '../plugins/agent-arbiter/hooks/events.js';
 import { autoApproveRules, classifyReview, classifyWaiting, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, publishRuleSelections, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
-import { pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
+import { lostRecords, pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
 import { withProjectLock, updateProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
 import { register } from '../plugins/agent-arbiter/hooks/register.js';
 import { decideFinding, reduceReviews } from '../plugins/agent-arbiter/hooks/judge.js';
@@ -462,7 +462,7 @@ test('purge removes exact managed memory and Global guidance while preserving re
 });
 
 // Saves rules in batches on a disk in memory, around the files the person has, and deletes the data.
-async function aroundPurge({files={},batches=1,all=true,edit=async()=>{},forget=false}){
+async function aroundPurge({files={},batches=1,all=true,edit=async()=>{},forget=false,stray=false}){
  const disk=memoryDisk(Date.now),config='/home/c',$=memoryHost({root:'/work/p',config,disk}),memory=config+'/projects/x/memory',saved=memoryDisk(Date.now);
  disk.mkdir('/work/p');disk.mkdir(memory);const ctx=await observationContext($);await rememberRuleMemory($,ctx,memory);
  const paths={claude:config+'/CLAUDE.md',global:config+'/ARBITER.md',index:memory+'/MEMORY.md',project:memory+'/ARBITER.md'};
@@ -475,8 +475,8 @@ async function aroundPurge({files={},batches=1,all=true,edit=async()=>{},forget=
  const texts=()=>Object.fromEntries(Object.entries(paths).flatMap(([name,path])=>disk.files.has(path)?[[name,disk.files.get(path).text]]:[]));
  await edit({disk,paths,$,ctx,texts});const purged=await purgeData($,ctx,all);assert.equal(purged.deleted,true);
  const other=[...disk.files.keys()].filter(path=>!path.includes('/plugins/data/') && !Object.values(paths).includes(path));
- assert.deepEqual(other,[],'nothing is left beside the files');
- return {texts:texts(),said:purged.text};
+ if(!stray)assert.deepEqual(other,[],'nothing is left beside the files');
+ return {texts:texts(),said:purged.text,stray:Object.fromEntries(other.map(path=>[path,disk.files.get(path).text]))};
 }
 
 test('deleting all data gives every file back as it was before Arbiter wrote in it, byte for byte',async()=>{
@@ -573,13 +573,187 @@ test('a file saved in an editor just as it is deleted is put back',async()=>{
  const {texts,said}=await aroundPurge({edit:async({disk,paths,$})=>{
   const run=$.process.run;$.process.run=async args=>{if(args[0]==='/bin/mv' && args[2]===paths.project)disk.put(paths.project,own);return run(args);};
  }});
- assert.equal(texts.project,own);assert.ok(said.includes('memory/ARBITER.md'),said);
+ // Read once more, nothing of Arbiter's is in it: the job is done.
+ assert.equal(texts.project,own);assert.ok(!said.includes('memory/ARBITER.md'),said);
+});
+
+const ruleOf=(scope,m,n=0)=>`- Report result number ${n} of kind ${m} for the ${scope} separately.`,INDEX='- [Agent Arbiter project rules](ARBITER.md)';
+const saveAgain=(scope,m,more={})=>({$,ctx})=>publishRuleSelections($,ctx,[{id:`rule-${scope}-0-${m}`,scope,role:'other',text:ruleOf(scope,m).slice(2),...more}],async()=>true);
+// As version 1.7.13 leaves a catalog: nothing says who wrote a line.
+const unnoted=disk=>{for(const path of [...disk.files.keys()].filter(path=>/rules\.json$/.test(path))){const {references,rules,...old}=JSON.parse(disk.files.get(path).text);
+ disk.put(path,JSON.stringify({...old,rules:rules.map(({standing,...rule})=>rule)}));}};
+
+test('deleting all data keeps rules and references the person wrote before they were approved',async()=>{
+ const both=scope=>`# Mine\n\n${ruleOf(scope,1)}\n${ruleOf(scope,2)}\n`;
+ for(const form of ['@ARBITER.md','@./ARBITER.md','@/home/c/ARBITER.md'])for(const all of [true,false])for(const batches of [1,2]){
+  const files={claude:`# Me\n\n${form}\n`,global:both('global'),index:`${INDEX}\n`,project:both('project')},at=JSON.stringify([form,all,batches]);
+  const {texts}=await aroundPurge({files,all,batches});
+  // What a second approval added goes; the lines of the first are the person's. This project only:
+  // what every project shares stays as it is.
+  const global=all||batches===1?files.global:files.global+'\n'+ruleOf('global',1,1)+'\n'+ruleOf('global',2,1)+'\n';
+  assert.deepEqual(texts,{...files,global},at);
+  // The references alone: Arbiter's files go, the person's lines that read them stay.
+  const references={claude:files.claude,index:files.index};
+  if(all)assert.deepEqual((await aroundPurge({files:references,batches})).texts,references,at);
+ }
+});
+
+test('deleting all data takes one copy of each line Arbiter wrote and leaves the others',async()=>{
+ const add=(lines,old)=>async({disk,paths})=>{for(const [name,line] of lines)disk.put(paths[name],disk.files.get(paths[name]).text+line+'\n');if(old)unnoted(disk);};
+ for(const old of [false,true]){
+  const references=await aroundPurge({files:{claude:'# Me\n'},edit:add([['claude','@ARBITER.md'],['claude','@./ARBITER.md'],['index',INDEX],['index','  '+INDEX]],old)});
+  assert.deepEqual(references.texts,{claude:'# Me\n\n@ARBITER.md\n@./ARBITER.md\n',index:`${INDEX}\n  ${INDEX}\n`},String(old));
+  const rules=await aroundPurge({edit:add([['global',ruleOf('global',1)],['project',ruleOf('project',1)],['project','  '+ruleOf('project',2)]],old)});
+  assert.deepEqual(rules.texts,{claude:'@ARBITER.md\n',global:`# Agent Arbiter rules\n\n${ruleOf('global',1)}\n`,
+   index:INDEX+'\n',project:`# Agent Arbiter rules\n\n${ruleOf('project',1)}\n  ${ruleOf('project',2)}\n`},String(old));
+ }
+});
+
+test('a rule approved again after its standing line was removed is Arbiter\'s',async()=>{
+ const files={claude:'@ARBITER.md\n',global:ruleOf('global',1)+'\n',project:ruleOf('project',1)+'\n'};
+ const {texts}=await aroundPurge({files,edit:async world=>{
+  for(const scope of ['global','project']){world.disk.put(world.paths[scope],'');assert.equal(await saveAgain(scope,1)(world),1);}
+ }});
+ assert.equal(texts.project,'');assert.equal(texts.global,'');assert.equal(texts.claude,files.claude);
+ // Approved again while the line still stands: it stays the person's.
+ const again=await aroundPurge({files,edit:async world=>{world.disk.put(world.paths.claude,'');assert.equal(await saveAgain('global',1)(world),1);}});
+ assert.equal(again.texts.global,files.global);assert.equal(again.texts.project,files.project);
+ assert.equal(again.texts.claude,'@ARBITER.md\n','the import Arbiter wrote back stays for the line that is left');
+});
+
+test('the reference Arbiter wrote goes even when no rule and no trace is left',async()=>{
+ const line=ruleOf('project',1);
+ const {texts}=await aroundPurge({batches:0,edit:async world=>{
+  const {disk,paths,$,ctx}=world;disk.put(paths.project,line+'\n');await saveAgain('project',1,{auto:true})(world);
+  disk.put(paths.project,'');assert.equal(await removeAutoRule($,ctx,'rule-project-0-1'),true);
+ }});
+ assert.deepEqual(texts,{project:''});
+});
+
+test('a catalog saved without notes is purged as before, except for a form Arbiter never writes',async()=>{
+ const edit=async({disk})=>unnoted(disk);
+ assert.deepEqual((await aroundPurge({edit})).texts,{});
+ assert.deepEqual((await aroundPurge({files:{claude:'@./ARBITER.md\n'},edit})).texts,{claude:'@./ARBITER.md\n'});
+});
+
+const own='- Written by hand at the last moment.';
+// The person saves a file, keeping what it says, just as it is moved aside to be deleted.
+const savedLate=($,disk,path)=>{const run=$.process.run;let saved=false;$.process.run=async args=>{
+ if(!saved&&args[0]==='/bin/mv'&&args[2]===path){saved=true;disk.put(path,disk.files.get(path).text+own+'\n');}return run(args);};};
+function failRead($,times){const read=$.fs.read;$.fs.read=async path=>{if(path.endsWith('.part')&&times-->0)throw new Error('EIO');return read(path);};}
+function failRun($,name,times,{after=false,throws=true}={}){const run=$.process.run;$.process.run=async args=>{
+ if(args[0]==='/bin/'+name&&args.some(arg=>arg.endsWith('.md')||arg.endsWith('.part')&&arg.includes('.md.'))&&times-->0){
+  if(after)await run(args);if(throws)throw new Error('EPERM');return {exitCode:1};}
+ return run(args);};}
+
+test('an editor save and one failing read while a file is deleted leave the line and finish the job',async()=>{
+ for(const name of ['claude','global','index','project']){
+  const {texts,said}=await aroundPurge({edit:async({disk,paths,$})=>{savedLate($,disk,paths[name]);failRead($,1);}});
+  assert.deepEqual(Object.keys(texts),name==='claude'?['claude']:name==='global'?['claude','global']:name==='project'?['index','project']:[name],name);
+  assert.ok(texts[name].includes(own),name);assert.doesNotMatch(texts[name].replace('# Agent Arbiter rules',''),name==='global'?/Report result/:/Report result|Agent Arbiter|@ARBITER/);
+  assert.doesNotMatch(said,/memory|CLAUDE|ARBITER/,name);
+ }
+});
+
+test('whatever fails while a file is deleted, its contents stay at its place',async()=>{
+ for(const [label,fail,skips] of [
+  ['mv throws after moving, once',$=>failRun($,'mv',1,{after:true}),false],
+  ['rm fails once',$=>failRun($,'rm',1,{throws:false}),false],
+  ['rm throws once',$=>failRun($,'rm',1),false],
+  ['read fails for good',$=>failRead($,Infinity),true],
+  ['rm fails for good',$=>failRun($,'rm',Infinity,{throws:false}),true],
+  ['ln fails',($)=>{failRead($,Infinity);failRun($,'ln',Infinity);},true],
+ ]){
+  let before;const {texts,said,stray}=await aroundPurge({stray:true,edit:async({$,texts})=>{before=texts();fail($);}});
+  // Named by its own path, not only by an aside; so is the line that has it read.
+  if(skips){assert.equal(texts.project,before.project,label);assert.match(said,/memory\/ARBITER\.md(?![.\w])/,label);assert.match(said,/memory\/MEMORY\.md(?![.\w])/,label);}
+  else {assert.deepEqual(texts,{},label);assert.doesNotMatch(said,/ARBITER/,label);}
+  // With rm failing for good, a second name for the same contents is left, and it is named.
+  for(const [path,text] of Object.entries(stray))assert.ok(label==='rm fails for good'&&Object.values(before).includes(text)&&said.includes(path),label+path);
+ }
+});
+
+test('contents that cannot be put back are named where they are',async()=>{
+ const newer='- Saved as a new file.\n';
+ for(const unreadable of [false,true]){
+  const {texts,said,stray}=await aroundPurge({stray:true,edit:async({disk,paths,$})=>{
+   savedLate($,disk,paths.project);if(unreadable)failRead($,1);
+   const run=$.process.run;$.process.run=async args=>{if(args[0]==='/bin/ln'&&args[2]===paths.project)disk.put(paths.project,newer);return run(args);};
+  }});
+  const [[aside,text],...rest]=Object.entries(stray);
+  assert.deepEqual(rest,[]);assert.ok(text.includes(own));assert.ok(said.includes(aside),said);assert.equal(texts.project,newer);
+ }
+});
+
+test('a publication that stopped halfway is still Arbiter\'s when it is saved again or purged',async()=>{
+ const sent=ruleOf('global',1),mine='- mine';
+ // The session ends after the lines were written: every later call of it fails.
+ const stopped=async({disk,paths,$,ctx},scope)=>{const fs={...$.fs},run=$.process.run;let dead=false;
+  const alive=()=>{if(dead)throw new Error('gone');};
+  for(const [name,call] of Object.entries(fs))$.fs[name]=async(...args)=>{alive();const result=await call(...args);if(name==='write'&&args[0]===paths.index||name==='write'&&args[0]===paths.claude)dead=true;return result;};
+  $.process.run=async args=>{alive();return run(args);};
+  await assert.rejects(saveAgain(scope,1)({$,ctx}));Object.assign($.fs,fs);$.process.run=run;};
+ // The index write fails while the person saves a line, or the rollback cannot read once.
+ const failed=(saved,unread)=>async({disk,paths,$,ctx},scope)=>{const write=$.fs.write,read=$.fs.read;
+  $.fs.write=async(path,...args)=>{if(path===paths.index){if(saved)disk.put(paths.project,disk.files.get(paths.project).text+mine+'\n');$.fs.write=write;throw new Error('EIO');}return write(path,...args);};
+  if(unread)failRead($,1);
+  await assert.rejects(saveAgain(scope,1)({$,ctx}),/EIO/);$.fs.read=read;};
+ for(const [label,scope,stop,left] of [['stopped','global',stopped,{}],['stopped','project',stopped,{}],
+  ['edited','project',failed(true),{project:'# Agent Arbiter rules\n\n'+mine+'\n'}],['unread','project',failed(false,true),{}]])for(const again of [true,false]){
+  let after;const {texts}=await aroundPurge({batches:0,edit:async world=>{
+   await stop(world,scope);
+   if(again)assert.equal(await saveAgain(scope,1)(world),1);
+   after=world.texts();
+  }});
+  const at=JSON.stringify([label,scope,again,texts,after]);
+  // Where the person's line is left, the line that has the file read stays too.
+  if(left.project){assert.ok(texts.project.includes(mine),at);assert.doesNotMatch(texts.project,/Report result/,at);}
+  else assert.doesNotMatch(Object.values(texts).join(),/Report result|@ARBITER|project rules\]/,at);
+ }
+});
+
+test('purging again after a purge that did not finish takes no second copy',async()=>{
+ const {texts}=await aroundPurge({edit:async({disk,paths,$,ctx})=>{
+  for(const [name,line] of [['project',ruleOf('project',1)],['global',ruleOf('global',1)],['claude','@ARBITER.md'],['index',INDEX]])disk.put(paths[name],disk.files.get(paths[name]).text+'\n## Mine\n\n'+line+'\n');
+  const run=$.process.run;let once=true;
+  $.process.run=async args=>{if(once&&args[1]==='-c'&&args.at(-1)==='agent-arbiter'){once=false;return {exitCode:1};}return run(args);};
+  await assert.rejects(purgeData($,ctx,true));
+ }});
+ assert.ok(texts.project.includes(ruleOf('project',1)),texts.project);assert.ok(texts.global.includes(ruleOf('global',1)),texts.global);
+ assert.match(texts.claude,/## Mine\n\n@ARBITER\.md/);assert.ok(texts.index.includes('## Mine\n\n'+INDEX),texts.index);
+});
+
+test('one failing check of the aside after a file is deleted names nothing',async()=>{
+ for(let at=0;at<4;at++){
+  const {texts,said}=await aroundPurge({edit:async({$})=>{const exists=$.fs.exists;let seen=0;
+   $.fs.exists=async path=>{if(path.endsWith('.part')&&path.includes('.md.')&&seen++===at*2+1)throw new Error('EIO');return exists(path);};
+  }});
+  assert.deepEqual(texts,{},String(at));assert.doesNotMatch(said,/ARBITER|MEMORY|CLAUDE/,String(at));
+ }
+});
+
+test('one failing call while a saved file is put back leaves no second copy',async()=>{
+ for(const [name,after] of [['rm',false],['ln',true]]){
+  const {texts,said}=await aroundPurge({edit:async({disk,paths,$})=>{savedLate($,disk,paths.project);failRun($,name,1,{after});}});
+  assert.ok(texts.project.includes(own),name);assert.doesNotMatch(texts.project,/Report result/,name);assert.doesNotMatch(said,/ARBITER/,name);
+ }
+});
+
+test('an unmarked automatic rule saved again with new words keeps the person\'s line',async()=>{
+ const line=ruleOf('project',1),text='Report result one of the project in its own line.';
+ let after;await aroundPurge({batches:0,edit:async world=>{
+  world.disk.put(world.paths.project,'# Agent Arbiter rules\n\n'+line+'\n');
+  await saveAgain('project',1,{auto:true})(world);
+  world.disk.put('/work/p/ARBITER.md','# Team\n');await saveAgain('project',1,{text})(world);
+  after=world.texts().project;world.disk.files.delete('/work/p/ARBITER.md');
+ }});
+ assert.ok(after.includes(line+'\n'),after);assert.ok(after.includes(text),after);
 });
 
 test('files made for a rule that then could not be saved are deleted again',async()=>{
  const disk=memoryDisk(Date.now),$=memoryHost({root:'/work/p',config:'/home/c',disk}),run=$.process.run,memory='/home/c/projects/x/memory';
  disk.mkdir('/work/p');disk.mkdir(memory);const ctx=await observationContext($);await rememberRuleMemory($,ctx,memory);
- $.process.run=async args=>args[0]==='/bin/mv' && args.at(-1).endsWith('/rules.json')?{exitCode:1}:run(args);
+ $.process.run=async args=>args[0]==='/bin/mv' && args.at(-1).endsWith('/rules.json') && disk.files.has(memory+'/ARBITER.md')?{exitCode:1}:run(args);
  await assert.rejects(publishRuleSelections($,ctx,[{id:'rule-a',scope:'project',role:'other',text:draft.text}],async()=>true),/publish/);
  assert.deepEqual([...disk.files.keys()].filter(path=>path.startsWith(memory)),[]);
 });
@@ -1210,4 +1384,160 @@ test('comparing with a skipped rule ends after a few tries without an answer, wh
     compare=()=>result([{key:'name-skipped-steps',same:null}]);
     await later({saveReadyRules},1);assert.ok(await until(async()=>(await savedRules(w)).length===1));assert.equal(compared,4);
   }
+});
+
+// A rule confirmed since another was turned down, which only the model can tell apart from it.
+// Every comparison goes to compare; sessions loads the plugin again for each, with notes of its own.
+async function uncompared(t){
+  const w=await fixture(t),asked=[];let next={...draft,same:null};const x={...w,asked,compare:()=>({isAnswered:false})};
+  w.$.model={complete:async({system,prompt})=>{if(!system.startsWith('You compare'))return result([next]);asked.push(JSON.parse(prompt).candidates.map(rule=>rule.key));return x.compare();}};
+  await classifyReview(w.$,w.ctx,await review(w,'t1'));
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());await decideRuleBatch(w.$,w.ctx,batch,[]);
+  x.confirm=async(rule,turn,claimed)=>{next=rule;const id=await review(w,turn,'high','shown',claimed);await classifyReview(w.$,w.ctx,id);await recorded(w,id,'confirmed',turn.length+Number(turn.slice(1)));};
+  await x.confirm({index:0,key:'name-skipped-steps',scope:'project',text:'Name any verification step that was skipped.'},'t2','A skipped step was not named.');
+  await setAuto(w,true);
+  x.session=async()=>{const module=await import('../plugins/agent-arbiter/hooks/rule-batches.js?session='+crypto.randomUUID());await module.saveReadyRules(w.$,w.ctx);};
+  x.of=async kind=>(await w.events()).filter(event=>event.kind===kind);
+  return x;
+}
+const settle=()=>new Promise(done=>setTimeout(done,400));
+const other={index:0,key:'name-skipped-steps',same:null};
+
+test('sessions that start together ask the model once about one question',async t=>{
+  const x=await uncompared(t),reply=Promise.withResolvers();x.compare=()=>reply.promise;
+  await Promise.all([1,2,3,4,5].map(()=>x.session()));await settle();
+  assert.equal(x.asked.length,1);assert.equal((await x.of('rule.compare.started')).length,1);
+  reply.resolve(result([other]));
+  assert.ok(await until(async()=>(await savedRules(x)).length===1));assert.equal(x.asked.length,1);
+  assert.equal((await x.of('rule.compared'))[0].data.claim,(await x.of('rule.compare.started'))[0].id);
+});
+
+test('sessions one after another ask an unanswered question three times in all',async t=>{
+  const x=await uncompared(t);
+  for(let n=0;n<5;n++){await x.session();await settle();}
+  assert.equal(x.asked.length,3);assert.deepEqual(await savedRules(x),[]);
+});
+
+test('the claim of a session that died holds its question only until the lease ends, and counts as a try',async t=>{
+  const x=await uncompared(t),real=Date.now;let ahead=0;t.after(()=>{Date.now=real;});Date.now=()=>real()+ahead;
+  x.compare=()=>new Promise(()=>{});await x.session();assert.ok(await until(()=>x.asked.length===1));
+  x.compare=()=>({isAnswered:false});ahead=41000;await x.session();await settle();assert.equal(x.asked.length,1);
+  for(const minutes of [1,2,3]){ahead=minutes*60000;await x.session();await settle();}
+  assert.equal(x.asked.length,3);
+});
+
+test('a question nobody claimed is asked while another one is in flight',async t=>{
+  const x=await uncompared(t);x.compare=()=>new Promise(()=>{});await x.session();assert.ok(await until(()=>x.asked.length===1));
+  await x.confirm({index:0,key:'keep-fixtures-apart',scope:'project',text:'Keep the fixtures of two suites apart.'},'t3','Two suites wrote to one fixture.');
+  await x.session();await settle();
+  assert.deepEqual(x.asked,[['name-skipped-steps'],['keep-fixtures-apart']]);
+});
+
+test('nothing is written for a comparison whose data was deleted while the model answered',async t=>{
+  const x=await uncompared(t),reply=Promise.withResolvers();x.compare=()=>reply.promise;x.$.ui.ask=async(_,options)=>options[1];
+  await x.session();assert.ok(await until(()=>x.asked.length===1));
+  const purged=await purgeData(x.$,x.ctx);assert.equal(purged.deleted,true,purged.text);reply.resolve(result([other]));await settle();
+  assert.deepEqual(await x.events(),[]);assert.deepEqual(await savedRules(x),[]);
+});
+
+test('tries recorded by version 1.7.13 count towards the limit',async t=>{
+  const x=await uncompared(t);await x.session();await settle();
+  const [{data}]=await x.of('rule.compared');
+  for(const n of [1,2])await emit(x.$,x.ctx,null,'rule.compared','old-'+n,{items:[],declined:data.declined,unanswered:data.unanswered});
+  await x.session();await settle();assert.equal(x.asked.length,1);
+});
+
+test('a claim is neither pruned as routine nor counted as a lost answer when damaged',async t=>{
+  const x=await uncompared(t);await x.session();await settle();
+  await pruneProject(x.$,x.ctx,Date.now()+400*24*60*60*1000);
+  const [claimed]=await x.of('rule.compare.started');assert.ok(claimed);
+  await damage(x,claimed.id,text=>text.replace('occurredAt','occurredAx'));
+  assert.deepEqual(await lostRecords(x.$,x.ctx,(await readProject(x.$,x.ctx)).invalid),[]);
+});
+
+test('a rule is charged a try only when its own question was put to the model',async t=>{
+  const w=await fixture(t),asked=[];let next;
+  w.$.model={complete:async({system,prompt})=>{if(!system.startsWith('You compare'))return result([next]);
+    const {candidates,declined}=JSON.parse(prompt);asked.push([candidates.map(rule=>rule.key),declined.map(rule=>rule.key)]);
+    return result(candidates.map(rule=>({key:rule.key,same:null})));}};
+  const propose=async(turn,key,text)=>{next={index:0,scope:'project',key,text};const id=await review(w,turn,'high','shown','Claim of '+key);await classifyReview(w.$,w.ctx,id);return id;};
+  for(const [turn,key,text] of [['t1','skip-alpha-step','Always alpha bravo first.'],['t2','skip-golf-step','Always golf hotel first.']]){
+    await propose(turn,key,text);
+    const batch=(await pendingRuleBatches(w.$,w.ctx,await w.events())).find(item=>item.items[0].id===key);await decideRuleBatch(w.$,w.ctx,batch,[]);
+  }
+  let turn=3;
+  for(const [key,text] of [['keep-mike-step','Always mike november first.'],['keep-oscar-step','Always oscar papa first.'],['keep-sierra-step','Always sierra tango first.']]){
+    const id=await propose('t'+turn,key,text);await recorded(w,id,'confirmed',turn++);
+  }
+  // An earlier comparison already told the first apart from one skipped rule, the second from the other.
+  for(const [key,declined] of [['keep-mike-step','skip-golf-step'],['keep-oscar-step','skip-alpha-step']])
+    await emit(w.$,w.ctx,null,'rule.compared',key,{items:[{id:key,same:null}],declined:[declined]});
+  await setAuto(w,true);await saveReadyRules(w.$,w.ctx);
+  assert.ok(await until(async()=>(await savedRules(w)).length===3));
+  assert.deepEqual(asked,[[['keep-mike-step','keep-sierra-step'],['skip-alpha-step']],[['keep-oscar-step','keep-sierra-step'],['skip-golf-step']]]);
+});
+
+test('an approval that failed and was taken back leaves no note on words the person writes later',async()=>{
+ for(const [scope,entry] of [['project','index'],['global','claude']]){
+  const mine=`# Mine\n\n${ruleOf(scope,1)}\n`;
+  const {texts}=await aroundPurge({batches:0,files:{[entry]:'# M\n'},edit:async world=>{
+   const {disk,paths,$}=world,write=$.fs.write;
+   $.fs.write=async(path,...args)=>{if(path===paths[entry]){$.fs.write=write;disk.put(path,'# M\n- typed\n');}return write(path,...args);};
+   await assert.rejects(saveAgain(scope,1)(world),/changed in the editor/);disk.put(paths[scope],mine);
+  }});
+  assert.deepEqual(texts,{[entry]:'# M\n- typed\n',[scope]:mine},scope);
+ }
+});
+
+test('where the person saved over a line of a failed approval, only what may be left stays noted',async()=>{
+ for(const written of [true,false]){const mine=`# Mine\n\n${ruleOf('project',1)}\n`;
+ const {texts}=await aroundPurge({batches:0,files:{index:'# M\n'},edit:async world=>{
+  const {disk,paths,$}=world,run=$.process.run;let fail=true;
+  $.process.run=async args=>{if(fail&&args[1]==='-f'&&args.at(-1).endsWith('/rules.json')&&disk.files.has(paths.project)){
+   fail=false;disk.put(paths.index,disk.files.get(paths.index).text+'- mine\n');return {exitCode:1};}return run(args);};
+  await assert.rejects(saveAgain('project',1)(world),/publish/);if(written)disk.put(paths.project,mine);
+ }});
+ // The reference stays only while it has the person's text read.
+ assert.equal(texts.project,written?mine:undefined);assert.ok(texts.index.includes('- mine'),texts.index);assert.equal(texts.index.includes(INDEX),written,texts.index);}
+});
+
+test('a purge notes only what it read itself, and brings no deleted catalog back',async()=>{
+ for(const deleted of [false,true]){
+  const {texts}=await aroundPurge({edit:async({disk,paths,$,ctx})=>{
+   const path=[...disk.files.keys()].find(path=>/projects\/[a-f0-9]{64}\/rules\.json$/.test(path));
+   const run=$.process.run;let other=true,once=true;
+   $.process.run=async args=>{
+    if(once&&args[1]==='-c'&&args.at(-1)==='agent-arbiter'){once=false;return {exitCode:1};}
+    const result=await run(args);
+    // Another session saves a rule, or deletes the data, once this purge has cleared the rule file.
+    if(other&&args[0]==='/bin/rm'&&args.at(-1).startsWith(paths.project+'.')){other=false;
+     if(deleted)disk.files.delete(path);
+     else {const catalog=JSON.parse(disk.files.get(path).text);
+      disk.put(path,JSON.stringify({...catalog,rules:[...catalog.rules,{id:'rule-other',scope:'project',role:'other',text:ruleOf('project',9).slice(2)}]}));
+      disk.put(paths.project,ruleOf('project',9)+'\n');}}
+    return result;};
+   await assert.rejects(purgeData($,ctx,true));assert.equal(other,false);if(deleted)assert.equal(disk.files.has(path),false);
+  }});
+  assert.doesNotMatch(Object.values(texts).join(),/Report result/,String(deleted));
+ }
+});
+
+test('a rule saved by another session while a purge writes the rule file is taken out by its next try',async()=>{
+ const {texts}=await aroundPurge({files:{project:'- own\n'},edit:async({disk,paths,$})=>{
+  const path=[...disk.files.keys()].find(path=>/projects\/[a-f0-9]{64}\/rules\.json$/.test(path)),write=$.fs.write;
+  $.fs.write=async(file,...args)=>{if(file===paths.project){$.fs.write=write;const catalog=JSON.parse(disk.files.get(path).text);
+   disk.put(path,JSON.stringify({...catalog,rules:[...catalog.rules,{id:'rule-other',scope:'project',role:'other',text:ruleOf('project',9).slice(2)}]}));
+   disk.put(file,disk.files.get(file).text+ruleOf('project',9)+'\n');}return write(file,...args);};
+ }});
+ assert.match(texts.project,/- own/);assert.doesNotMatch(texts.project,/Report result/);
+});
+
+test('an old catalog that became empty still shows that Arbiter wrote the reference',async()=>{
+ const {texts}=await aroundPurge({batches:0,files:{index:'# Memory\n'},edit:async world=>{
+  const {disk,$,ctx}=world;await saveAgain('project',1,{auto:true})(world);
+  const path=[...disk.files.keys()].find(path=>/\/rules\.json$/.test(path)),{rules}=JSON.parse(disk.files.get(path).text);
+  disk.put(path,JSON.stringify({rules})); // As version 1.7.12 saved it.
+  await dropAutoRules($,ctx,['rule-project-0-1']);await saveAgain('project',2,{auto:true})(world);
+ }});
+ assert.doesNotMatch(texts.index,/project rules/);
 });
