@@ -391,7 +391,7 @@ test('desktop agent strips share the summary right edge and keep statistics outs
     assert.equal(strip.props.width,'100%');
     assert.equal(strip.props.paddingLeft,undefined,'both graphics start at the same coordinate');
     assert.equal(stats.props.width,actions.props.width);
-    assert.equal(boxes.find(node=>node.props.key==='label-agents').props.width,'Judge reviews'.length+2);
+    assert.equal(boxes.find(node=>node.props.key==='label-agents').props.width,'Agents'.length+1,'alone, the bar starts right after its own title');
     const [, paintedWidth, inset]=/<rect y="2" width="(\d+)" height="20" x="(\d+)"/.exec(graphic.props.source);
     assert.equal(Number(paintedWidth)+Number(inset),width);
     assert.equal(Number(inset),Math.round(3*8.5));

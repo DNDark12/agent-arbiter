@@ -406,6 +406,13 @@ export function registerBand(on) {
     const trackColumns = Math.min(MAX_TRACK_COLUMNS, free - widestLabel - 1);
     const layout = Svg ? (trackColumns >= 4 && trackPixels(e.surface, trackColumns) >= widestBadge + 24
       ? { labelColumns: widestLabel, trackColumns } : { trackColumns: 0 }) : null;
+    // A bar shown by itself lines up with no other: its dots run up to its own title, and it still
+    // ends at the same place. Desktop cells are wide enough to spare one.
+    if (layout?.trackColumns && visible.length === 1 && visible[0].max) {
+      const own = Math.min(widestLabel, columnsOf(progressTitle(visible[0].key)) - (e.surface === 'desktop' ? 1 : 0));
+      layout.trackColumns += widestLabel - own;
+      layout.labelColumns = own;
+    }
     if (selected?.key === 'agents' && layout?.trackColumns && e.surface === 'desktop') {
       layout.agentTrackLeft = BAND_ICON_PX + Math.round(trackPixels(e.surface, layout.labelColumns + 2));
     }
