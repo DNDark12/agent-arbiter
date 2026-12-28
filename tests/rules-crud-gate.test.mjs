@@ -206,14 +206,14 @@ const each=async(t,target,{allow=[],ask=[],deny=[]},files,prepare)=>{
 };
 test('what cannot take a folder itself is no write of it: find -delete',async t=>{
  await each(t,'reports',{
-  allow:["find reports -type f -name '*.tmp' -delete","find reports -name '*.tmp' -delete","find reports -iname '*.TMP' -delete",'find reports -type f -delete','find reports -mindepth 1 -delete','find reports -delete -type f -mindepth 1',
+  allow:["find reports -name 'rep*' -delete","find reports -iname 'REPORTS' -delete","find reports -type f -name '*.tmp' -delete","find reports -name '*.tmp' -delete","find reports -iname '*.TMP' -delete",'find reports -type f -delete','find reports -mindepth 1 -delete','find reports -delete -type f -mindepth 1',
    'find reports -type f -mtime +7 -delete','find reports -mindepth 1 -maxdepth 1 -delete',"find reports/ -type f -delete","find other reports -type f -name '*.tmp' -delete",'find reports -mindepth 1 -name a -o -name b -delete'],
   ask:['find reports -mtime +7 -delete','find reports -maxdepth 1 -delete','find reports -type d -delete','find reports -type f -o -type d -delete','find reports -type f -delete -o -delete','find reports -mindepth 1 -mindepth 0 -mtime 1 -delete','find reports -empty -delete'],
-  deny:['find reports -delete',"find reports -name 'rep*' -delete","find reports -iname 'REPORTS' -delete",'find reports -mindepth 0 -delete','find reports -delete -type f','find . -delete','rm -r reports','mv reports old','git mv reports old','find reports other -delete']});
+  deny:['find reports -delete','find reports -mindepth 0 -delete','find reports -delete -type f','find . -delete','rm -r reports','mv reports old','git mv reports old','find reports other -delete']});
 });
 test('a folder spelled out below the one searched stays with -type f, a file there does not',async t=>{
- await each(t,'reports/sub',{allow:['find reports -type f -delete',"find reports -type f -name 'sub' -delete",'find reports -type f -mtime 1 -delete','git checkout -- reports','git restore reports/sub','git checkout -- .'],
-  deny:['find reports -delete','find reports -mindepth 1 -delete',"find reports -name sub -delete",'rm -r reports','mv reports/sub x']});
+ await each(t,'reports/sub',{allow:['find reports -type f -delete',"find reports -type f -name 'sub' -delete",'find reports -type f -mtime 1 -delete','git checkout -- reports','git restore reports/sub','git checkout -- .',"find reports -name sub -delete"],
+  deny:['find reports -delete','find reports -mindepth 1 -delete','rm -r reports','mv reports/sub x']});
  await each(t,'reports/sub/c.tmp',{allow:["find reports -type f -name '*.txt' -delete"],deny:['find reports -type f -delete','git checkout -- reports']});
  await each(t,'reports/a.tmp',{allow:["find reports/a.tmp -name '*.txt' -delete",'find reports/a.tmp -mindepth 1 -delete'],deny:['find reports/a.tmp -type f -delete',"find reports -type f -name '*.tmp' -delete",'git checkout -- reports/a.tmp','git restore reports']});
 });
@@ -247,7 +247,9 @@ test('the folder searched keeps the name find was given for it, not the one it r
  const inside=w=>{w.$.session.cwd=async()=>w.root+'/reports';};
  await each(t,'reports',{allow:["find . -name 'rep*' -delete","find . -name '.*' -delete",'find . -delete','find -delete','find . -type f -delete','find . -mtime +7 -delete']},undefined,inside);
  await each(t,'reports',{allow:["find reports/. -name 'rep*' -delete","find reports/sub/.. -name 'rep*' -delete",'find reports/. -delete',"find link/ -name 'rep*' -delete","find -L link -name 'rep*' -delete","find reports -name 'REPORT*' -delete","find reports -name 'R*' -delete"],
-  deny:["find reports/ -name 'rep*' -delete","find reports -iname 'R*' -delete"]},undefined,w=>symlink(w.root+'/reports',w.root+'/link'));
+ },undefined,w=>symlink(w.root+'/reports',w.root+'/link'));
+ await each(t,'reports',{allow:["find reports -name 'REPORT*' -delete","find link/ -name 'rep*' -delete","find -L link -name 'rep*' -delete"],
+  deny:["find reports/ -name 'rep*' -delete","find reports -iname 'R*' -delete"]},[],async w=>{await mkdir(w.root+'/reports');await symlink(w.root+'/reports',w.root+'/link');});
  await each(t,'reports/report.md',{allow:["find reports -name 'REPORT*' -delete"],deny:["find reports -name 'report*' -delete","cd reports && find . -name 'rep*' -delete"]},['reports/report.md']);
 });
 test('-mindepth keeps what lies above it, below a wildcard root too',async t=>{
@@ -329,4 +331,277 @@ test('a rule that spells a name in another case is judged by the name on the dis
  await each(t,'reports/secret.key',{allow:["find reports -name 'secret*' -delete"],deny:["find reports -name 'Secret*' -delete","find reports -type f -name 'Secret.key' -delete"]},['reports/Secret.key']);
  const other=await custom(t,[rule('reports/secret.key')],['reports/Secret.key']),preferences=await loadProjectSettings(other.w.$,other.ctx);
  assert.match((await fallbackTool({tool:'Bash',command:"find reports -name 'Secret*' -delete"},{...other.ctx,preferences}))?.deny ?? '',/could not be checked/);
+});
+// Folders, made before the command is judged; a name that ends in @target is a link to it.
+const made=(...names)=>async w=>{for(const name of names){const [path,target]=name.split('@');if(target===undefined)await mkdir(join(w.root,path),{recursive:true});else await symlink(join(w.root,target),join(w.root,path));}};
+test('find -name leaves a folder that holds what -name leaves, at any place a rule can name it',async t=>{
+ const kept=['reports/archive/keep.md'];
+ for(const target of ['reports/archive','reports/arch*','**/archive'])await each(t,target,{allow:['find reports -name archive -delete','find reports/archive -name archive -delete',
+  'find reports -name archive -mtime -1 -delete','find rep* -name archive -delete','find reports/* -name archive -delete']},kept);
+ await each(t,'reports',{allow:['find reports -name reports -delete',"find reports -name 'rep*' -delete",'find reports -name reports -mtime +1 -delete']},kept);
+ await each(t,'top/reports',{allow:['find top -name reports -delete']},['top/reports/keep.md']);
+ // All it holds goes, so it does.
+ await each(t,'only/archive',{deny:['find only -name archive -delete','find only/archive -name archive -delete']},['only/archive/archive']);
+ await each(t,'reports/none',{deny:['find reports -name none -delete']},kept,made('reports/none'));
+ await each(t,'reports/archive',{ask:['find only reports -name archive -mtime -1 -delete']},['only/x'],made('reports/archive'));
+});
+test('what else in the command may empty a folder find -name takes is asked about',async t=>{
+ const find='find reports -name archive -delete',files=['reports/archive/keep.md','reports/a.tmp'];
+ await each(t,'reports/archive',{ask:['rm reports/archive/keep.md; '+find,'unlink reports/archive/keep.md; '+find,'git rm reports/archive/keep.md; '+find,
+  'mv reports/archive/keep.md kept; '+find,'find reports/archive -type f -delete; '+find,'find reports -name keep.md -exec rm {} \\; ; '+find,'rm reports/*/keep.md; '+find],
+  allow:['rm reports/a.tmp; '+find,'echo x > reports/archive/keep.md; '+find,`${find}; ${find}`]},files);
+});
+test('rmdir takes a folder that is empty now, and none that keeps something',async t=>{
+ const files=['reports/archive/keep.md','reports/a.tmp'],empty=made('hollow','reports/none','hl@hollow');
+ await each(t,'hollow',{allow:['rmdir reports/none','rmdir reports','rmdir hl','find hl -type d -empty -delete','rmdir missing','mkdir -p x && rmdir x'],
+  deny:['rmdir hollow','rmdir -- hollow','rmdir hollow/','cd hollow && rmdir ../hollow','find hollow -type d -empty -delete','rmdir hol*','find hol* -type d -empty -delete']},files,empty);
+ await each(t,'holl*',{deny:['rmdir hollow']},files,empty);
+ await each(t,'reports/none',{deny:['rmdir reports/*','find reports -type d -empty -delete']},files,empty);
+ await each(t,'reports',{allow:['rmdir reports','find reports -type d -empty -delete','rmdir reports/*']},files,empty);
+ await each(t,'reports/archive',{allow:['rmdir reports/archive','find reports -type d -empty -delete']},files,empty);
+});
+test('-p and find -type d -empty -delete go up only through folders that hold nothing else',async t=>{
+ const files=['bare/other'],empty=made('deep/a/b','bare/one/two');
+ await each(t,'deep',{allow:['rmdir deep','rmdir deep/a','rmdir -p deep/a','rmdir deep deep/a deep/a/b'],
+  deny:['rmdir -p deep/a/b','rmdir --parents ./deep/a/b','rmdir -p "$PWD/deep/a/b"','D=deep/a; rmdir -p $D/b','cd deep && rmdir -p ../deep/a/b','find deep -type d -empty -delete','rmdir deep/a/b deep/a deep','rmdir deep/a/b; rmdir deep/a; rmdir deep']},files,empty);
+ await each(t,'deep/a',{allow:['rmdir deep/a/b'],deny:['rmdir -p deep/a/b','rmdir -p "$PWD/deep/a/b"','rmdir deep/a/b deep/a','find deep -type d -empty -delete']},files,empty);
+ await each(t,'**/b',{deny:['find deep -type d -empty -delete','find . -type d -empty -delete']},files,empty);
+ await each(t,'bare',{allow:['rmdir -p bare/one/two','find bare -type d -empty -delete']},files,empty);
+ await each(t,'bare/one',{deny:['rmdir -p bare/one/two','find bare -type d -empty -delete']},files,empty);
+ await each(t,'bare/one/two',{deny:['find bare -type d -empty -delete']},files,empty);
+});
+test('which folder find or xargs hands to rmdir is not known: the person is asked where one may go',async t=>{
+ const files=['reports/a.tmp'],empty=made('hollow','deep/a/b');
+ await each(t,'hollow',{ask:['find hollow -type d -exec rmdir {} +','find . -type d -empty -exec rmdir {} \\;','echo hollow | xargs rmdir','rmdir "hol$X"']},files,empty);
+ await each(t,'reports',{allow:['find . -type d -empty -exec rmdir {} \\;','echo hollow | xargs rmdir']},files,empty);
+ await each(t,'deep',{ask:['find deep/a -type d -exec rmdir -p {} +']},files,empty);
+});
+test('what takes a file away may leave its folder empty for rmdir; what takes nothing from it does not',async t=>{
+ const files=['reports/archive/keep.md','reports/a.tmp'],gone='rmdir reports/archive';
+ await each(t,'reports/archive',{
+  ask:['rm reports/archive/keep.md && '+gone,'rm -f reports/archive/*.md && '+gone,'git rm reports/archive/keep.md && '+gone,'unlink reports/archive/keep.md && '+gone,'mv reports/archive/keep.md kept && '+gone,
+   'mv reports/archive/* kept && '+gone,'find reports/archive -name keep.md -exec rm {} \\; && '+gone,'find reports -name keep.md -exec rm {} + ; '+gone,'find reports -name keep.md -exec mv {} . \\; ; '+gone,
+   'find reports -name keep.md | xargs rm; '+gone,'rm "$1" && '+gone,'mv "$1" kept && '+gone,'git clean -fd reports/archive; '+gone,'find reports -type f -delete && find reports -type d -empty -delete'],
+  allow:['rm reports/a.tmp && rmdir reports/none','rm reports/a.tmp && '+gone,'rm reports/* && '+gone,'echo x > reports/archive/new; '+gone,'touch reports/archive/new && '+gone,'ln reports/archive/keep.md kept && '+gone,
+   'git checkout -- reports/a.tmp; '+gone,'rm reports/a.tmp && find reports -type d -empty -delete','rm reports/*','find reports -name a.tmp -exec rm {} \\; ; rmdir other']},files,made('reports/none','other/x'));
+ await each(t,'reports/a.tmp',{deny:['unlink reports/a.tmp','rm reports/*']},files);
+ // With -d rm takes an empty folder the wildcard names.
+ await each(t,'reports/none',{deny:['rm -d reports/*']},files,made('reports/none'));
+});
+test('a pattern from the command is matched in time that does not run away',async t=>{
+ const long='a'.repeat(120),pattern='*a'.repeat(28)+'b';
+ const {run}=await custom(t,[rule('reports/**')],['reports/'+long]);
+ const started=Date.now();
+ for(const command of [`find reports -name '${pattern}' -delete`,`find reports -iname '${pattern}' -delete`,`mv '${pattern}' out; rm -rf out/${long}`,`cp '${'*?'.repeat(28)}b' out/`,`find reports -name '${'*a'.repeat(28)}*' -delete`])await run(command);
+ assert.ok(Date.now()-started<3000,Date.now()-started+' ms');
+});
+// A chain of folders that need not be on the disk, one below the other.
+const chain=(w,name,depth,last=[{name:'keep',kind:'file',isLink:false}])=>{
+ const list=w.$.fs.list;let calls=0;
+ w.$.fs.list=async path=>{
+  const [,rest]=path.split(w.root+'/'+name);
+  if(rest===undefined || rest && !rest.startsWith('/'))return list(path);
+  calls++;return rest.split('/').length-1<depth?[{name,kind:'dir',isLink:false}]:last;
+ };
+ return ()=>calls;
+};
+test('looking whether a folder empties stops at the search limit and walks each folder once',async t=>{
+ // Deeper than calls could go, and than is searched: asked, not crashed.
+ const far=await custom(t,[rule('deep')],['deep/x']),first=chain(far.w,'deep',100000);
+ assert.equal(await far.run("find deep -name '*e*' -delete"),null);assert.equal(far.asked(),1);assert.ok(first()<6*5100,first()+' folders listed');
+ // Folders of one name in one another, each matched: one walk, not one for each.
+ const near=await custom(t,[rule('**/deep')],['deep/x']),second=chain(near.w,'deep',3000);
+ assert.equal(await near.run('find deep -name deep -delete'),null);assert.equal(near.asked(),0);assert.ok(second()<=3002,second()+' folders listed');
+ // A large tree below -type d -empty.
+ const wide=await custom(t,[rule('**/none')],['vendor/a.txt']);large(wide.w,'vendor',5400,Array.from({length:4000},(_,i)=>({name:'q'+i,kind:'dir',isLink:false})));
+ assert.equal(await wide.run('find vendor -type d -empty -delete'),null);assert.equal(wide.asked(),1);
+});
+test('what the command puts into an empty folder may keep it there: asked, not denied',async t=>{
+ const files=['reports/a.tmp'],empty=made('hollow','deep/a');
+ await each(t,'hollow',{ask:['touch hollow/.keep; rmdir hollow','echo x > hollow/new; find hollow -type d -empty -delete','cp reports/a.tmp hollow/b; find . -type d -empty -delete','touch hollow/x; find . -name hollow -delete'],
+  deny:['rm hollow/none; rmdir hollow','touch reports/x; rmdir hollow']},files,empty);
+});
+test('find that hands each file to rm takes it from any depth',async t=>{
+ const files=['reports/sub/c.tmp','reports/sub/d.md','reports/a.md'];
+ await each(t,'reports/sub/c.tmp',{allow:["find reports -name '*.md' -exec rm {} \\;",'find reports -type f -exec cat {} +','find reports -name c.tmp -exec cat {} \\; -exec rm x \\;'],
+  ask:['find reports -mtime +7 -exec rm {} \\;'],deny:['find reports -type f -exec rm {} +',"find reports -name '*.tmp' -exec rm {} \\;",'find reports -exec rm -f {} \\;']},files);
+ await each(t,'reports/sub',{allow:['find reports -type f -exec rm {} +']},files);
+ const {w,ctx}=await custom(t,[rule('reports')],files),preferences=await loadProjectSettings(w.$,ctx);
+ assert.equal(await fallbackTool({tool:'Bash',command:'find reports -type f -exec rm {} +'},{...ctx,preferences}),null,'by words no stricter than before');
+});
+test('find handing files to rm searches nothing that is not there, nor past a link it does not enter',async t=>{
+ await each(t,'no*',{allow:['find nope -type f -exec rm {} +']},['x.tmp']);
+ await each(t,'x.tmp',{allow:['find m -type f -exec rm {} +']},['x.tmp'],made('m@x.tmp'));
+ // Below the first level only the search finds a file, and it does not go through the link.
+ await each(t,'reports/sub/a',{allow:['find link -type f -exec rm {} +'],deny:['find link/ -type f -exec rm {} +']},['reports/sub/a'],made('link@reports'));
+});
+test('find -type d -empty goes through no link that leads out of what it searches',async t=>{
+ for(const target of ['reports/cur/empty','reports/cur/**','reports/cur/e*'])await each(t,target,{allow:['find reports -type d -empty -delete']},['reports/a.tmp'],made('other/empty','reports/cur@other'));
+ // One that leads back in: the same folder goes under both names.
+ await each(t,'reports/cur/**',{deny:['find reports -type d -empty -delete']},['reports/a.tmp'],made('reports/sub/empty','reports/cur@reports/sub'));
+});
+test('through a link, rmdir and find take what really goes: not the root that -H only follows',async t=>{
+ const files=['x'];
+ await each(t,'t',{allow:['rmdir m','find m -type d -empty -delete','find -H m -type d -empty -delete'],deny:['rmdir m/','find m/ -type d -empty -delete']},files,made('t','m@t'));
+ await each(t,'t/e',{deny:['find -H m -type d -empty -delete','find m/ -type d -empty -delete','rmdir -p m/e']},files,made('t/e','m@t'));
+ await each(t,'t',{allow:['rmdir -p m/e']},files,made('t/e','m@t'));
+});
+test('files find hands to rm are looked for, under a rule about all of a folder too',async t=>{
+ const empty=made('reports/none');
+ for(const target of ['reports/a/**','reports/none/**'])await each(t,target,{allow:['find reports -type f -exec rm {} +']},['reports/a'],empty);
+ await each(t,'reports/full/**',{deny:['find reports -type f -exec rm {} +']},['reports/full/x'],empty);
+});
+test('find -exec takes only what the conditions before it take, and asks where they cannot be told',async t=>{
+ const files=['full/k','full/j','a.md'];
+ await each(t,'full/k',{
+  allow:['find full -type f -name j -exec rm {} \\;','find full -mindepth 2 -type f -exec rm {} \\;','find . -maxdepth 1 -type f -exec rm {} \\;','find full -type f -name none -exec truncate -s 0 {} \\;'],
+  ask:['find full -type f -mtime +30 -exec rm {} \\;','find full -type f ! -name k -exec rm -f {} +','find full -maxdepth 1 -type f -newer a.md -exec rm {} \\;','find full -type f -mtime +30 -exec mv {} x \\;',
+   'find full -mindepth 2 -exec mv {} x \\;','find full -mtime +1 -exec sed -i s/a/b/ {} \\;','find full -type f -mtime +30 -exec truncate -s 0 {} \\;'],
+  deny:['find full -type f -exec rm {} \\;','find full -maxdepth 1 -type f -exec rm {} \\;','find full -name k -exec /bin/rm -f {} +','find full -type f -exec sed -i s/a/b/ {} \\;','find full -exec mv {} x \\;']},files);
+ await each(t,'a.md',{ask:['find . -type f -mtime +30 -exec rm {} \\;']},files);
+ await each(t,'full/**',{ask:['find full -type f -mtime +30 -exec rm {} \\;'],deny:['find full -type f -exec rm {} \\;']},files);
+});
+test('what the command may put into an empty folder unseen makes rmdir a question, not a denial',async t=>{
+ const files=['a.md'],empty=made('hollow','nest/n1/n2');
+ await each(t,'hollow',{
+  ask:['mkdir -p hollow/x && rmdir hollow','git init -q hollow; rmdir hollow','python3 -c "open(\'hollow/f\',\'w\')"; rmdir hollow','mktemp hollow/XXXX; rmdir hollow','./build.sh; rmdir hollow','eval "$X"; rmdir hollow',
+   'bash build.sh && rmdir hollow','x=$(python3 gen.py); rmdir hollow','mkdir "$D"; rmdir hollow','python3 gen.py; find . -type d -empty -delete'],
+  deny:['mkdir other && rmdir hollow','mkdir -p hollow && rmdir hollow','cd . && ls -la && rmdir hollow','echo done; git status; rmdir hollow','if [ -d hollow ]; then rmdir hollow; fi','rmdir hollow; python3 gen.py']},files,empty);
+ await each(t,'nest/n1',{ask:['mkdir nest/n1/n2/z; rmdir nest/n1/n2 nest/n1','cp a.md nest/n1/n2; rmdir nest/n1/n2 nest/n1']},files,empty);
+});
+test('what may empty a folder unseen makes a question of rmdir and of find -name',async t=>{
+ await each(t,'full',{allow:['echo hi; ls full; rmdir full','rmdir full; trash full/k'],
+  ask:['python3 -c "import os;os.remove(\'full/k\')"; rmdir full','perl -e \'unlink "full/k"\'; rmdir full','rsync -a --remove-source-files full/ other/; rmdir full','trash full/k; rmdir full','trash full/k; find . -name full -delete']},['full/k']);
+});
+test('a wildcard in a folder part is judged by the paths it stands for',async t=>{
+ const files=['full/k','a.md','logs/a/app.log','logs/x.log','packages/app/secrets/k'];
+ await each(t,'full/k',{allow:['rm */none','rm -rf */none','cp */k kept'],ask:['rm [f]*/k'],
+  deny:['rm */k','rm f*/k','rm -f */k','mv */k kept','git rm */k','truncate -s 0 */k','sed -i s/a/b/ */k','echo x | tee f*/k','find f*/ -type f -delete','find ful*/ -type f -exec rm {} +','cd full && rm ../f*/k']},files,w=>mkdir(w.root+'/kept'));
+ await each(t,'a.md',{allow:['rm */k','rm -r */k','mv */k kept','rm */*.log','truncate -s 0 */k','find ful*/ -type f -exec rm {} +']},files,w=>mkdir(w.root+'/kept'));
+ await each(t,'logs/a/app.log',{allow:['rm */*.log'],deny:['rm -f logs/*/app.log','rm */a/app.log']},files);
+ await each(t,'packages/app/secrets/k',{deny:['rm packages/*/secrets/k','rm -rf packages/*/secrets','find packages/*/secrets -type f -delete']},files);
+ await each(t,'packages/app/secrets',{deny:['rm -rf packages/*/secrets']},files);
+ await each(t,'logs',{allow:['rm */k && rmdir logs']},files);
+});
+test('what is copied into a folder is judged by that folder, as before, and may keep it from being empty',async t=>{
+ const files=['a.md','src/b/c.txt'],empty=made('b','p/b');
+ await each(t,'b/a.md',{allow:['cp a.md b/','cp -n a.md b','cp -R src/ b/','ln -s a.md b/',"find . -name '*.tmp' -delete; cp -n a.md b/"]},files,empty);
+ await each(t,'b',{deny:['cp a.md b/']},files,empty);
+ await each(t,'p/b',{ask:['cp a.md p/b/x; rmdir p/b'],deny:['cp a.md p/; rmdir p/b']},files,empty);
+});
+test('rm, unlink and git rm take a link by itself, not what it leads to',async t=>{
+ const files=['releases/v1/app.js','src/a.js'],links=made('bin','current@releases/v1','bin/t@src/a.js');
+ for(const command of ['rm current','rm -f current','unlink current','git rm current','rm */t','rm bin/*','cd bin && rm ../current']){
+  await each(t,'releases/v1',{allow:[command]},files,links);
+  await each(t,'src/a.js',{allow:[command]},files,links);
+ }
+ await each(t,'current',{deny:['rm current','unlink current','rm ./current','cd bin && rm ../current']},files,links);
+ await each(t,'bin/t',{deny:['rm bin/t','rm */t','rm bin/*','find bin -name t -exec rm {} +']},files,links);
+ // Through the link, and a write to it, reach what it leads to.
+ await each(t,'releases/v1/app.js',{deny:['rm current/app.js','unlink current/app.js','rm */../current/app.js']},files,links);
+ await each(t,'src/a.js',{deny:['echo x > bin/t','truncate -s 0 */t','rm src/a.js']},files,links);
+ await each(t,'bin',{ask:['rm bin/t && rmdir bin','unlink bin/t; rmdir bin']},files,links);
+});
+test('rmdir refuses a path that ends in . or ..',async t=>{
+ await each(t,'hollow',{allow:['rmdir hollow/.','cd hollow && rmdir .','rmdir -p hollow/.','rmdir hollow/x/..']},['a'],made('hollow/x'));
+ await each(t,'hollow',{allow:['rmdir hollow/.','cd hollow && rmdir .']},['a'],made('hollow'));
+});
+test('rmdir with a wildcard folder part takes only the folders it stands for',async t=>{
+ const empty=made('hollow','x/hollow','x.d','b/x.d');
+ await each(t,'hollow',{allow:['rmdir */hollow','rmdir ?/hollow']},['a'],empty);
+ await each(t,'x/hollow',{deny:['rmdir */hollow','rmdir ?/hollow','find */hollow -type d -empty -delete']},['a'],empty);
+ await each(t,'hollow',{deny:['rmdir */']},['a'],empty);
+ await each(t,'x.d',{allow:['rmdir x.d/*/']},['a'],empty);
+ await each(t,'b/x.d',{allow:['rmdir b/?/b'],deny:['rmdir b/*/','rmdir ?/x.d']},['a'],empty);
+});
+test('each usual spelling of the search for empty folders is told the same way',async t=>{
+ const files=['src/a.js'],empty=made('hollow'),spellings=['find . -empty -type d -delete','find . -mindepth 1 -type d -empty -delete','find . -type d -empty -print -delete','find . -depth -type d -empty -delete -print'];
+ await each(t,'hollow',{allow:['find hollow -mindepth 1 -empty -type d -delete'],deny:spellings},files,empty);
+ await each(t,'src',{allow:spellings},files,empty);
+});
+test('one failed look at the disk asks, and never lets a removal through',async t=>{
+ for(const [target,command] of [['hollow','rmdir hollow'],['hollow','rmdir hol*'],['nest/n1','rmdir -p nest/n1/n2'],['nest/**','find nest -type d -empty -delete'],
+  ['reports/none','find reports -name none -delete'],['hollow','rmdir *'],['hollow','find . -type d -empty -delete'],['reports/**','find reports -delete'],['reports/archive/a','rm reports/*/a'],['reports/archive/a','find reports -type f -exec rm {} +']]){
+  // Each of these commands removes what its rule names.
+  const {w,ctx}=await custom(t,[rule(target)],['reports/archive/a'],true);await made('hollow','nest/n1/n2','reports/none')(w);
+  let at=-1,seen=0,asks=0;w.$.ui.ask=async(_question,options)=>{asks++;return options[0];};
+  // The temporary folder may be a link, so the gate asks under its real name.
+  const inside=w.root.slice(w.root.lastIndexOf('/'))+'/';
+  for(const name of ['stat','list','exists']){const real=w.$.fs[name];w.$.fs[name]=async(path,...rest)=>{if(path.includes(inside) && seen++===at)throw Object.assign(new Error('EIO'),{code:'EIO'});return real(path,...rest);};}
+  // A check that throws is decided by the words of the call, as the hook does it.
+  const preferences=await loadProjectSettings(w.$,ctx),event={tool:'Bash',command};
+  const run=async()=>{
+   seen=0;const before=asks;let found;
+   try{found=(await enforceTool(w.$,ctx,event,{},'req'))?.deny;}
+   catch{found=(await fallbackTool(event,{...ctx,preferences}))?.deny;}
+   return found?'deny':asks>before?'ask':'allow';
+  };
+  await run();const calls=seen,missed=[];assert.ok(calls>0,command);
+  for(at=0;at<calls;at++)if(await run()==='allow')missed.push(at);
+  assert.deepEqual(missed,[],`${command}: of ${calls} calls`);
+ }
+});
+test('by words, every spelling of the search for empty folders is judged as before',async t=>{
+ for(const [target,command] of [['src','find src -empty -type d -delete'],['src','find src -type d -empty -print -delete'],['src/a.js','find src -empty -exec mv {} old \\;']]){
+  const {w,ctx}=await custom(t,[rule(target)],['src/a.js']),preferences=await loadProjectSettings(w.$,ctx);
+  assert.match((await fallbackTool({tool:'Bash',command},{...ctx,preferences}))?.deny ?? '',/could not be checked/,command);
+ }
+});
+test('a file written through a wildcard folder is written, not taken as a folder',async t=>{
+ await each(t,'d/y.tmp/**',{allow:['sed -i s/x/y/ */y.tmp','truncate -s 0 */y.tmp']},['d/y.tmp']);
+});
+test('a move under conditions that cannot be told asks under a rule about all of a folder too',async t=>{
+ await each(t,'full/**',{ask:['find full -type f -mtime +30 -exec mv {} x \\;']},['full/k']);
+});
+test('a path that goes up again behind a link is judged where it leads, not where it reads',async t=>{
+ const files=['releases/v1/app.js','releases/sub/k.js','releases/logs/a.log','releases/t','releases/old/z.tmp','src/a.js'];
+ const links=async w=>{await symlink('releases/v1',w.root+'/cur');await symlink('src/a.js',w.root+'/t');await symlink('src',w.root+'/e');await made('releases/e')(w);};
+ await each(t,'releases/sub/k.js',{deny:['cd cur && find ../sub -type f -exec rm {} +','find cur/../sub -name k.js -exec rm {} \\;','cd cur && find ../sub -name "*.js" -exec sed -i "" s/x/y/ {} \\;','cd cur && find ../sub -name k.js -delete'],
+  allow:['cd cur && find ../logs -type f -exec rm {} +']},files,links);
+ await each(t,'releases/logs/**',{deny:['cd cur && find ../logs -name "*.log" -exec rm {} \\;'],allow:['cd cur && find ../sub -name "*.js" -exec rm {} \\;']},files,links);
+ // The link of the same name where the path reads stays.
+ await each(t,'releases/t',{deny:['rm cur/../t','rm -f ./cur/../t','cd cur && rm ../t','X=cur/../t; rm $X','cd cur && git rm ../t','unlink cur/../t'],allow:['rm t']},files,links);
+ await each(t,'t',{allow:['rm cur/../t','cd cur && rm ../t'],deny:['rm t','rm src/../t']},files,links);
+ await each(t,'releases/e',{deny:['rmdir cur/../e','cd cur && rmdir ../e','rmdir -p cur/../e'],allow:['rmdir e']},files,links);
+ // What it empties, and what it leaves.
+ await each(t,'releases/old',{ask:['cd cur && rm ../old/z.tmp && rmdir ../old','cd cur && find ../old -type f -exec rm {} + ; rmdir ../old'],allow:['cd cur && rm ../t && rmdir ../old']},files,links);
+});
+test('find -exec in a folder the command does not name is a question, as -delete is',async t=>{
+ const files=['logs/v1/a.log','logs/v2/a.log'];
+ for(const command of ['V=$(ls logs | tail -1); find logs/$V -type f -exec rm {} +','V=$(printf v2); find logs/$V -name "*.log" -exec sed -i "" s/x/y/ {} \\;','read V <<< v2; find logs/$V -name "*.log" -exec rm {} \\;'])
+  await each(t,'logs/v1/a.log',{ask:[command]},files);
+ await each(t,'logs/v1/a.log',{deny:['V=v1; find logs/$V -type f -exec rm {} +','find logs/v* -type f -exec rm {} +'],allow:['V=v2; find logs/$V -type f -exec rm {} +']},files);
+});
+test('a link written with a closing slash is not taken by itself, and a wildcard git rm takes the link',async t=>{
+ const files=['src/a.js','P/x.js'],links=async w=>{await made('empty')(w);await symlink('empty',w.root+'/em');await symlink('src/a.js',w.root+'/t');await mkdir(w.root+'/P/bin');await symlink('../../src/a.js',w.root+'/P/bin/t');};
+ await each(t,'em',{allow:['rm em/','rm -f em/','unlink em/'],deny:['rm em']},files,links);
+ await each(t,'empty',{deny:['rm -d em/']},files,links);
+ await each(t,'src/a.js',{allow:['git rm P/*/t','rm P/*/t','git rm P/bin/t']},files,links);
+ await each(t,'P/bin/t',{deny:['git rm P/*/t','rm P/*/t']},files,links);
+ // Links that go leave the folder they lead into as it was, and empty the one they lie in.
+ await each(t,'src',{allow:['rm t P/bin/t && rmdir src','rm P/*/t && rmdir src']},files,links);
+ await each(t,'P/bin',{ask:['rm P/*/t && rmdir P/bin','git rm P/bin/t && rmdir P/bin']},files,links);
+ // A copy through a wildcard folder may keep a folder from being empty.
+ await each(t,'releases/e',{ask:['cp src/a.js rel*/e; rmdir releases/e'],deny:['cp src/a.js P; rmdir releases/e']},files,made('releases/e'));
+});
+test('find . in a folder reached through a link takes what is in it',async t=>{
+ const files=['src/b.js','src/deep/c.js','x.js'],links=async w=>{await symlink('src',w.root+'/cur');};
+ for(const command of ["cd cur && find . -name '*.js' -exec rm {} +","cd cur/. && find . -type f -exec rm {} \\;",'pushd cur && find . -type f -exec sed -i "" s/x/y/ {} +',"cd cur && find . -name '*.js' -delete",'cd cur && find ./ -type f -delete'])
+  for(const target of ['src/b.js','src/deep/c.js'])await each(t,target,{deny:[command]},files,links);
+ await each(t,'x.js',{allow:["cd cur && find . -name '*.js' -exec rm {} +"]},files,links);
+ // Without . find enters no link.
+ await each(t,'src/b.js',{allow:["find cur -name '*.js' -exec rm {} +","find cur -name '*.js' -delete"]},files,links);
+ await each(t,'src/none',{deny:['cd cur && find . -type d -empty -delete']},files,async w=>{await links(w);await made('src/none')(w);});
+});
+test('git rm reads .. in a path as text, and */ names folders only',async t=>{
+ const files=['releases/v1/app.js','releases/t','t','old/k.md'],links=async w=>{await made('emp')(w);await symlink('releases/v1',w.root+'/cur');await symlink('old/k.md',w.root+'/L');await symlink('old',w.root+'/F');};
+ await each(t,'t',{deny:['git rm cur/../t','git rm -r cur/../t'],allow:['cd cur && git rm ../t']},files,links);
+ await each(t,'releases/t',{allow:['git rm cur/../t'],deny:['cd cur && git rm ../t']},files,links);
+ await each(t,'old/k.md',{allow:['rm -d */','rm */']},files,links);
+ await each(t,'old',{allow:['unlink F/']},files,links);
+});
+test('Git putting back . in a folder reached through a link is judged in that folder',async t=>{
+ const files=['src/b.js','x.js'],links=async w=>{await symlink('src',w.root+'/cur');};
+ await each(t,'src/**',{deny:['cd cur && git checkout -- .','cd cur && git restore .','cd cur && git clean -fdx .']},files,links);
+ await each(t,'cur',{allow:['cd cur && git checkout -- .']},files,links);
 });

@@ -107,21 +107,26 @@ export async function purgeData($,ctx,all=false) {
     for (const [folder,names] of ledgers) await remove(`agent-arbiter/${folder}`,names);
     await held();
     const kept=await purgeManagedRuleFiles($,ctx,all);
+    // What an earlier try could tell is told too: this one may have found the catalogs gone.
+    left=left?{skipped:joined(left.skipped,kept.skipped),unsure:joined(left.unsure,kept.unsure),unsureRules:joined(left.unsureRules,kept.unsureRules),
+      movedRules:joined(left.movedRules,kept.movedRules),moved:[...left.moved,...kept.moved],unplaced:left.unplaced ?? kept.unplaced}:kept;
     await held();
     if (all) await remove('',['agent-arbiter']);
-    else {
-      await remove(`agent-arbiter/${own}`,(await $.fs.list(`${root}/${own}`)).map(entry=>entry.name).filter(name=>name!=='preferences.json.lock'));
-      await held();
-    }
-    return kept;
+    else await remove(`agent-arbiter/${own}`,(await $.fs.list(`${root}/${own}`)).map(entry=>entry.name).filter(name=>name!=='preferences.json.lock'));
+    if (!all) await held();
   };
-  let skipped;
+  const joined=(before,after)=>[...new Set([...before,...after])];
+  let left=null;
   try {
     // Whoever took a lock over may have written since: once it is done, all of it is deleted again.
-    for (let attempt=0;!skipped;attempt+=1) {
+    for (let attempt=0,done=false;!done;attempt+=1) {
       let begun=false;
-      try { skipped=await withRuleLock($,ctx,ctx=>withProjectLocks($,ctx,ids,ctx=>{begun=true;return erase(ctx);})); }
-      catch (error) { if (error?.code!==PROJECT_LOCK_BUSY || !begun || attempt>=2) throw error; }
+      try { await withRuleLock($,ctx,ctx=>withProjectLocks($,ctx,ids,ctx=>{begun=true;return erase(ctx);}));done=true; }
+      catch (error) {
+        if (error?.code===PROJECT_LOCK_BUSY && begun && attempt<2) continue;
+        // The catalogs may be gone by now, so what they said is told with the failure.
+        throw left?new Error([error.message,...leftLines(left)].join('\n')):error;
+      }
     }
   } finally { forgetCaches();resetDiscipline();resetJudge();forgetSnapshots(); }
   if (!all) await $.process.run(['/bin/rmdir',`${root}/${own}`]); // Fails when another session wrote there since.
@@ -129,7 +134,16 @@ export async function purgeData($,ctx,all=false) {
   resetEnforcement(all?null:ctx);
   try { $.ui.status(undefined); } catch { /* Best effort. */ }
   await refreshStatus($,ctx); // The band counts again: nothing it showed is left.
-  const summary=t('cmd.purged',{scope});
-  return {deleted:true,text:skipped.length
-    ? summary+'\n'+t('cmd.purgeRulesSkipped',{files:skipped.join(', ')}) : summary};
+  return {deleted:true,text:[t('cmd.purged',{scope}),...leftLines(left)].join('\n')};
+}
+// What a purge left of Arbiter's lines, or could not tell.
+function leftLines({skipped,unsure,unsureRules,movedRules,unplaced,moved}) {
+  const summary=[];
+  if (skipped.length) summary.push(t('cmd.purgeRulesSkipped',{files:skipped.join(', ')}));
+  if (unsureRules.length) summary.push(t('cmd.purgeUnsureRules',{files:unsureRules.join(', ')}));
+  if (movedRules.length) summary.push(t('cmd.purgeRulesMoved',{files:movedRules.join(', ')}));
+  if (unsure.length) summary.push(t('cmd.purgeUnsure',{files:unsure.join(', ')}));
+  for (const line of new Set(moved.map(item=>item.line))) summary.push(t('cmd.purgeMoved',{line,files:[...new Set(moved.filter(item=>item.line===line).map(item=>item.path))].join(', ')}));
+  if (unplaced) summary.push(t('cmd.purgeUnplaced',{line:unplaced}));
+  return summary;
 }

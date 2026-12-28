@@ -188,7 +188,7 @@ async function finishClassification($, ctx, work, settings) {
   const known = [...shown.map(rule => ({ key: rule.id, scope: rule.scope, text: rule.text, declined: true })),
     ...[...catalogs.global.rules, ...catalogs.project.rules, ...recent].filter(rule => !refused.has(rule.id))
       .map(rule => ({ key: rule.id, scope: rule.scope, text: rule.text })).slice(0, 48)];
-  const items = [], unseen = [], compared = known.map(rule => rule.key);
+  const items = [], unseen = [], compared = known.map(rule => rule.key), wordings = await Promise.all(known.map(rule => wordingOf(rule.text)));
   for (const finding of findings) {
     const prior = remembered.get(findingKey(finding));
     if (!prior) { unseen.push(finding); continue; }
@@ -210,7 +210,7 @@ async function finishClassification($, ctx, work, settings) {
     if (current.findLast(event => event.kind === 'rule.batch.started' && event.data.key === key)?.id !== work.startId) return null;
     const indices = findings.map(finding => finding.index);
     return emit($, work.origin, review.agentId, 'rule.batch', canonical([key, review.id, indices]), {
-      key, reviewId: review.id, turnId: review.turnId, startId: work.startId, indices, items, ...(unseen.length ? { compared } : {}), ...(receipt ? { evidenceIds: [receipt.id] } : {}),
+      key, reviewId: review.id, turnId: review.turnId, startId: work.startId, indices, items, ...(unseen.length ? { compared, wordings } : {}), ...(receipt ? { evidenceIds: [receipt.id] } : {}),
       ...await knownLosses($, ctx, invalid),
     });
   });
@@ -268,19 +268,67 @@ function alike(left, right) {
   const a = wordsOf(left), b = wordsOf(right), shared = [...a].filter(word => b.has(word)).length;
   return shared > 0 && shared / (a.size + b.size - shared) >= 0.5;
 }
+// Bind the comparison to the exact instruction sent to the model.
+const wordingOf = async text => (await digest(text ?? '')).slice(0, 16);
+// One side of a pair as a claim notes it. Other words make it another pair.
+const sideOf = async (id, text) => ({ id, words: await wordingOf(text) });
+const sideKey = ({ id, words }) => canonical([id, words]);
+function proposedWordings(items) {
+  const wordings = new Map();
+  for (const { id, text } of items) if (text) wordings.set(id, (wordings.get(id) ?? new Set()).add(text));
+  return wordings;
+}
+const onlyWording = (wordings, { id, text }) => [...wordings.get(id) ?? []].every(other => other === text);
 // What the model answered about two rules, when a finding was classified or in a later
-// comparison: true for the same behavior, false for a different one. "Same" is final.
-function comparisons({ batches, list }) {
-  const answers = new Map();
-  const record = (left, right, same) => { const pair = canonical([left, right].sort()); if (left !== right) answers.set(pair, same || answers.get(pair) === true); };
+// comparison: true for the same behavior, false for a different one. A comparison outweighs what
+// was said at classification. Where several sessions compared the same two, the one that asked last
+// counts, in whatever order they replied; an earlier one's answer still does when the last gave none.
+// An answer holds for the words the model was given. Where those were not noted, as up to version
+// 1.7.14, it counts only while no other words were ever proposed under that key.
+// texts: the words that will be asked about, beside those of the proposals. Asks with { id, text }.
+async function comparisons({ batches, list }, texts) {
+  const answers = new Map(), digests = new Map(), items = batches.flatMap(itemsOf);
+  const wordings = proposedWordings(items);
+  for (const text of ['', ...texts, ...items.map(item => item.text)]) {
+    const wording = text ?? '';
+    if (!digests.has(wording)) digests.set(wording, await wordingOf(wording));
+  }
+  const pairKey = (left, right) => canonical([left, right].map(sideKey).sort());
+  const record = (left, right, same, asked = -Infinity) => {
+    const pair = pairKey(left, right), prior = answers.get(pair);
+    if (left.id === right.id || prior?.asked > asked) return;
+    answers.set(pair, { asked, same: same || prior?.asked === asked && prior.same });
+  };
   for (const batch of batches) {
-    const fresh = itemsOf(batch).filter(item => item.distinct);
-    for (const item of fresh) for (const id of [...batch.data.compared ?? [], ...fresh.map(other => other.id)]) record(item.id, id, false);
+    const fresh = itemsOf(batch).filter(item => item.distinct).map(({ id, text }) => ({ id, words: digests.get(text ?? '') }));
+    const compared = (batch.data.compared ?? []).map((id, index) => ({ id, words: batch.data.wordings?.[index] ?? null }));
+    for (const item of fresh) for (const side of [...compared, ...fresh]) record(item, side, false);
   }
-  for (const { data } of list.filter(event => event.kind === 'rule.compared')) for (const item of data.items) {
-    for (const id of data.declined) if (item.same === null || item.same === id) record(item.id, id, item.same === id);
+  // Version 1.7.13 noted no claim. One that is noted but gone was damaged: its reply says when it was
+  // made, and one of version 1.7.14, which does not, is outweighed by any other answer.
+  const places = new Map(list.map((event, index) => [event.id, index])), replies = list.filter(event => event.kind === 'rule.compared');
+  const closed = new Set(replies.map(event => event.data.claim));
+  const open = list.filter(event => event.kind === 'rule.compare.started' && event.data.asked && !closed.has(event.id) && Date.now() - event.occurredAt < CLAIM_MS)
+    .map(({ id, data: { asked } }) => ({ place: places.get(id), ...asked }));
+  const claims = new Map(list.filter(event => event.kind === 'rule.compare.started').map(event => [event.id, event.data.asked]));
+  const among = (sides, { id, words }) => sides.some(side => side.id === id && (words === null || side.words === words));
+  const before = time => { const next = list.findIndex(event => !(event.occurredAt <= time)); return (next < 0 ? list.length : next) - 1 + (time ?? 0) / 1e14; };
+  for (const { id: reply, data } of replies) {
+    const asked = data.claim ? places.get(data.claim) ?? before(data.askedAt) : places.get(reply), given = data.asked ?? claims.get(data.claim);
+    const side = (sides, id) => sides?.find(other => other.id === id) ?? { id, words: null };
+    // While a later session still waits for its answer about the same two, nothing is settled.
+    for (const item of data.items) for (const id of data.declined) {
+      const rule = side(given?.rules, item.id), other = side(given?.declined, id);
+      if ((item.same === null || item.same === id) && !open.some(claim => claim.place > asked && among(claim.rules, rule) && among(claim.declined, other))) record(rule, other, item.same === id, asked);
+    }
   }
-  return (left, right) => answers.get(canonical([left, right].sort()));
+  const forms = side => [digests.get(side.text ?? ''), ...(onlyWording(wordings, side) ? [null] : [])]
+    .map(words => ({ id: side.id, words }));
+  return (left, right) => {
+    const found = forms(left).flatMap(one => forms(right).map(other => answers.get(pairKey(one, other)))).filter(Boolean);
+    const last = Math.max(...found.map(answer => answer.asked));
+    return found.length ? found.some(answer => answer.asked === last && answer.same) : undefined;
+  };
 }
 // The project rules a confirmed finding supports, whatever newer or unanswered findings of
 // the same project rule say. Only turns with a confirmed finding count towards the number it
@@ -375,16 +423,18 @@ async function automaticRules($, ctx, read) {
   if (ctx.authError || settings.autoRules !== true || settings.mode === 'off' || (await ruleLocations($, ctx)).repo) return null;
   const { events, invalid } = read ?? await readProject($, ctx), losses = await lostRecords($, ctx, invalid);
   const saved = await ruleCatalogs($, ctx);
-  const state = classifyState(events, ctx.projectId), declined = declinedRules(state, saved, await activeRuleCatalogs($, ctx, saved), losses), same = comparisons(state);
+  const state = classifyState(events, ctx.projectId), declined = declinedRules(state, saved, await activeRuleCatalogs($, ctx, saved), losses);
+  const same = await comparisons(state, declined.map(rule => rule.text));
   const kept = [...saved.project.rules, ...saved.global.rules], taken = new Set(kept.map(rule => rule.id)), worded = new Set(kept.map(rule => comparable(rule.text)));
   for (const decision of state.closed.values()) for (const { id } of decision.approved ?? []) taken.add(id);
   for (const [batchId, intent] of state.intents) if (!state.closed.has(batchId)) for (const item of intent.items ?? []) taken.add(item.id);
-  const refused = rule => declined.some(other => other.id === rule.id || same(rule.id, other.id) ||
+  const compared = (rule, other) => same({ id: rule.id, text: rule.item.text }, other);
+  const refused = rule => declined.some(other => other.id === rule.id || compared(rule, other) ||
     [...rule.claims].some(claim => other.claims.has(claim)) || [...rule.texts].some(text => [...other.texts].some(old => old === text || alike(old, text))));
   const ready = [], unproven = [];
   for (const rule of confirmedRules(state, losses)) {
     if (taken.has(rule.id) || worded.has(comparable(rule.item.text)) || refused(rule)) continue;
-    const missing = declined.filter(other => same(rule.id, other.id) === undefined);
+    const missing = declined.filter(other => compared(rule, other) === undefined);
     if (missing.length) unproven.push({ ...rule, missing }); else ready.push(rule.item);
   }
   return { settings, events, ready, unproven, knownLost: losses.map(loss => loss.key) };
@@ -417,17 +467,17 @@ export async function autoApproveRules($, ctx) {
 // held: a record lost since the rule was saved may have said so, or may have held another basis
 // of a rule that seems to have none. The rule stays saved, but no agent gets it until a finding
 // is confirmed again or the person removes it.
-function automaticBasis(events, ctx, rules, losses) {
+async function automaticBasis(events, ctx, rules, losses) {
   const gone = [], held = [], automatic = rules.filter(rule => rule.auto);
   if (!automatic.length) return { gone, held };
-  const state = classifyState(events, ctx.projectId), same = comparisons(state), certain = confirmedSince(state, losses);
+  const state = classifyState(events, ctx.projectId), same = await comparisons(state, automatic.map(rule => rule.text)), certain = confirmedSince(state, losses);
   const confirmed = new Set(state.list.filter(event => event.kind === 'judge.decision' && event.data.decision === 'confirmed')
     .map(event => canonical([event.data.reviewId, event.data.finding])));
   for (const rule of automatic) {
     let backed = false, sure = outlasts(losses, rule.knownLost, rule.activeAt), wrong = false;
     const complete = sure;
     for (const batch of state.batches) for (const item of itemsOf(batch)) {
-      if (item.id !== rule.id && !same(item.id, rule.id) && !(item.text && comparable(item.text) === comparable(rule.text))) continue;
+      if (item.id !== rule.id && !same(item, rule) && !(item.text && comparable(item.text) === comparable(rule.text))) continue;
       const finding = state.reviews.get(batch.data.reviewId)?.findings[item.index];
       if (finding?.state === 'confirmed') { backed = true; sure ||= certain(finding); }
       wrong ||= finding?.state === 'dismissed' && confirmed.has(canonical([batch.data.reviewId, item.index]));
@@ -441,14 +491,15 @@ function automaticBasis(events, ctx, rules, losses) {
 // so no agent gets any of these rules (rulesToSupply).
 export async function heldRules($, ctx, { events, invalid }, rules) {
   const losses = await lostOrUnread($, ctx, invalid);
-  return { ids: automaticBasis(events, ctx, rules, losses).held, unread: losses === UNREAD };
+  return { ids: (await automaticBasis(events, ctx, rules, losses)).held, unread: losses === UNREAD };
 }
 
 // Take back the rules whose basis is gone, whether or not saving is still switched on. A rule
 // the person approved is never among them. The answer is final under the project lock, as for saving.
 export async function dropUnsupportedRules($, ctx) {
   if (ctx.authError) return 0;
-  const gone = async ({ events, invalid }) => automaticBasis(events, ctx, (await ruleCatalogs($, ctx)).project.rules, await lostRecords($, ctx, invalid)).gone;
+  const gone = async ({ events, invalid }) =>
+    (await automaticBasis(events, ctx, (await ruleCatalogs($, ctx)).project.rules, await lostRecords($, ctx, invalid))).gone;
   if (!(await ruleCatalogs($, ctx)).project.rules.some(rule => rule.auto) || !(await gone(await readProject($, ctx))).length) return 0;
   const count = await withRuleLock($, ctx, ctx => withProjectEvents($, ctx, async (events, invalid) => {
     const ids = await gone({ events, invalid });
@@ -468,7 +519,7 @@ export async function rulesToSupply($, ctx, prompt, role, includeGlobal) {
   if (automatic.length) try {
     if (ctx.authError) throw new Error('Authenticated evidence unavailable');
     const { events, invalid } = await readProject($, ctx);
-    ({ gone, held } = automaticBasis(events, ctx, automatic, await lostRecords($, ctx, invalid)));
+    ({ gone, held } = await automaticBasis(events, ctx, automatic, await lostRecords($, ctx, invalid)));
   } catch { gone = automatic.map(rule => rule.id); unread = true; }
   const rules = await rulesForPrompt($, ctx, prompt, role, includeGlobal, { catalogs, withheld: new Set([...gone, ...held]) });
   return { ...rules, held, warnings: unread ? [...rules.warnings, t('pane.autoRulesUnread')] : rules.warnings };
@@ -478,28 +529,48 @@ export async function rulesToSupply($, ctx, prompt, role, includeGlobal) {
 // that a long list left out: ask about the missing pairs and keep the answers. Without the
 // judge, or without an answer, such a rule waits for the person.
 const comparing = new Map();
-// What is asked about one rule. Other words, or another rule turned down, make it a new question.
+// What versions 1.7.13 and 1.7.14 noted of a question: one rule and all it was to be compared with.
 const questionOf = rule => digest(canonical([rule.id, comparable(rule.item.text),
   rule.missing.slice(0, DECLINED_SHOWN).map(other => canonical([other.id, comparable(other.text ?? '')])).sort()]));
-// What may be asked now, the least tried first. A session claims its questions in the ledger before
-// it asks, and the claim is the try, whether or not its session lives to record a reply; version
-// 1.7.13 kept only the tries without an answer. An open claim holds its questions until its lease ends.
+// What may be asked now, the least tried first. A session claims the pairs it asks about in the ledger
+// before it asks, and the claim is the try, whether or not its session lives to record a reply. An open
+// claim holds its pairs until its lease ends: a rule is asked about with the others it still misses.
+// A pair that was tried often enough is asked again only beside a new one, or once the model has given
+// an answer about its rule since: each answer settles a pair, so this comes to an end.
 async function openQuestions($, ctx, passed, read) {
   const { settings, events, unproven = [] } = await automaticRules($, ctx, read) ?? {};
   if (!unproven.length || !judging(settings)) return { settings, waiting: [] };
-  const tried = new Map(), held = new Set(), waiting = [];
+  const tried = new Map(), held = new Set(), claims = [], waiting = [], answered = new Map();
   const closed = new Set(events.filter(event => event.kind === 'rule.compared').map(event => event.data.claim));
-  for (const event of events) {
-    const claim = event.kind === 'rule.compare.started';
+  for (const [at, event] of events.entries()) {
+    if (event.kind === 'rule.compared') for (const { id } of event.data.items) answered.set(id, at);
+    const claim = event.kind === 'rule.compare.started', open = claim && !closed.has(event.id) && Date.now() - event.occurredAt < CLAIM_MS;
+    if (claim && event.data.asked) {
+      claims.push({ at, open, rules: new Set(event.data.asked.rules.map(sideKey)), declined: new Set(event.data.asked.declined.map(sideKey)) });
+      continue;
+    }
     const questions = claim ? event.data.questions : event.kind === 'rule.compared' && !event.data.claim && event.data.unanswered || [];
     for (const question of questions) {
-      tried.set(question, (tried.get(question) ?? 0) + 1);
-      if (claim && !closed.has(event.id) && Date.now() - event.occurredAt < CLAIM_MS) held.add(question);
+      tried.set(question, [...tried.get(question) ?? [], at]);
+      if (open) held.add(question);
     }
   }
+  const sides = new Map();
+  for (const { missing } of unproven) for (const other of missing) if (!sides.has(other.id)) sides.set(other.id, await sideOf(other.id, other.text));
+  const wordings = proposedWordings(events.filter(event => event.kind === 'rule.batch').flatMap(itemsOf));
   for (const rule of unproven) {
-    const question = await questionOf(rule), tries = tried.get(question) ?? 0;
-    if (!passed.has(rule.id) && !held.has(question) && tries < COMPARE_TRIES) waiting.push({ ...rule, question, tries });
+    const question = await questionOf(rule), side = await sideOf(rule.id, rule.item.text), since = answered.get(rule.id) ?? -1;
+    // Older questions normalized punctuation and case. Their claims apply only when every side has one recorded wording.
+    const legacy = tried.has(question) && onlyWording(wordings, rule.item) &&
+      rule.missing.slice(0, DECLINED_SHOWN).every(other => onlyWording(wordings, other));
+    if (passed.has(rule.id) || (legacy && held.has(question))) continue;
+    const about = claims.filter(claim => claim.rules.has(sideKey(side)));
+    const earlier = legacy ? tried.get(question).filter(at => at > since).length : 0;
+    const missing = rule.missing.map(other => {
+      const pair = sides.get(other.id), asked = about.filter(claim => claim.declined.has(sideKey(pair)));
+      return { ...other, side: pair, tries: earlier + asked.filter(claim => claim.at > since).length, open: asked.some(claim => claim.open) };
+    }).filter(other => !other.open).sort((left, right) => left.tries - right.tries);
+    if (missing.length && missing[0].tries < COMPARE_TRIES) waiting.push({ ...rule, missing, question, side, tries: missing[0].tries });
   }
   return { settings, waiting: waiting.sort((left, right) => left.tries - right.tries) };
 }
@@ -517,15 +588,19 @@ async function compareDeclined($, ctx) {
       const work = await withProjectEvents($, ctx, async (events, invalid) => {
         const { settings, waiting } = await openQuestions($, ctx, passed, { events, invalid });
         if (!waiting.length) return null;
-        // One call compares with the declined rules the first one misses. A rule that misses none
-        // of them is not put to the model about its own question, so it is not claimed or charged.
+        // One call compares with the declined rules the first one misses, and takes along the rules that
+        // miss all of these too: a pair that has its answer, or waits for one, is not put to the model.
         const declined = waiting[0].missing.slice(0, DECLINED_SHOWN), ids = declined.map(rule => rule.id);
-        const rules = waiting.filter(rule => rule.missing.slice(0, DECLINED_SHOWN).some(other => ids.includes(other.id))).slice(0, 12);
-        const claim = await emit($, ctx, null, 'rule.compare.started', crypto.randomUUID(), { questions: rules.map(rule => rule.question) });
-        return { settings, rules, declined, ids, claim };
+        const rules = waiting.filter(({ missing }) => {
+          const own = missing.filter(other => ids.includes(other.id));
+          return own.length === ids.length && own[0].tries < COMPARE_TRIES;
+        }).slice(0, 12);
+        const asked = { rules: rules.map(rule => rule.side), declined: declined.map(rule => rule.side) };
+        const claim = await emit($, ctx, null, 'rule.compare.started', crypto.randomUUID(), { questions: rules.map(rule => rule.question), asked });
+        return { settings, rules, declined, ids, claim, asked, askedAt: Date.now() };
       });
       if (!work) continue;
-      const { settings, rules, declined, ids, claim } = work;
+      const { settings, rules, declined, ids, claim, asked, askedAt } = work;
       comparing.set(ctx.projectId, true);
       const brief = ({ id, text, claim }) => ({ key: id, text, claim: redact(claim ?? '').slice(0, 220) });
       // A reply that is missing or unusable answers nothing, and the waiting rules get their turn.
@@ -541,7 +616,7 @@ async function compareDeclined($, ctx) {
       const unanswered = rules.filter(rule => !items.some(item => item.id === rule.id));
       for (const rule of unanswered) passed.add(rule.id);
       await withRecord($, ctx, claim, () => emit($, ctx, null, 'rule.compared', crypto.randomUUID(),
-        { claim, items, declined: ids, ...(unanswered.length ? { unanswered: unanswered.map(rule => rule.question) } : {}) }));
+        { claim, askedAt, asked, items, declined: ids, ...(unanswered.length ? { unanswered: unanswered.map(rule => rule.question) } : {}) }));
       if (items.length) await autoApproveRules($, ctx);
     }
   } finally { comparing.delete(ctx.projectId); }

@@ -9,7 +9,7 @@ export const RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BATCH = 100;
 // Only these kinds are ever removed; a kind not listed here is kept.
-const ROUTINE = new Set(['tool.request', 'tool.result', 'turn.complete', 'session.start', 'spawn.request',
+const ROUTINE = new Set(['tool.request', 'tool.result', 'tool.background', 'turn.complete', 'session.start', 'spawn.request',
   'judge.reservation', 'judge.reservation.released', 'judge.check', 'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
 
 // The losses that may have changed what the ledger says about findings, practices and rules: a

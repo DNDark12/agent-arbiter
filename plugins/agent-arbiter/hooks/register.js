@@ -6,7 +6,7 @@ import { classifyTool } from './action.js';
 import { actorSentence, stopForHandover } from './prison.js';
 import { enforceSpawn, rememberSpawn } from './spawn.js';
 import { handleCourt, observing, currentEnforcement, enforcementArmed, courtDisabled, setMasterEnabled } from './controls.js';
-import { emit, forgetCaches, readProject, readProjectShared } from './events.js';
+import { emit, forgetCaches, readProject, readProjectShared, withProjectEvents, withRecord } from './events.js';
 import { canonical, digest, openStore, replay, STORE_DELETED } from './ledger.js';
 import { redact, fileMetadata } from './privacy.js';
 import { observationContext as context, missingTools, platformSupported } from './context.js';
@@ -20,9 +20,9 @@ import { reduceReviews } from './judge.js';
 import { rememberBrief, rememberMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun } from './judge.js';
 import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
-import { beginActivity, beginWait, endActorActivity, forgetActivity, recordOutputRate } from './notes.js';
+import { beginActivity, beginWait, endActorActivity, endBackgroundCommand, endedTask, startedTask, forgetActivity, recordOutputRate, startBackgroundCommand } from './notes.js';
 import { settleReviews } from './auto-review.js';
-import { chainedChecks, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
+import { calledNames, chainedChecks, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
 import { reportRuleWarnings } from './rule-files.js';
@@ -39,6 +39,13 @@ function keepDelivery(map, key, value) {
   map.delete(key);
   map.set(key, value);
   if (map.size > 256) map.delete(map.keys().next().value);
+}
+// A fast task can finish before its launch reply is recorded. Keep that notice only
+// in memory until the matching start exists in the same generation of the ledger.
+const earlyTaskEnds = new Map(), resumingTasks = new Map();
+const taskEndKey = (ctx, task, callId = null) => JSON.stringify([ctx.dataRoot, ctx.projectId, ctx.sessionId, ctx.mark, task, callId]);
+function recordTaskEnd($, ctx, ended, toolCallId) {
+  return emit($, ctx, null, 'tool.background', `${ended.task}:${boot}:${++sequence}`, { ...ended, toolCallId });
 }
 let failures = 0;
 // The sessions whose ledger could not be opened: the person knows.
@@ -290,6 +297,28 @@ export const register = (on, options = {}) => {
     return result;
   }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter spawn gate failed.'}:next(e));
 
+  on('session.receive', async ($, e, next) => {
+    if (e.origin?.kind === 'task-notification') {
+      try { endBackgroundCommand($, await $.session.id(), e.text); }
+      catch { /* Activity display never affects delivery. */ }
+      const ended = endedTask(e.text);
+      if (ended) try {
+        if (await collecting($)) {
+          const ctx = await projectContext($);
+          if (ctx.mark) await withProjectEvents($, ctx, async events => {
+            const resuming = resumingTasks.get(taskEndKey(ctx, ended.task));
+            const launch = events.findLast(event => event.sessionId === ctx.sessionId &&
+              event.kind === 'tool.result' && event.data.background === ended.task &&
+              event.data.toolCallId && (!resuming || event.data.toolCallId === resuming));
+            if (launch) await recordTaskEnd($, ctx, ended, launch.data.toolCallId);
+            else keepDelivery(earlyTaskEnds, taskEndKey(ctx, ended.task, resuming), ended);
+          });
+        }
+      } catch (error) { await warn($, error); }
+    }
+    return next(e);
+  });
+
   on('tool.call', async ($, e, next) => {
     if (!await collecting($)) return next(e);
     let ctx, requestId;
@@ -326,6 +355,7 @@ export const register = (on, options = {}) => {
         const executable = e.command.trim().match(/^[A-Za-z0-9_./-]+/);
         data.command = executable ? `${redact(executable[0])} [arguments redacted]` : '[redacted]';
       }
+      try { const names = calledNames(e); if (names.length) data.names = names; } catch { /* Only the history shows them. */ }
       if (['Write', 'Edit', 'NotebookEdit'].includes(e.tool)) {
         const path = e.file_path || e.notebook_path;
         if (typeof path === 'string') data.file = await fileMetadata(ctx.root, path, $, ctx.sessionRoot);
@@ -369,9 +399,16 @@ export const register = (on, options = {}) => {
     const wrote = ctx && data.file?.path ? await beginWrite($, ctx, actor, data.file.path) : null;
     const prompt = !actor && (e.tool === 'AskUserQuestion' ? 'question' : e.tool === 'ExitPlanMode' ? 'plan' : null);
     const settle = ctx && prompt && next.origin?.plugin !== $.plugin.name ? beginWait($, ctx, actor, key, prompt) : null;
+    const resumeId = e.tool === 'Agent' ? e.resume?.agentId : null;
+    const resuming = ctx?.mark && data.toolCallId && typeof resumeId === 'string' ? taskEndKey(ctx, resumeId) : null;
+    if (resuming) keepDelivery(resumingTasks, resuming, data.toolCallId);
+    const forgetResume = () => {
+      if (resuming && resumingTasks.get(resuming) === data.toolCallId) resumingTasks.delete(resuming);
+    };
     let result;
     try { result = await next(e); }
     catch (error) {
+      forgetResume();
       try { if (ctx) await emit($, ctx, actor, 'tool.result', key, { ...data, status: 'exception' }); } catch (error) { await warn($, error); }
       throw error;
     } finally {
@@ -393,6 +430,9 @@ export const register = (on, options = {}) => {
         void refreshStatus($, ctx);
       }
     }
+    if (ctx && e.tool === 'Bash' && !result.deny && !result.isError) {
+      startBackgroundCommand($, ctx.sessionId, result.result?.backgroundTaskId);
+    }
     // A line joined by && that succeeded ran its checks to the end, though it is no single command.
     const chained=judgedCheck && !check?.key && !result.deny && verificationResult({key:true},result).outcome==='passed'?chainedChecks(e.command):[];
     // Otherwise the numbers its test runner printed say more than that a check was there.
@@ -403,11 +443,28 @@ export const register = (on, options = {}) => {
     // A spawn the Arbiter moved to another model: say so to whoever started it.
     const spawnNote=e.tool_use_id && !result.deny?takeSpawnNote(e.tool_use_id):null;
     if(spawnNote)result={...result,context:[...(Array.isArray(result.context)?result.context:[]),spawnNote]};
-    try { if (ctx) await emit($, ctx, actor, 'tool.result', key, { ...data,
-      head: await gitHead($, ctx.root), outputHash: await digest(canonical(JSON.parse(JSON.stringify(result)))),
-      exitCode: Number.isInteger(result.result?.exitCode) ? result.result.exitCode : null,
-      exitCodeStatus: Number.isInteger(result.result?.exitCode) ? 'reported' : 'unavailable',
-      status: result.deny ? 'denied' : result.isError ? 'error' : 'completed' }); } catch (error) { await warn($, error); }
+    try {
+      if (ctx) {
+        const background = !result.deny && !result.isError && startedTask(result.result);
+        const payload = { ...data,
+          head: await gitHead($, ctx.root), outputHash: await digest(canonical(JSON.parse(JSON.stringify(result)))),
+          exitCode: Number.isInteger(result.result?.exitCode) ? result.result.exitCode : null,
+          exitCodeStatus: Number.isInteger(result.result?.exitCode) ? 'reported' : 'unavailable',
+          status: result.deny ? 'denied' : result.isError ? 'error' : 'completed',
+          ...(background && { background }) };
+        if (background && requestId) await withRecord($, ctx, requestId, async () => {
+          await emit($, ctx, actor, 'tool.result', key, payload);
+          const pending = taskEndKey(ctx, background, resuming ? data.toolCallId : null);
+          const ended = earlyTaskEnds.get(pending);
+          if (ended && data.toolCallId) {
+            await recordTaskEnd($, ctx, ended, data.toolCallId);
+            earlyTaskEnds.delete(pending);
+          }
+        });
+        else await emit($, ctx, actor, 'tool.result', key, payload);
+      }
+    } catch (error) { await warn($, error); }
+    finally { forgetResume(); }
     if (ctx?.preferences.checklist && !actor && NATIVE_TASKS.has(e.tool)) {
       try {
         const op = await nativeOperation(e, result);

@@ -4,7 +4,7 @@
 import { roleOf } from './roles.js';
 import { digest } from './ledger.js';
 import { redact } from './privacy.js';
-import { andChain, literalCommandWords } from './bash-risk.js';
+import { analyzeBash, andChain, literalCommandWords } from './bash-risk.js';
 
 // A run with no recorded end this long after its last sign of life is not
 // shown as running: its session most likely ended without saying so.
@@ -229,11 +229,55 @@ export function sessionMetrics(events) {
       turns.some(({ data }) => !Number.isFinite(data.usage?.input_tokens) || !Number.isFinite(data.usage?.output_tokens)) };
 }
 
-const topTools = calls => Object.entries(calls.reduce((counts, event) => {
-  const tool = typeof event.data?.tool === 'string' ? event.data.tool : '?';
-  counts[tool] = (counts[tool] ?? 0) + 1;
-  return counts;
-}, {})).sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1)).map(([tool, count]) => ({ tool, count }));
+// The programs a call may be named after. Whatever else stands where a program could, such as the value
+// of an option or a word to match, may be a secret, so no other name is kept.
+const PROGRAMS = new Set(('ack ag ansible ansible-playbook apk apt apt-get artisan awk aws az base64 bash bat bazel biome black brew bun bunx bundle bzip2 cargo cat chgrp chmod chown ' +
+  'claude clang clear cmake cmp codex column comm composer copilot corepack cp crontab curl cut cypress dart dash date dd deno df diff dig dirname basename docker docker-compose dotnet du echo ' +
+  'egrep env esbuild eslint expect expr fd ffmpeg ffprobe fgrep file find flake8 flutter fold gcc gcloud gem gh git gitleaks glab go golangci-lint gofmt gradle gradlew grep gunzip gzip head helm heroku hexdump ' +
+  'hostname htop http iconv id identify ifconfig install java javac jest join jq just kill killall kotlinc ktlint kubectl launchctl less ln ls lsof magick make md5 md5sum mise mkdir mkfifo mktemp mocha more mv mvn mvnw ' +
+  'mypy mysql mysqldump nc netstat next nginx nice ninja nl node nohup npm npx nslookup nuxt nvm open openssl osascript oxlint pandoc paste patch pbcopy pbpaste perl pest pg_dump pg_restore pgrep php phpstan phpunit ' +
+  'pint ping pip pip3 pipenv pkill plutil playwright pnpm pnpx podman poetry prettier printenv printf prisma ps psql pwd pylint pytest python python3 qlmanage rake readlink realpath redis-cli rev rg rmdir rm rollup rsync ' +
+  'rspec rtk rubocop ruby ruff rustc rustfmt rustup scp screen sed seq sh sha256sum shasum shellcheck shfmt sips sleep sort source split sqlite3 ssh ssh-keygen stat strings stylelint sudo supabase svn swift swiftlint ' +
+  'swift-format sw_vers sync systemctl tac tail tar tee terraform test time timeout tmux tofu top touch tr tree truncate ts-node tsc tsx turbo uname uniq unlink unzip uptime uv uvx vercel vi vim vite vitest vue-tsc ' +
+  'watch watchman wc webpack wget which who whoami wrangler xargs xcodebuild xcrun xxd yamllint yarn yes yq zip zsh zstd').split(' '));
+// How many programs of one command are named, and how much of a command is read for them.
+const MAX_NAMES = 12, MAX_READ = 4000;
+const programOf = command => {
+  const name = command.split(/\s/, 1)[0].split('/').at(-1);
+  return PROGRAMS.has(name) ? name : null;
+};
+// What a call of a general tool was for, by name: the programs a shell command runs, the skill, the agent.
+export function calledNames(e) {
+  if (e.tool === 'Bash' && typeof e.command === 'string') {
+    return [...new Set(analyzeBash(e.command.slice(0, MAX_READ)).commands.map(programOf).filter(Boolean))].slice(0, MAX_NAMES);
+  }
+  const name = e.tool === 'Skill' ? e.skill : e.tool === 'Agent' ? e.subagent_type : null;
+  // A file is named by its path, which says more than what was called.
+  return typeof name === 'string' && /^\w(?:[\w:./-]{0,99})$/.test(name) && !/\.\.|^[a-z]:[\\/]|\.md$/i.test(name) ? [redact(name)] : [];
+}
+const NAMED_TOOLS = new Set(['Bash', 'Skill', 'Agent']);
+const byCount = (left, right) => right.count - left.count || (left.name < right.name ? -1 : 1);
+// background: the call left something running, and nothing says how that ended.
+const OUTCOMES = { completed: 'ok', error: 'failed', exception: 'failed', failed: 'failed', denied: 'denied', stopped: 'stopped', background: 'background' };
+// Each tool with how its calls ended, the most used first. names: what they were for, where that was
+// recorded; unnamed: the calls that do not say.
+function toolUse(calls, statuses) {
+  const tools = new Map();
+  for (const { data } of calls) {
+    const tool = typeof data.tool === 'string' ? data.tool : '?', status = data.toolCallId ? statuses.get(data.toolCallId) : null;
+    if (!tools.has(tool)) tools.set(tool, { name: tool, count: 0, ok: 0, failed: 0, denied: 0, stopped: 0, background: 0, open: 0, unnamed: 0, names: new Map() });
+    const item = tools.get(tool);
+    item.count += 1;
+    item[OUTCOMES[status] ?? 'open'] += 1;
+    if (!NAMED_TOOLS.has(tool)) continue;
+    // Records of 1.7.14 and earlier hold only the first program of a command.
+    const names = Array.isArray(data.names) ? data.names : [typeof data.command === 'string' ? programOf(data.command) : null].filter(Boolean);
+    if (!names.length) item.unnamed += 1;
+    for (const name of names) item.names.set(name, (item.names.get(name) ?? 0) + 1);
+  }
+  return [...tools.values()].sort(byCount).map(({ name: tool, names, ...counts }) =>
+    ({ tool, ...counts, names: [...names].map(([name, count]) => ({ name, count })).sort(byCount) }));
+}
 
 // One model can be named with a date or a context size after it.
 const modelKey = model => model.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
@@ -292,6 +336,14 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
     }
   }
   const { periods, periodOf } = mainPeriods(byAgent.get(null) ?? [], currentModel);
+  // Each launch has its own outcome, even when a resumed agent reuses the same task ID.
+  const ended = new Map(list.filter(event => event.kind === 'tool.background').map(event => [event.data.toolCallId, event.data.status]));
+  const statuses = new Map(list.filter(event => event.kind === 'tool.result' && event.data.toolCallId)
+    .map(({ data }) => {
+      if (data.background) return [data.toolCallId, ended.get(data.toolCallId) ?? 'background'];
+      const failed = data.tool === 'Bash' && data.status === 'completed' && Number.isInteger(data.exitCode) && data.exitCode !== 0;
+      return [data.toolCallId, failed ? 'error' : data.status];
+    }));
   const agents = [...spawns].map(([agentId, { first, latest }]) => {
     const own = byAgent.get(agentId) ?? [], request = requests.get(first.data.spawnAttemptId);
     const lastStart = requests.get(latest.data.spawnAttemptId)?.occurredAt ?? latest.occurredAt;
@@ -312,7 +364,7 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       model: end?.data.model ?? latest.data.citizen?.resolvedModel ?? first.data.citizen?.resolvedModel ?? null,
       role: first.data.profile?.runRole ?? roleOf(name), difficulty: first.data.profile?.difficulty ?? null,
       durationMs: Number.isFinite(end?.data.durationMs) ? end.data.durationMs : end ? end.occurredAt - startedAt : null,
-      calls: calls.length, tools: topTools(calls),
+      calls: calls.length, tools: toolUse(calls, statuses),
       files: [...new Set(calls.map(event => event.data.file?.path).filter(path => typeof path === 'string'))].length,
       violations: violations.map(record => ({ id: record.id, sanction: record.sanction, status: record.status, ruleIds: record.ruleIds ?? [] })),
       detained: violations.some(record => record.sanction === 'detain' && record.status === 'active'),
@@ -330,7 +382,8 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
 
 // Parent rows precede their descendants; the UI can repeat the ancestors when
 // a page starts in the middle of a branch. Unlinked records get their own root.
-// periods: the main agent's, one tree each; among several, one without agents keeps a row.
+// periods: the main agent's, one tree each, the newest first like the agents in it; among several, one
+// without agents keeps a row.
 export function agentTreeRows(agents, periods = []) {
   const ordered = [...agents].sort((left, right) => right.startedAt - left.startedAt);
   const ids = new Set(ordered.map(agent => agent.agentId)), children = new Map(), missing = [];
@@ -354,7 +407,7 @@ export function agentTreeRows(agents, periods = []) {
     });
   };
   const roots = children.get(null) ?? [];
-  for (let period = 0; period < Math.max(1, periods.length); period++) {
+  for (let period = Math.max(1, periods.length) - 1; period >= 0; period--) {
     const own = roots.filter(agent => (agent.period ?? 0) === period);
     if (own.length) visit(own, [], 'main', period);
     else if (periods.length > 1) rows.push({ agent: null, ancestors: [], group: 'main', period, nextSibling: false });

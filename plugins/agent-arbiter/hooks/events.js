@@ -66,7 +66,8 @@ export async function emit($, ctx, actor, kind, key, data) {
 function sameData(prior, current) {
   // Legacy evidence predates checkout metadata; preserve its exact original bytes.
   const candidate = { ...current };
-  if (!Object.hasOwn(prior, 'checkoutId')) delete candidate.checkoutId;
+  // Nor did version 1.7.14 note the names of what a call ran, or that it left something running.
+  for (const key of ['checkoutId', 'names', 'background']) if (!Object.hasOwn(prior, key)) delete candidate[key];
   return canonical(prior) === canonical(candidate);
 }
 

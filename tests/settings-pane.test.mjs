@@ -1099,7 +1099,7 @@ test('session history shows the agents a session sent and opens one to what it d
  await p.press('agent-section-history');
  assert.ok(p.find('run:main'));assert.match(p.text(),/court-coder/);assert.match(p.text(),/done · 42s · 1 tool call/);
  await p.press('run:kid1');
- assert.ok(p.find('back-history'));assert.match(p.text(),/Tools used: Edit 1/);assert.match(p.text(),/No violation/);
+ assert.ok(p.find('back-history'));assert.match(p.text(),/Tools used\nEdit\n1 call\(s\)\n1 without a recorded result\n/);assert.match(p.text(),/No violation/);
 });
 
 test('session history draws one tree for each model the main agent used',async t=>{
@@ -1113,10 +1113,10 @@ test('session history draws one tree for each model the main agent used',async t
  await turn('t1','claude-opus-5-5','early');await turn('t2','claude-opus-5-6',...Array.from({length:9},(_,n)=>'later'+n));await turn('t3',null,'latest');
  await p.press('agent-section-history');
  const order=()=>{const text=p.text();return ['opus-5-5','early','opus-5-6','later8','later0','opus-5-7','latest'].filter(word=>text.includes(word)).sort((a,b)=>text.indexOf(a)-text.indexOf(b));};
- assert.deepEqual(order(),['opus-5-5','early','opus-5-6','later8']);
+ assert.deepEqual(order(),['opus-5-7','latest','opus-5-6','later8'],'the newest tree first');
  await p.press('history-next');
- assert.deepEqual(order(),['opus-5-6','later0','opus-5-7','latest'],'the next page names the tree it continues');
- assert.ok(p.find('run:main:1'));assert.ok(p.find('run:main:2'));assert.equal(p.find('run:main'),undefined);
+ assert.deepEqual(order(),['opus-5-6','later0','opus-5-5','early'],'the next page names the tree it continues');
+ assert.ok(p.find('run:main:1'));assert.ok(p.find('run:main'));assert.equal(p.find('run:main:2'),undefined);
 });
 
 test('session history exposes paging above a short tree and repeats a parent across page boundaries',async t=>{

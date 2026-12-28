@@ -32,6 +32,50 @@ export function redrawActivity($) {
   try { $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
 }
 
+// Bash may return a job ID before its process ends. Keep completion IDs too: a quick
+// job can notify the session before the tool hook receives its result.
+const background = new Map();
+const taskId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+
+function recordBackground($, sessionId, id, running) {
+  const key = JSON.stringify([sessionId, id]), prior = background.get(key);
+  if (prior && (!prior.running || running)) return;
+  background.set(key, { sessionId, running });
+  if (background.size > 512) {
+    const finished = [...background].find(([, item]) => !item.running);
+    background.delete(finished?.[0] ?? background.keys().next().value);
+  }
+  if (running || prior?.running) redrawActivity($);
+}
+
+export function startBackgroundCommand($, sessionId, id) {
+  if (taskId(id)) recordBackground($, sessionId, id, true);
+}
+
+// What a native notification says about a task that was left running: its ID and how it ended.
+export function endedTask(text) {
+  if (typeof text !== 'string') return null;
+  const id = /^<task-notification>\s*<task-id>([a-zA-Z0-9_-]{1,128})<\/task-id>/.exec(text)?.[1];
+  const status = /^<status>(completed|failed|stopped)<\/status>\s*$/m.exec(text)?.[1];
+  return id && status ? { task: id, status } : null;
+}
+// The task a call left running, be it a command, an agent or a workflow: its result comes later.
+export function startedTask(result) {
+  const id = result?.backgroundTaskId ?? (result?.status === 'async_launched' ? result.taskId ?? result.agentId : null);
+  return taskId(id) ? id : null;
+}
+
+export function endBackgroundCommand($, sessionId, text) {
+  const ended = endedTask(text);
+  if (ended) recordBackground($, sessionId, ended.task, false);
+}
+
+export function backgroundCommandCount(ctx) {
+  let count = 0;
+  for (const item of background.values()) if (item.sessionId === ctx.sessionId && item.running) count += 1;
+  return count;
+}
+
 function activities(ctx) {
   const scope = activityScope(ctx);
   return [...active.values()].filter(item => item.scope === scope);

@@ -4,7 +4,7 @@ import { disciplineState, docket, releaseViolations } from './discipline.js';
 import { t, ruleLabel, ruleNames, localTime, actionLabel, currentLanguage } from './i18n.js';
 import { checkFinding, translateTexts, translated } from './review-assist.js';
 import { sessionTimeline, recentSessions, readSessionTitles, durationText, agentTreeRows } from './history.js';
-import { checklistView, sessionProgressDetails, timelineRow, historyCheckRows } from './history-view.js';
+import { checklistView, sessionProgressDetails, timelineRow, toolUseRows, historyCheckRows } from './history-view.js';
 import { pendingWaits } from './notes.js';
 import { checklistOf, registerChecklistTool, saveChecklist } from './checklist.js';
 import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
@@ -744,7 +744,7 @@ async function historyView($,h,ctx,state,settings,data){
     h.Text({dimColor:true,children:`${localTime(agent.startedAt)}${agent.endedAt?' → '+localTime(agent.endedAt).slice(11):''} · ${agent.agentId}`}),
     h.Text({dimColor:true,children:parent?t('history.parent',{name:`${parent.name} · ${parent.agentId}`}):
       agent.parentAgentId===null?t('history.parent',{name:t('pane.agentKind.main')}):t('history.parentUnavailable')}),
-    h.Text({children:agent.tools.length?t('history.tools',{tools:agent.tools.map(item=>`${item.tool} ${item.count}`).join(' · ')}):t('history.noTools')}),
+    agent.tools.length?toolUseRows(h,agent.tools):h.Text({children:t('history.noTools')}),
     ...(agent.files?[h.Text({dimColor:true,children:t('history.files',{count:agent.files})})]:[]),
     ...(agent.violations.length?agent.violations.map(record=>h.Text({key:'v:'+record.id,children:`${t('sanction.'+record.sanction)} · ${ruleNames(record.ruleIds,settings.rules)} · ${t('status.'+record.status)}`})):[h.Text({dimColor:true,children:t('history.clean')})]),
     ...agent.findings.map(finding=>h.Text({key:'f:'+finding.ref,children:`${t('severity.'+finding.severity)} · ${t('settings.decision.'+finding.state)}: ${shown(finding.claim)}`})),

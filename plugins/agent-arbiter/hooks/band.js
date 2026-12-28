@@ -6,7 +6,7 @@ import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
-import { currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
+import { backgroundCommandCount, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
 import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf, textWidth } from './visuals.js';
 import { durationText } from './history.js';
@@ -328,6 +328,11 @@ function sessionRows(snapshot, ctx, now) {
     const label = t('progress.waitCount', { count: waits.length });
     rows.splice(afterDecisions < 0 ? rows.length : afterDecisions, 0, { key: 'waits', pill: label, alt: label, waiting: true, role: 'main', color: COLORS.review });
   }
+  const commands = backgroundCommandCount(ctx);
+  if (commands) {
+    const label = t(commands === 1 ? 'band.backgroundOne' : 'band.backgroundMany', { count: commands });
+    rows.push({ key: 'background', pill: label, alt: label, running: true, role: 'main', color: COLORS.clean });
+  }
   if (ctx.preferences.checklist) {
     const tasks = checklistSummary(snapshot.checklist);
     const closed = ctx.preferences.autoCloseChecklist && tasks.endedAt !== null && now - tasks.endedAt >= CHECKLIST_CLOSE_MS;
@@ -352,7 +357,7 @@ export function registerBand(on) {
     if (!e.element.startsWith('band-toggle-') || e.data !== 'toggle') return next(e);
     const ctx = await contextOf($), snapshot = bandSnapshot(ctx);
     const key = e.element.slice('band-toggle-'.length);
-    if (snapshot && !snapshot.hidden && sessionRows(snapshot, ctx, Date.now()).some(row => row.key === key)) selectBandProgress($, ctx, key);
+    if (key !== 'background' && snapshot && !snapshot.hidden && sessionRows(snapshot, ctx, Date.now()).some(row => row.key === key)) selectBandProgress($, ctx, key);
     return {};
   });
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -387,7 +392,9 @@ export function registerBand(on) {
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: 1, flexShrink: 0,
       ...(selected?.key === 'agents' && e.surface === 'desktop' ? { width: BUTTON_COLUMNS, justifyContent: 'flex-end' } : {}), children: [
       ...(rows.length > 1 ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
-      icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
+      ...(compact.key === 'background' && !selected ? [] : [
+        icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
+      ]),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
     const Svg = svgOf(h, e.surface), fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
@@ -422,7 +429,7 @@ export function registerBand(on) {
     const strips = selected?.key === 'agents'
       ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
-      () => selectBandProgress($, ctx, row.key), layout, effects));
+      row.key === 'background' ? null : () => selectBandProgress($, ctx, row.key), layout, effects));
     if (cut && !selected) bars.push(h.Box({ key: 'band-rest', paddingLeft: STRIP_LEFT_COLUMNS, children: [
       icon('band-more-rows', t('band.moreRows', { count: rows.length - visible.length }), () => setBandExpanded($, ctx, 'all'))] }));
     if (!selected || room < 1) return h.Box({ flexDirection: 'column', gap, children: bars });

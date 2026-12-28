@@ -373,6 +373,15 @@ const ordinary = new Set(['pwd', 'ls', 'cat', 'rg', 'grep', 'find', 'head', 'tai
   'true', 'false', 'test', '[', 'wc', 'sort', 'uniq', 'cut', 'date', 'sleep', 'mkdir', 'rmdir', 'chmod', 'chown',
   'node', 'npx', 'tsx', 'tsc', 'make', 'curl', 'wget', 'docker', 'go', 'cargo', 'pytest']);
 
+// Commands that put nothing in a folder and take nothing from one, but for what is read here as
+// written or removed. After any other command the disk may no longer be as it looks now.
+const KEEPS = new Set(['cd', 'pushd', 'popd', 'echo', 'printf', 'pwd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'test', '[', '[[', 'true', 'false', ':',
+  'stat', 'file', 'du', 'df', 'which', 'type', 'command', 'basename', 'dirname', 'realpath', 'readlink', 'date', 'sleep', 'export', 'set', 'unset', 'local', 'declare', 'typeset',
+  'readonly', 'read', 'shift', 'exit', 'return', 'wait', 'diff', 'cmp', 'md5', 'shasum', 'sha1sum', 'sha256sum', 'md5sum', 'cksum', 'id', 'whoami', 'uname', 'env', 'printenv',
+  'sort', 'uniq', 'cut', 'tr', 'jq', 'seq', 'rm', 'unlink', 'rmdir', 'mkdir', 'mv', 'cp', 'ln', 'touch', 'tee', 'truncate', 'sed', 'find', 'xargs', 'chmod', 'chown',
+  'for', 'done', 'fi', 'case', 'esac', 'in', 'select', '}', 'function']);
+const GIT_KEEPS = new Set(['status', 'log', 'diff', 'show', 'add', 'commit', 'rev-parse', 'ls-files', 'fetch', 'push', 'rm', 'mv', 'clean', 'restore', 'blame', 'describe', 'remote', 'tag', 'branch', 'config', 'grep', 'shortlog', 'cat-file', 'merge-base']);
+
 // Prefix commands that run the rest of their line as another command.
 const PREFIXES = ['env', 'sudo', 'doas', 'command', 'exec', 'nohup', 'time', 'nice', 'timeout', 'stdbuf'];
 const ELEVATE = new Set(['sudo', 'doas']);
@@ -522,6 +531,21 @@ function runsInput(words) {
   return true;
 }
 // What a shell is given to run: the place of the text of its -c, or of its script. What follows a script belongs to that script.
+// Whether a find only takes folders that are empty, which every one of these spellings says; below:
+// from -mindepth. null for any other search.
+function emptySearch(expression) {
+  let folders = false, empty = false, below = 0;
+  for (let i = 0; i < expression.length; i++) {
+    const { value, literal } = expression[i], next = expression[i + 1];
+    if (!literal) return null;
+    if (value === '-type' && next?.value === 'd') { folders = true; i++; }
+    else if (value === '-empty') empty = true;
+    else if (value === '-mindepth' && next?.literal && /^\d+$/.test(next.value)) { below = Number(next.value); i++; }
+    else if (value === '-delete') return folders && empty && expression.slice(i + 1).every(word => /^-print0?$/.test(word.value)) ? { below } : null;
+    else if (!/^-(?:depth|d|print0?)$/.test(value)) return null;
+  }
+  return null;
+}
 // Which files below the folders find -delete takes: those of this name, only files (-type f), only
 // what lies that many levels down (below, from -mindepth), or, where unread is set, not all of them
 // for a reason its words do not settle. more: all the files, and perhaps something besides. null when
@@ -997,7 +1021,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   if (typeof command !== 'string') return { actions: [], unknown: true, optional: [], commands: [], folders: [] };
   // How much text a pipe is followed with.
   const enough = command.length + 5000;
-  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000 };
+  // stirred: a command read so far may have put something anywhere, or taken it. made: folders made.
+  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [] };
+  const sofar = () => ({ ...(budget.stirred && { stirred: true }), ...(budget.made.length && { made: [...budget.made] }) });
   const parsed = lex(command);
   const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], folders: [], prints: NOTHING };
   const noted = new Set();
@@ -1109,8 +1135,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // Keep parent components for the Gate's filesystem resolution.
   const hint = (word, base) => word.value.split('/').includes('..') ? (isAbsolute(word.value) ? word.value : `${base}/${word.value}`) : null;
   const unique = list => [...new Map(list.map(item => [JSON.stringify(item), item])).values()];
-  // link/ means what the link leads to, link the link itself.
-  const enters = word => Boolean(word) && fill(word).some(({ value }) => /[^/]\/(?:\.?\/)*\.?$/.test(value));
+  // link/ means what the link leads to, link the link itself. A folder named . or .. is entered already.
+  const enters = word => Boolean(word) && fill(word).some(({ value }) => /[^/]\/(?:\.?\/)*\.?$|(?:^|\/)\.\.?\/*$/.test(value));
   // Every place a write can land, as far as the command shows it.
   const locate = (word, base) => {
     if (base === REMOTE) return [{ target: '*', remote: true }];
@@ -1133,20 +1159,37 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       return { target: resolve('/', whole), ...(value.split('/').includes('..') && { pathHint: whole }) };
     }
     const tail = value.slice(last), rest = tail.includes('/') ? tail.slice(tail.indexOf('/') + 1).replace(/\/+$/, '') : '';
+    // A wildcard in a folder part, with nothing unread: the gate can list what it stands for.
+    const spread = unread < 0 && whole !== null && { spread: [whole] };
     if (whole === null) return { target: '*', ...(rest && { rest }) };
     const start = whole.slice(0, first + shift), cut = start.lastIndexOf('/') + 1, prefix = start.slice(0, cut);
     if (inNewItem(whole) && !inNewItem(resolve('/', prefix))) return { target: '*' };
     // The unread part of the name becomes a wildcard: src/$f.txt is src/*.txt
     const name = tail.includes('/') ? '*' : start.slice(cut) + '*' + tail;
-    return { target: resolve(resolve('/', prefix), name), open: true, ...(prefix.split('/').includes('..') && { pathHint: prefix + name }), ...(rest && { rest }) };
+    return { target: resolve(resolve('/', prefix), name), open: true, ...(prefix.split('/').includes('..') && { pathHint: prefix + name }), ...(rest && { rest }), ...spread };
   };
   const add = (action, word, path = false, base = directory) => {
-    if (action === 'file.write') { result.actions.push(...locate(word, base).map(place => ({ action, ...place }))); return; }
+    // found: what find hands on. The gate searches for it, so its name is not listed as spread.
+    if (action === 'file.write') { result.actions.push(...locate(word, base).map(({ spread, ...place }) => ({ action, ...place, ...(word?.found ? { found: true } : spread && { spread }) }))); return; }
     if (path && base && base === directory && base !== REMOTE && folderMoves()) base = null;
     // What find hands to a recursive rm can be any folder below: no single place names it.
     const destination = word?.found ? '*' : target(word, path, base);
     const pathHint = destination !== '*' && action === 'fs.remove' ? hint(word, base) : null;
-    result.actions.push({ action, target: destination, ...(pathHint && { pathHint }), ...(destination !== '*' && ['fs.remove', 'git.discard'].includes(action) && enters(word) && { entered: true }) });
+    const spread = destination === '*' && path && action === 'fs.remove' && word && !word.found ? locate(word, base).flatMap(place => place.spread ?? []) : [];
+    result.actions.push({ action, target: destination, ...(pathHint && { pathHint }), ...(spread.length && { spread }), ...((destination !== '*' || spread.length) && ['fs.remove', 'git.discard'].includes(action) && enters(word) && { entered: true }) });
+  };
+  // What is removed without what is below it. A link goes by itself, but link/ is not taken that way.
+  const unlink = (word, base) => {
+    const written = result.actions.length;
+    add('file.write', word, true, base);
+    if (!enters(word)) for (const item of result.actions.slice(written)) if (item.target !== '*') item.unlinks = true;
+  };
+  // Git takes .. in a path by its text, whatever a link before it leads to. It counts from the real folder.
+  const asText = word => {
+    if (!word.value?.includes('/..') || !word.literal && !word.glob) return word;
+    const out = [];
+    for (const part of word.value.split('/')) if (part === '..' && out.length && !['', '..'].includes(out.at(-1))) out.pop(); else if (part !== '.') out.push(part);
+    return { ...word, value: out.join('/') || '.' };
   };
   const optional = (action, word) => { result.optional.push({ action, target: target(word, false, null) }); };
   const note = text => { if (text && !noted.has(text)) { noted.add(text); result.commands.push(text); } };
@@ -1204,10 +1247,22 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   };
   const remove = (word, base) => add('fs.remove', word, true, base);
   // rmdir, and find -empty -delete, take a folder only once it is empty. For the person's own rules the
-  // gate notes where, as what else the command removes may empty it.
-  const sweep = (word, base, below = 0) => {
-    for (const { target: place } of locate(word, base)) if (place !== '*') result.optional.push({ action: 'dir.sweep', target: place, ...(below && { below }) });
+  // gate notes where, and looks whether it is. tree: also the empty folders below it. some: which one
+  // is not said. A name that is partly unread stands for some folder in the one before it.
+  const sweep = (word, base, how = {}) => {
+    for (const { target: place, pathHint, open, spread } of locate(word, base)) if (place !== '*')
+      result.optional.push({ action: 'dir.sweep', ...(spread ? { target: place, spread, ...how } : open ? { target: place.replace(/\/[^/]*$/, '') || '/', ...how, some: true, tree: true } : { target: place, ...(pathHint && { pathHint }), ...how }), ...sofar() });
   };
+  // Where files go that no removal of a folder shows. For the person's own rules this may leave a
+  // folder empty. deep: at any depth below. Of a place that is not fully read, what find hands on (only) is not certain.
+  const loses = (items, deep, how = {}) => {
+    for (const { target: place, pathHint, open, spread, unlinks, removes } of items) result.optional.push({ action: 'dir.loses', target: place, ...(pathHint && { pathHint }),
+      ...((deep || open && !spread) && { deep: true }), ...(spread && { spread }), ...((unlinks || removes) && { unlinks: true }), ...how,
+      ...(how.only && open && !spread && { only: { ...how.only, unread: true } }) });
+  };
+  // Whether what was read since these two counts took anything away.
+  const took = (actions, noted) => result.actions.slice(actions).some(item => item.action === 'fs.remove' || item.from || item.taken) ||
+    result.optional.slice(noted).some(item => item.action === 'dir.loses');
   // A copy, move or link. into: the names the sources get inside the destination.
   // tree: a folder may arrive whole. from: what a move takes away. moved: the only
   // copy of something now lies there, so removing that place is no longer routine.
@@ -1219,6 +1274,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     if (!moves && !hard && !symbolic && isSink(destination)) return;
     const written = result.actions.length;
     add('file.write', destination, true, base);
+    // A wildcard destination is one of the folders it names, not each of them.
+    for (const item of result.actions.slice(written)) delete item.spread;
     const extra = {};
     const whole = has('T', '--no-target-directory');
     if (sources.length) extra.into = sources.map(word => whole || contents && word.value.endsWith('/') ? '*' : copiedName(word));
@@ -1229,6 +1286,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     const places = sources.flatMap(word => locate(word, base).map(source => ({ ...source, entered: enters(word) }))), from = places.filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
     if (places.some(source => source.target === '*')) extra.taken = true;
     if (from.length) extra.from = from;
+    // By source, the patterns with a wildcard in a folder part.
+    for (const source of places) if (source.spread) ((extra.spreadFrom ??= {})[source.pathHint ?? source.target] ??= []).push(...source.spread);
     const entered = places.filter(source => source.entered && source.target !== '*').map(source => source.pathHint ?? source.target);
     if (entered.length) extra.entered = entered;
     if (hard) extra.hard = true;
@@ -1301,9 +1360,13 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     const first = args.shift();
     if (!first) return;
     if (fromNetwork(first, args)) add('exec.remote');
-    if (!first.literal) { result.unknown = true; return; }
+    // [ reads as a wildcard, and only looks.
+    if (!first.literal) { result.unknown = true; if (!['[', '[['].includes(first.value)) budget.stirred = true; return; }
     const name = basename(first.value);
     const values = args.map(word => word.value);
+    // git and the shells are told apart further down; sort -o and find -fprint write.
+    if (name !== 'git' && !SHELLS.has(name) && !KEEPS.has(name) || name === 'sort' && values.some(value => /^(?:--output|-[^-]*o)/.test(value)) ||
+        name === 'find' && values.some(value => /^-f(?:print|ls)/.test(value))) budget.stirred = true;
     // Packages of a project in a temporary folder, or a trial run, change nothing that stays.
     const changePackage = word => {
       const scratch = childDirectory === REMOTE ? remoteScratch : TEMPORARY.test(childDirectory ?? '') && !(TEMPORARY.test(cwd || '') && (childDirectory + '/').startsWith(cwd + '/'));
@@ -1347,6 +1410,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
         if (['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'].includes(option)) i++;
       }
       const subcommand = args[i++]?.value, rest = args.slice(i);
+      // checkout -- paths only puts those paths back, which the gate sees.
+      if (!GIT_KEEPS.has(subcommand) && !(subcommand === 'checkout' && rest.findIndex(word => word.value === '--') >= 0 && rest.at(-1).value !== '--')) budget.stirred = true;
       const flags = rest.filter(word => word.value.startsWith('-')).map(word => word.value);
       if (subcommand === 'commit') optional('git.commit');
       if (subcommand === 'worktree' && rest[0]?.value === 'add') {
@@ -1412,7 +1477,12 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       }
       if (subcommand === 'rm' && !flags.some(flag => ['--cached', '--dry-run'].includes(flag) || /^-[^-]*n/.test(flag))) {
         const recursive = flags.some(flag => /^-[^-]*r/.test(flag));
-        for (const word of operands(rest, ['--pathspec-from-file'])) add(recursive ? 'fs.remove' : 'file.write', word, true, childDirectory);
+        const written = result.actions.length;
+        for (const word of operands(rest, ['--pathspec-from-file'])) {
+          if (recursive) add('fs.remove', asText(word), true, childDirectory);
+          else unlink(asText(word), childDirectory);
+        }
+        if (!recursive) loses(result.actions.slice(written));
       }
       if (subcommand === 'clone') {
         const { paths } = getopt(rest, 'bocju', 'branch origin config depth jobs reference reference-if-able separate-git-dir template upload-pack filter shallow-since shallow-exclude server-option bundle-uri');
@@ -1435,23 +1505,45 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       if (subcommand === 'stash' && ['drop', 'clear'].includes(rest[0]?.value)) add('git.discard');
       return;
     }
-    if (name === 'rm') {
+    if (name === 'rm' || name === 'unlink') {
       const options = values.slice(0, values.indexOf('--') < 0 ? values.length : values.indexOf('--'));
-      const recursive = options.some(flag => flag === '--recursive' || /^-[^-]*[rR]/.test(flag));
+      const recursive = name === 'rm' && options.some(flag => flag === '--recursive' || /^-[^-]*[rR]/.test(flag));
       const paths = operands(args);
       if (recursive && !paths.length) add('fs.remove');
       const written = result.actions.length;
-      for (const word of paths) add(recursive?'fs.remove':'file.write',word,true,childDirectory);
+      for (const word of paths) {
+        if (recursive) add('fs.remove', word, true, childDirectory);
+        // unlink takes no folder, and link/ is one or nothing.
+        else if (name !== 'unlink' || !word.literal || !enters(word)) unlink(word, childDirectory);
+      }
       // For a wildcard the gate looks at what it takes; there removing differs from writing.
-      if (!recursive) for (const item of result.actions.slice(written)) if (/[*?[]/.test(item.target) && item.target !== '*') item.removes = true;
+      // With -d an empty folder the wildcard names goes too.
+      const folders = options.some(flag => flag === '--dir' || /^-[^-]*d/.test(flag));
+      if (!recursive) for (const item of result.actions.slice(written)) {
+        if (/[*?[]/.test(item.target) && item.target !== '*') item.removes = folders ? 'folders' : true;
+      }
+      if (!recursive) loses(result.actions.slice(written));
       return;
+    }
+    if (name === 'mkdir') {
+      for (const word of operands(args, ['-m', '--mode'])) for (const { target: place, pathHint, open } of locate(word, childDirectory)) {
+        if (place === '*' || open) budget.stirred = true;
+        else budget.made.push(pathHint ?? place);
+      }
     }
     if (name === 'rmdir') {
       const parents = args.some(word => /^(?:--parents|-[^-]*p)/.test(word.value));
       for (const word of operands(args)) {
+        // rmdir refuses a path that ends in . or .., so it takes nothing.
+        if (!word.found && fill(word).every(({ value }) => /(?:^|\/)\.\.?\/*$/.test(value))) continue;
         // What find or xargs hands on is some folder below where it looks.
-        const value = word.found ? word.value.replace(/\/[^/]*$/, '') : word.value.includes('{}') ? '.' : parents && !isAbsolute(word.value) ? word.value.replace(/^((?:\.\/)*[^/]+).*/, '$1') : null;
-        sweep(value === null ? word : literalWord(value), childDirectory);
+        const value = word.found ? word.value.replace(/\/[^/]*$/, '') : word.value.includes('{}') ? '.' : null;
+        // -p goes on to each folder the operand names above the last, as far back as a ..
+        const up = !parents ? 0 : Math.max(0, ...fill(value === null ? word : literalWord(value)).map(filled => {
+          const parts = filled.value.split('/').filter(part => part && part !== '.');
+          return parts.length - parts.lastIndexOf('..') - 2;
+        }));
+        sweep(value === null ? word : literalWord(value), childDirectory, { ...(up && { up }), ...(value !== null && { some: true, tree: true }), ...(enters(word) && { entered: true }) });
       }
     }
     if (name === 'find') {
@@ -1460,18 +1552,23 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       const roots = [];
       while (args[i] && !/^[-(!]/.test(args[i].value)) roots.push(args[i++]);
       const expression = args.slice(i);
-      // Only this simple conjunction proves the emptiness check precedes deletion.
-      const emptyOnly = expression.every(word => word.literal) &&
-        expression.map(word => word.value).join(' ') === '-type d -empty -delete';
-      if (emptyOnly) for (const word of roots.length ? roots : [literalWord('.')]) sweep(word, childDirectory, /(?:^|\/)\.\.?\/*$/.test(word.value) ? 1 : 0);
-      else if (expression.some(word => word.value === '-delete')) {
+      const empties = emptySearch(expression);
+      // find takes no link it was given. Following links it goes into one, and link/ is the folder itself.
+      const linked = args.slice(0, i).some(word => ['-H', '-L'].includes(word.value));
+      if (empties) for (const word of roots.length ? roots : [literalWord('.')]) {
+        const below = Math.max(empties.below, /(?:^|\/)\.\.?\/*$/.test(word.value) ? 1 : 0);
+        sweep(word, childDirectory, { ...(below && { below }), tree: true, ...(enters(word) ? { entered: true } : linked && { followed: true }) });
+      }
+      // Only the plain spelling raises no question of its own, and none by words.
+      if (expression.map(word => word.value).join(' ') !== '-type d -empty -delete' && expression.some(word => word.value === '-delete')) {
         const follows = args.slice(0, i).some(word => ['-H', '-L'].includes(word.value)) || expression.some(word => word.value === '-follow');
         const only = findFilter(expression);
         for (const word of roots.length ? roots : [literalWord('.')]) {
           remove(follows && roots.length && !enters(word) ? { ...word, value: word.value + '/' } : word, childDirectory);
           // find removes no root written as . or .., whatever it takes from inside it.
           const limits = { ...only, ...(follows && only?.files && { links: true }), ...(/(?:^|\/)\.\.?\/*$/.test(word.value) && { below: only?.below || 1 }) };
-          if (Object.keys(limits).length) result.actions.at(-1).only = limits;
+          // swept: for the person's own rules the search for empty folders above judges it.
+          Object.assign(result.actions.at(-1), Object.keys(limits).length ? { only: limits } : {}, empties ? { swept: true } : sofar());
         }
       }
       for (let k = 0; k < expression.length; k++) {
@@ -1486,8 +1583,22 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
         const named = expression.filter((_, at) => /^-i?name$/.test(expression[at - 1]?.value));
         const item = named.length === 1 && named[0].literal && !expression.some(word => ['-o', '-or', '!', '-not'].includes(word.value)) ? named[0].value : '*';
         const below = root => ({ ...root, value: root.value.replace(/\/+$/, '') + '/' + item, literal: false, glob: true, found: true });
-        for (const root of roots.length ? roots : [literalWord('.')])
+        for (const root of roots.length ? roots : [literalWord('.')]) {
+          const actions = result.actions.length, noted = result.optional.length;
           run(inner.map(word => word.value !== '{}' ? word : follows ? UNREAD_ITEM : below(root)), childDirectory, level + 1);
+          const handed = !follows && result.actions.slice(actions).some(item => item.found);
+          if (!handed && !took(actions, noted)) continue;
+          // What the conditions before this -exec take, as -delete would in their place; -maxdepth
+          // holds for the whole search.
+          const before = expression.slice(0, k - inner.length - 1), depth = expression.findLast((_, at) => expression[at - 1]?.value === '-maxdepth');
+          const above = depth?.literal && /^\d+$/.test(depth.value) ? Number(depth.value) : null;
+          const filter = findFilter([...above === null ? before : before.filter((word, at) => word.value !== '-maxdepth' && before[at - 1]?.value !== '-maxdepth'), literalWord('-delete')]);
+          // A move is judged by where it takes from, which shows no condition.
+          if (filter?.unread || filter?.below > 1 || above === 0) for (const item of result.actions.slice(actions)) if (item.from) item.perhaps = true;
+          // What is found can lie at any depth. Where it is written or removed by name, the gate
+          // searches for it: files, as rm and the like take no folder.
+          loses(locate(root, childDirectory), true, handed ? { only: { ...filter, files: true, ...(!filter?.files && { links: true }), ...(above !== null && { above }) }, ...(enters(root) && { entered: true }) } : {});
+        }
       }
       return;
     }
@@ -1500,14 +1611,17 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       const input = reading;
       // xargs reads the pipe itself.
       reading = NOTHING;
+      const actions = result.actions.length, noted = result.optional.length;
       if (inner.length) run(placed ? inner : [...inner, { type: 'word', value: '{}', literal: false }], childDirectory, level + 1);
       reading = input;
+      // What a pipe names can lie anywhere.
+      if (took(actions, noted)) loses([{ target: '*' }], true);
       return;
     }
     if (SHELLS.has(name)) {
       const { code } = shellCode(name, args), script = code >= 0 ? args[code] : null;
       const text = script ? scriptOf(script) : code < 0 && runsInput([first, ...args]) ? reading.text : null;
-      if (text === null || script && !script.literal) result.unknown = true;
+      if (text === null || script && !script.literal) result.unknown = budget.stirred = true;
       if (text !== null) follow(text, childDirectory, level, unwrapped.elevated || ownHome, script ? { reads: reading } : {});
       return;
     }

@@ -3,7 +3,7 @@
 // name, and how the run went.
 import { t, currentLanguage } from './i18n.js';
 import { durationText } from './history.js';
-import { RUN_COLORS, roleIcon, runningTime, svgOf, agentTreeGutterSvg, wrappedRows } from './visuals.js';
+import { COLORS, RUN_COLORS, roleIcon, runningTime, svgOf, agentTreeGutterSvg, wrappedRows } from './visuals.js';
 import { checklistSummary } from './checklist.js';
 
 export const runState = agent => agent.detained ? 'detained' : agent.status;
@@ -45,6 +45,31 @@ export function timelineRow(h, surface, agent, { tree = null, hasChildren = fals
     onPress ? h.Button({ key: runKey, plain: true, onPress, children: [title] }) : title,
     ...(main ? [] : [h.Text({ color, children: t('role.' + agent.role) })]),
     h.Text({ dimColor: true, children: facts })] })] });
+}
+
+// mcp__server__tool as the tool with its server. One known by an id only is any MCP server.
+function toolLabel(tool) {
+  const [, server, name] = /^mcp__(.+?)__(.+)$/.exec(tool) ?? [];
+  return name ? `${name} (${/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(server) ? 'MCP' : server})` : tool;
+}
+// How the calls ended, each figure apart from the next.
+const outcomes = (h, item) => [['ok', COLORS.clean], ['failed', COLORS.jail], ['denied', COLORS.review], ['stopped', COLORS.review], ['background', null], ['open', null]].filter(([key]) => item[key])
+  .map(([key, color]) => h.Text({ key, ...(color ? { color } : { dimColor: true }), children: t('history.tool.' + key, { count: item[key] }) }));
+// What an agent called: a row for each tool, and under it the commands, skills or agents.
+export function toolUseRows(h, tools) {
+  const row = (key, label, item) => h.Box({ key, flexDirection: 'row', flexWrap: 'wrap', columnGap: 2, children: [
+    h.Text({ key: 'name', bold: true, children: label }), h.Text({ key: 'count', children: t('history.tool.calls', { count: item.count }) }), ...outcomes(h, item)] });
+  const total = { count: 0, ok: 0, failed: 0, denied: 0, stopped: 0, background: 0, open: 0 };
+  for (const item of tools) for (const key of Object.keys(total)) total[key] += item[key];
+  return h.Box({ key: 'run-tools', flexDirection: 'column', gap: 1, children: [
+    tools.length > 1 ? row('tools-total', t('history.tools'), total) : h.Text({ key: 'tools-total', bold: true, children: t('history.tools') }),
+    ...tools.map(item => h.Box({ key: 'tool:' + item.tool, flexDirection: 'column', paddingLeft: 2, children: [
+      row('tool-row', toolLabel(item.tool), item),
+      ...(item.names.length ? [h.Text({ key: 'names', dimColor: true, children: t('history.tool.names.' + item.tool, {
+        names: item.names.map(({ name, count }) => `${name} ×${count}`).join(', ') }) })] : []),
+      ...(item.unnamed ? [h.Text({ key: 'unnamed', dimColor: true, children: t('history.tool.unnamed', { count: item.unnamed }) })] : []),
+    ] })),
+  ] });
 }
 
 export function sessionProgressDetails(h, timeline, contextPercent) {

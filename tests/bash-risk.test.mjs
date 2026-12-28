@@ -73,7 +73,7 @@ test('recursive forced remove catches combined and separate flags with each path
       action('fs.remove', '/project/cache'), { ...action('fs.remove', '/old'), pathHint: '/project/../old' }]);
   }
   assert.deepEqual(actions('rm -rf'), [action('fs.remove', '*')]);
-  for (const command of ['rm cache','rm -f cache']) assert.deepEqual(actions(command),[action('file.write','/project/cache')]);
+  for (const command of ['rm cache','rm -f cache']) assert.deepEqual(actions(command),[{...action('file.write','/project/cache'),unlinks:true}]);
   assert.deepEqual(actions('rm -r cache'),[action('fs.remove','/project/cache')]);
   assert.deepEqual(actions('rmdir cache'),[]);
 });
@@ -93,7 +93,9 @@ test('quoted text and comments do not create commands', () => {
 
 test('dynamic operands remain unknown with a wildcard risky target', () => {
   for (const command of ['rm -rf "$TARGET"', 'rm -rf $(get-path)', 'rm -rf */cache']) {
-    assert.deepEqual(analyze(command), { actions: [action('fs.remove', '*')], unknown: true });
+    // For the person's own rules the gate lists what a wildcard folder part stands for.
+    const wide = command.includes('*') && { spread: ['/project/*/cache'] };
+    assert.deepEqual(analyze(command), { actions: [{ ...action('fs.remove', '*'), ...wide }], unknown: true });
   }
   assert.deepEqual(actions("rm -rf '$TARGET'"), [action('fs.remove', '/project/$TARGET')]);
   // What a substitution runs, the shell runs.
@@ -376,10 +378,10 @@ test('find and xargs removals are recognized with unknown operands kept as wildc
 });
 
 test('discarding Git work beyond hard reset is detected, ordinary Git is not', () => {
-  assert.deepEqual(actions('git clean -fdx'), [{ ...action('git.discard', '/project'), untracked: true }]);
+  assert.deepEqual(actions('git clean -fdx'), [{ ...action('git.discard', '/project'), entered: true, untracked: true }]);
   assert.deepEqual(actions('git clean -n'), []);
   assert.deepEqual(actions('git checkout -- src/a.js'), [action('git.discard', '/project/src/a.js')]);
-  assert.deepEqual(actions('git checkout .'), [action('git.discard', '/project')]);
+  assert.deepEqual(actions('git checkout .'), [{ ...action('git.discard', '/project'), entered: true }]);
   assert.deepEqual(actions('git checkout feature'), []);
   assert.deepEqual(actions('git restore src'), [action('git.discard', '/project/src')]);
   assert.deepEqual(actions('git restore --staged src'), []);
@@ -549,11 +551,11 @@ test('files written through an option are followed; output, lists and trial runs
 });
 
 test('git and SQL in their other spellings', () => {
-  assert.deepEqual(actions('git checkout HEAD .'), [{ ...action('git.discard', '/project'), replaces: true }]);
+  assert.deepEqual(actions('git checkout HEAD .'), [{ ...action('git.discard', '/project'), entered: true, replaces: true }]);
   assert.deepEqual(actions('git checkout origin/main src/a.js b'), ['src/a.js', 'b'].map(path => ({ ...action('git.discard', '/project/' + path), replaces: true })));
   each('git.discard', ['git switch -f main', 'git switch --force main', 'git switch --discard-changes main', 'git checkout -qf main', 'git branch -d -f old', 'git branch -df old', 'git branch --delete -f old']);
   assert.deepEqual(actions('git rm -rf src'), [action('fs.remove', '/project/src')]);
-  assert.deepEqual(actions('git rm .claude/settings.json'), [action('file.write', '/project/.claude/settings.json')]);
+  assert.deepEqual(actions('git rm .claude/settings.json'), [{ ...action('file.write', '/project/.claude/settings.json'), unlinks: true }]);
   each('', ['git checkout feature', 'git checkout -', 'git checkout -b new origin/main', 'git checkout -qb new origin/main', 'git checkout --ours a b', 'git checkout -B new origin/main', 'git checkout -t origin/x', 'git checkout --orphan x y', 'git checkout --detach origin/main', 'git switch feature', 'git switch -c feature', 'git switch -cfeature',
     'git switch -c fix origin/main', 'git branch -d old', 'git branch -f main origin/dev', 'git branch -uorigin/dev', 'git rm -r --cached src', 'git rm -rn src', 'git rm -r --dry-run src']);
   for (const command of ['mysql -uroot -e"DROP DATABASE app"', 'mysql -Nse "DROP DATABASE app"', 'mysql -udev -pexecute --execute="DROP DATABASE app"', 'psql -c"DROP DATABASE app"', 'psql -qtAc "DROP DATABASE app"', 'psql --command="DROP DATABASE app"', "psql <<< 'DROP DATABASE app'",
@@ -663,11 +665,28 @@ test('a long printf keeps its last values', () => {
 });
 
 test('where only empty folders are taken is noted for the person’s own rules',()=>{
-  const sweeps=command=>full(command).optional.filter(item=>item.action==='dir.sweep').map(item=>item.target+(item.below?' below':''));
+  const sweeps=command=>full(command).optional.filter(item=>item.action==='dir.sweep')
+    .map(({action:_,target,...how})=>[target,...Object.entries(how).map(([key,value])=>value===true?key:key+' '+value)].join(' '));
   assert.deepEqual(sweeps('rmdir a b/c'),['/project/a','/project/b/c']);
-  assert.deepEqual(sweeps('rmdir -p a/b/c; rmdir --parents ./d/e'),['/project/a','/project/d']);
-  assert.deepEqual(sweeps('find a b -type d -empty -delete'),['/project/a','/project/b']);
-  assert.deepEqual(sweeps('find . -type d -empty -delete'),['/project below']);
-  for(const command of ['find a -type d -exec rmdir {} +','find a -depth -exec rmdir {} \\;'])assert.deepEqual(sweeps(command),['/project/a'],command);
-  assert.deepEqual(sweeps('find a -type d | xargs rmdir'),['/project']);
+  // -p: how many folders above the one named the operand also names.
+  assert.deepEqual(sweeps('rmdir -p a/b/c; rmdir --parents ./d/e'),['/project/a/b/c up 2','/project/d/e up 1']);
+  assert.deepEqual(sweeps('rmdir -p /x/y/z ../w/v'),['/x/y/z up 2','/w/v pathHint /project/../w/v up 1']);
+  assert.deepEqual(sweeps('D=a/b; rmdir -p $D/c; rmdir link/'),['/project/a/b/c up 2','/project/link entered']);
+  assert.deepEqual(sweeps('find a b -type d -empty -delete'),['/project/a tree','/project/b tree']);
+  assert.deepEqual(sweeps('find . -type d -empty -delete'),['/project below 1 tree entered']);
+  assert.deepEqual(sweeps('find -H a/ -type d -empty -delete'),['/project/a tree entered']);
+  // Which folder below is not said.
+  for(const command of ['find a -type d -exec rmdir {} +','find a -depth -exec rmdir {} \\;'])assert.deepEqual(sweeps(command),['/project/a some tree'],command);
+  assert.deepEqual(sweeps('find a -type d | xargs rmdir'),['/project some tree']);
+  assert.deepEqual(sweeps('rmdir a/$X'),['/project/a some tree']);
+});
+
+test('where a command takes files away without removing a folder is noted for the person’s own rules',()=>{
+  const loses=command=>full(command).optional.filter(item=>item.action==='dir.loses').map(item=>item.target+(item.deep?' deep':''));
+  for(const command of ['rm a/b','rm -f a/b','unlink a/b','git rm a/b'])assert.deepEqual(loses(command),['/project/a/b'],command);
+  assert.deepEqual(actions('unlink a/b'),[{...action('file.write','/project/a/b'),unlinks:true}]);
+  assert.deepEqual(loses('find a -name b -exec rm {} \\;'),['/project/a/b','/project/a deep']);
+  assert.deepEqual(loses('find a -exec mv {} /tmp \\;'),['/project/a deep']);
+  assert.deepEqual(loses('find a | xargs rm'),['/project/{}','* deep']);
+  for(const command of ['rm -r a','touch a','find a -name b -exec cat {} \\;','echo a | xargs ls'])assert.deepEqual(loses(command),[],command);
 });

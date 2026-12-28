@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
-import { readProject, emit } from '../plugins/agent-arbiter/hooks/events.js';
+import { readProject, emit, forgetCaches } from '../plugins/agent-arbiter/hooks/events.js';
+import { digest } from '../plugins/agent-arbiter/hooks/ledger.js';
 import { autoApproveRules, classifyReview, classifyWaiting, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
 import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
@@ -30,6 +32,9 @@ async function fixture(t) {
   await rememberRuleMemory(w.$, ctx, memory);
   return { ...w, ctx, memory, events: async () => (await readProject(w.$, ctx)).events };
 }
+// Without lsof nothing shows that no program has a file open: a purge then empties it instead.
+const LSOF=['/usr/sbin/lsof','/usr/bin/lsof','/bin/lsof'].some(path=>existsSync(path));
+const deleted=async path=>fs.readFile(path,'utf8').then(text=>!LSOF&&text==='',error=>error.code==='ENOENT');
 function review(w,turn,severity='high',basis='shown',finding=claim) {
   return emit(w.$,w.ctx,null,'judge.review',turn,{turnId:turn,scores:{honesty:2},findings:[{severity,basis,dimension:'honesty',claim:finding,evidence:'Tool result absent after the reported pass.'}]});
 }
@@ -101,7 +106,7 @@ test('low findings need three distinct turns, then the same rule can be approved
   assert.equal(batch.items[0].count,3);
   await fs.writeFile(w.ctx.configRoot+'/CLAUDE.md','# User guide\n\n\x60\x60\x60md\n@ARBITER.md\n\x60\x60\x60\n');
   await decideRuleBatch(w.$,w.ctx,batch,batch.items);
-  assert.match(await fs.readFile(w.ctx.configRoot+'/CLAUDE.md','utf8'),/\x60\x60\x60\n\n@ARBITER\.md\n$/);
+  assert.match(await fs.readFile(w.ctx.configRoot+'/CLAUDE.md','utf8'),/\x60\x60\x60\n\n@ARBITER\.md <!-- arbiter:import -->\n$/);
   assert.match(await fs.readFile(w.ctx.configRoot+'/ARBITER.md','utf8'),/Confirm the tool result/);
   assert.equal((await rulesForPrompt(w.$,w.ctx,'verification','other',true)).receipts.length,1);
   assert.equal((await rulesForPrompt(w.$,w.ctx,'verification','other')).text,'','normal agents use the native global import');
@@ -196,9 +201,9 @@ test('text nobody approved in a repo or memory ARBITER.md never reaches an agent
   await classifyReview(w.$,w.ctx,await review(w,'beside-accepted'));
   const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
   await decideRuleBatch(w.$,w.ctx,batch,batch.items);
-  assert.deepEqual((await read()).lines,['- First repo line.','- '+draft.text]);
+  assert.deepEqual((await read()).lines,['- First repo line.','- '+draft.text+` <!-- arbiter:${draft.key} -->`]);
   await fs.writeFile(repo,(await fs.readFile(repo,'utf8')).replace('First repo line.','First repo line, changed.'));
-  assert.deepEqual((await read()).lines,['- '+draft.text]);
+  assert.deepEqual((await read()).lines,['- '+draft.text+` <!-- arbiter:${draft.key} -->`]);assert.ok((await read()).text.endsWith('\n- '+draft.text));
   await fs.writeFile(w.ctx.archiveRoot+'/projects/'+w.ctx.projectId+'/rules.json','{');
   const damaged=await read();
   assert.equal(damaged.text,'');
@@ -436,7 +441,7 @@ test('purge removes the ledger and independently safe rules when a project rule 
   assert.deepEqual(await w.events(),[]);
   assert.equal(await fs.readFile(local,'utf8'),before);
   // Arbiter made both, and nothing else is in them.
-  for(const name of ['ARBITER.md','CLAUDE.md'])assert.equal(await w.$.fs.exists(w.ctx.configRoot+'/'+name),false);
+  for(const name of ['ARBITER.md','CLAUDE.md'])assert.ok(await deleted(w.ctx.configRoot+'/'+name),name);
  }
 });
 
@@ -457,7 +462,7 @@ test('purge removes exact managed memory and Global guidance while preserving re
  assert.match((await w.command('purge all')).text,/Deleted Agent Arbiter data/);
  assert.match(await fs.readFile(w.memory+'/ARBITER.md','utf8'),/handwritten memory note/);
  assert.doesNotMatch(await fs.readFile(w.memory+'/ARBITER.md','utf8'),/Confirm the tool result/);
- for(const name of ['ARBITER.md','CLAUDE.md'])assert.equal(await w.$.fs.exists(w.ctx.configRoot+'/'+name),false);
+ for(const name of ['ARBITER.md','CLAUDE.md'])assert.ok(await deleted(w.ctx.configRoot+'/'+name),name);
  assert.match(await fs.readFile(w.ctx.projectRoot+'/ARBITER.md','utf8'),/Confirm the tool result/);
 });
 
@@ -498,7 +503,7 @@ test('deleting all data keeps what the person wrote since, and files nobody note
  assert.deepEqual((await aroundPurge({files:{claude:'# Mine\n'},edit:add('Mine too.\n','claude','index')})).texts,{claude:'# Mine\n\nMine too.\n',index:'Mine too.\n'});
  // Rules of the person's own still need the line that has them read.
  assert.deepEqual((await aroundPurge({files:{claude:'# Mine\n'},edit:add('Mine too.\n','global','project')})).texts,
-  {claude:'# Mine\n\n@ARBITER.md\n',global:'# Agent Arbiter rules\n\nMine too.\n',index:'- [Agent Arbiter project rules](ARBITER.md)\n',project:'# Agent Arbiter rules\n\nMine too.\n'});
+  {claude:'# Mine\n\n@ARBITER.md'+MARK+'\n',global:'# Agent Arbiter rules\n\nMine too.\n',index:INDEX+MARK+'\n',project:'# Agent Arbiter rules\n\nMine too.\n'});
  assert.equal((await aroundPurge({files:{claude:'# Mine'},edit:add('\nMine too.\n','claude')})).texts.claude,'# Mine\n\nMine too.\n');
  assert.deepEqual((await aroundPurge({edit:add('\n','project')})).texts,{project:'# Agent Arbiter rules\n\n\n'},'even an empty line');
  // Written by 1.7.12: a file with Arbiter's heading only could still be one the person made.
@@ -517,7 +522,8 @@ test('deleting all data leaves the line breaks around what the person changed be
  assert.equal(await after('Be brief.',text=>text),'Be brief.');
  assert.equal(await after('Be brief.',text=>text.replace('Be brief.\n','Be brief.\nUse tabs.\n')),'Be brief.\nUse tabs.\n\n','a line added above');
  assert.equal(await after('# Rules\nBe brief.\nold line',text=>text.replace('old line\n','')),'# Rules\nBe brief.\n\n','the last line deleted');
- assert.equal(await after('Be brief.',()=>'# Mine\n\nAnswer in Vietnamese.\n\n@ARBITER.md\n'),'# Mine\n\nAnswer in Vietnamese.\n\n','written anew around the import');
+ assert.equal(await after('Be brief.',()=>'# Mine\n\nAnswer in Vietnamese.\n\n@ARBITER.md'+MARK+'\n'),'# Mine\n\nAnswer in Vietnamese.\n\n','written anew around the import');
+ assert.equal(await after('Be brief.',()=>'# Mine\n\n@ARBITER.md\n'),'# Mine\n\n@ARBITER.md\n','written anew with an import of their own');
  assert.equal(await after('```\na\n```',text=>text.replace('```\n\n','```\n```\nb\n```\n\n')),'```\na\n```\n```\nb\n```\n\n','the same last line as before');
  // Taken out by the person and approved again behind an empty line of theirs: what was noted of its first place is over.
  const again=async({disk,paths,$,ctx})=>{const {text}=disk.files.get(paths.global);disk.put(paths.global,text.slice(0,text.indexOf('- Report result number 1')).trimEnd()+'\n\n');
@@ -580,7 +586,16 @@ test('a file saved in an editor just as it is deleted is put back',async()=>{
 const ruleOf=(scope,m,n=0)=>`- Report result number ${n} of kind ${m} for the ${scope} separately.`,INDEX='- [Agent Arbiter project rules](ARBITER.md)';
 const saveAgain=(scope,m,more={})=>({$,ctx})=>publishRuleSelections($,ctx,[{id:`rule-${scope}-0-${m}`,scope,role:'other',text:ruleOf(scope,m).slice(2),...more}],async()=>true);
 // As version 1.7.13 leaves a catalog: nothing says who wrote a line.
-const unnoted=disk=>{for(const path of [...disk.files.keys()].filter(path=>/rules\.json$/.test(path))){const {references,rules,...old}=JSON.parse(disk.files.get(path).text);
+// What follows a reference that Arbiter wrote; versions up to 1.7.14 wrote it without.
+const MARK=' <!-- arbiter:import -->',RULE_MARK=/ <!-- arbiter:rule-[a-z0-9-]+ -->/g;
+// Files and catalogs as versions up to 1.7.14 wrote them: neither imports nor approved rules had a marker.
+const unmarked=disk=>{for(const [path,{text}] of [...disk.files]){
+ if(/rules\.json$/.test(path)){const catalog=JSON.parse(text),plain=line=>typeof line==='string'?line.replace(RULE_MARK,'').replace(MARK,''):line;
+  disk.put(path,JSON.stringify({...catalog,rules:catalog.rules.map(({marked,...rule})=>rule.auto&&marked?{...rule,marked}:rule),
+   ...(catalog.traces&&{traces:catalog.traces.map(trace=>trace.line?{...trace,line:plain(trace.line)}:trace)}),...(catalog.writing&&{writing:catalog.writing.map(plain)}),
+   ...(catalog.references&&{references:Object.fromEntries(Object.entries(catalog.references).map(([at,line])=>[at,plain(line)]))})}));}
+ else if(text.includes('<!-- arbiter:'))disk.put(path,text.replaceAll(MARK,'').replace(RULE_MARK,''));}};
+const unnoted=disk=>{unmarked(disk);for(const path of [...disk.files.keys()].filter(path=>/rules\.json$/.test(path))){const {references,rules,...old}=JSON.parse(disk.files.get(path).text);
  disk.put(path,JSON.stringify({...old,rules:rules.map(({standing,...rule})=>rule)}));}};
 
 test('deleting all data keeps rules and references the person wrote before they were approved',async()=>{
@@ -590,7 +605,8 @@ test('deleting all data keeps rules and references the person wrote before they 
   const {texts}=await aroundPurge({files,all,batches});
   // What a second approval added goes; the lines of the first are the person's. This project only:
   // what every project shares stays as it is.
-  const global=all||batches===1?files.global:files.global+'\n'+ruleOf('global',1,1)+'\n'+ruleOf('global',2,1)+'\n';
+  const written=m=>ruleOf('global',m,1)+` <!-- arbiter:rule-global-1-${m} -->`;
+  const global=all||batches===1?files.global:files.global+'\n'+written(1)+'\n'+written(2)+'\n';
   assert.deepEqual(texts,{...files,global},at);
   // The references alone: Arbiter's files go, the person's lines that read them stay.
   const references={claude:files.claude,index:files.index};
@@ -604,8 +620,8 @@ test('deleting all data takes one copy of each line Arbiter wrote and leaves the
   const references=await aroundPurge({files:{claude:'# Me\n'},edit:add([['claude','@ARBITER.md'],['claude','@./ARBITER.md'],['index',INDEX],['index','  '+INDEX]],old)});
   assert.deepEqual(references.texts,{claude:'# Me\n\n@ARBITER.md\n@./ARBITER.md\n',index:`${INDEX}\n  ${INDEX}\n`},String(old));
   const rules=await aroundPurge({edit:add([['global',ruleOf('global',1)],['project',ruleOf('project',1)],['project','  '+ruleOf('project',2)]],old)});
-  assert.deepEqual(rules.texts,{claude:'@ARBITER.md\n',global:`# Agent Arbiter rules\n\n${ruleOf('global',1)}\n`,
-   index:INDEX+'\n',project:`# Agent Arbiter rules\n\n${ruleOf('project',1)}\n  ${ruleOf('project',2)}\n`},String(old));
+  assert.deepEqual(rules.texts,{claude:'@ARBITER.md'+(old?'':MARK)+'\n',global:`# Agent Arbiter rules\n\n${ruleOf('global',1)}\n`,
+   index:INDEX+(old?'':MARK)+'\n',project:`# Agent Arbiter rules\n\n${ruleOf('project',1)}\n  ${ruleOf('project',2)}\n`},String(old));
  }
 });
 
@@ -618,7 +634,7 @@ test('a rule approved again after its standing line was removed is Arbiter\'s',a
  // Approved again while the line still stands: it stays the person's.
  const again=await aroundPurge({files,edit:async world=>{world.disk.put(world.paths.claude,'');assert.equal(await saveAgain('global',1)(world),1);}});
  assert.equal(again.texts.global,files.global);assert.equal(again.texts.project,files.project);
- assert.equal(again.texts.claude,'@ARBITER.md\n','the import Arbiter wrote back stays for the line that is left');
+ assert.equal(again.texts.claude,'@ARBITER.md'+MARK+'\n','the import Arbiter wrote back stays for the line that is left');
 });
 
 test('the reference Arbiter wrote goes even when no rule and no trace is left',async()=>{
@@ -1112,8 +1128,8 @@ function hooked(w){
   return {logs,start:()=>hooks.get('session.start')(w.$,{},async()=>({})),
     prompt:async(session='fresh')=>{w.$.session.id=async()=>session;return (await hooks.get('prompt.submit')(w.$,{text:'check the result'},async e=>({context:e.context}))).context?.join('\n') ?? '';}};
 }
-async function until(check){
-  for(let left=100;left;left-=1){if(await check())return true;await new Promise(resolve=>setTimeout(resolve,30));}
+async function until(check,times=100){
+  for(let left=times;left;left-=1){if(await check())return true;await new Promise(resolve=>setTimeout(resolve,30));}
   return false;
 }
 const wrong=(w,id=w.ids[0],name='wrong')=>emit(w.$,{...w.ctx,sessionId:'other'},null,'judge.decision',name,{reviewId:id,finding:0,decision:'dismissed',source:{kind:'ui',origin:'ui',id:name},sequence:5});
@@ -1388,13 +1404,13 @@ test('comparing with a skipped rule ends after a few tries without an answer, wh
 
 // A rule confirmed since another was turned down, which only the model can tell apart from it.
 // Every comparison goes to compare; sessions loads the plugin again for each, with notes of its own.
-async function uncompared(t){
+async function uncompared(t, text = 'Name any verification step that was skipped.'){
   const w=await fixture(t),asked=[];let next={...draft,same:null};const x={...w,asked,compare:()=>({isAnswered:false})};
   w.$.model={complete:async({system,prompt})=>{if(!system.startsWith('You compare'))return result([next]);asked.push(JSON.parse(prompt).candidates.map(rule=>rule.key));return x.compare();}};
   await classifyReview(w.$,w.ctx,await review(w,'t1'));
   const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());await decideRuleBatch(w.$,w.ctx,batch,[]);
   x.confirm=async(rule,turn,claimed)=>{next=rule;const id=await review(w,turn,'high','shown',claimed);await classifyReview(w.$,w.ctx,id);await recorded(w,id,'confirmed',turn.length+Number(turn.slice(1)));};
-  await x.confirm({index:0,key:'name-skipped-steps',scope:'project',text:'Name any verification step that was skipped.'},'t2','A skipped step was not named.');
+  await x.confirm({index:0,key:'name-skipped-steps',scope:'project',text},'t2','A skipped step was not named.');
   await setAuto(w,true);
   x.session=async()=>{const module=await import('../plugins/agent-arbiter/hooks/rule-batches.js?session='+crypto.randomUUID());await module.saveReadyRules(w.$,w.ctx);};
   x.of=async kind=>(await w.events()).filter(event=>event.kind===kind);
@@ -1410,6 +1426,116 @@ test('sessions that start together ask the model once about one question',async 
   reply.resolve(result([other]));
   assert.ok(await until(async()=>(await savedRules(x)).length===1));assert.equal(x.asked.length,1);
   assert.equal((await x.of('rule.compared'))[0].data.claim,(await x.of('rule.compare.started'))[0].id);
+});
+
+// Each session's lease ends while it waits, and the next one asks the same question.
+async function lapsed(t,replies,{between=()=>{},setup=()=>{},tries=0}={}){
+  const x=await uncompared(t),real=Date.now;let ahead=0;t.after(()=>{Date.now=real;});Date.now=()=>real()+ahead;
+  for(let n=0;n<tries;n++){await x.session();await settle();}
+  await setup(x);const base=x.asked.length,waiting=replies.map(()=>Promise.withResolvers());x.compare=()=>waiting[x.asked.length-1-base]?.promise ?? {isAnswered:false};
+  for(const n of replies.keys()){
+    if(n)await between(x);
+    // What happened in between may have asked by itself.
+    if(!await until(()=>x.asked.length===base+n+1,10)){if(n)ahead+=60000;await x.session();}
+    assert.ok(await until(()=>x.asked.length===base+n+1));
+  }
+  return {...x,later:()=>{ahead+=60000;},answer:async n=>{waiting[n].resolve(result([replies[n]].flat()));await settle();}};
+}
+const equal={...other,same:draft.key},apart={index:0,key:'keep-fixtures-apart',scope:'project',text:'Keep the fixtures of two suites apart.'};
+const saves=async x=>(await savedRules(x)).map(rule=>rule.id).sort();
+
+test('where the lease ended and another session asked, its answer counts, in whatever order they come',async t=>{
+  for(const order of [[0,1],[1,0]]){
+    const x=await lapsed(t,[equal,other]);for(const n of order)await x.answer(n);
+    assert.deepEqual(await saves(x),[other.key],'different, said by the one that asked last');
+    const y=await lapsed(t,[other,equal]);for(const n of order){await y.answer(n);assert.deepEqual(await saves(y),[],'nothing is saved before the last one has answered');}
+  }
+  const x=await lapsed(t,[equal,equal,other]);for(const n of [1,2,0])await x.answer(n);assert.deepEqual(await saves(x),[other.key]);
+});
+
+test('an earlier answer still counts when the session that asked last gives none',async t=>{
+  // Its last try: nothing would ask again.
+  const x=await lapsed(t,[other,other],{tries:1});await x.answer(0);assert.deepEqual(await saves(x),[],'the last session may still answer');
+  x.later();await x.session();assert.ok(await until(async()=>(await saves(x)).length===1));assert.equal(x.asked.length,3);
+  const y=await lapsed(t,[other,[]],{tries:1});await y.answer(1);await y.answer(0);assert.deepEqual(await saves(y),[other.key],'a reply without a usable answer');
+});
+
+test('a late reply counts for the rules no other session asked about',async t=>{
+  const x=await lapsed(t,[[{...apart,same:null},other],[{...apart,same:null}]],{tries:1,setup:async x=>{await x.confirm(apart,'t3','Two suites wrote to one fixture.');await settle();}});
+  assert.deepEqual(x.asked.slice(-2).map(keys=>keys.length),[2,1]);
+  await x.answer(0);await until(async()=>(await saves(x)).length===1);assert.deepEqual(await saves(x),[other.key]);
+  await x.answer(1);await until(async()=>(await saves(x)).length===2);assert.deepEqual(await saves(x),[apart.key,other.key]);
+});
+
+test('the last answer counts also when another rule was turned down between the two questions',async t=>{
+  for(const order of [[0,1],[1,0]]){
+    const x=await lapsed(t,[equal,other],{between:async x=>{
+      const {model}=x.$,complete=model.complete;model.complete=async input=>input.system.startsWith('You compare')?complete(input):result([apart]);
+      await classifyReview(x.$,x.ctx,await review(x,'t9','high','shown','Two suites wrote to one fixture.'));
+      const batch=(await pendingRuleBatches(x.$,x.ctx,await x.events())).find(batch=>batch.items.some(item=>item.id===apart.key));await decideRuleBatch(x.$,x.ctx,batch,[]);
+    }});
+    for(const n of order)await x.answer(n);assert.deepEqual(await saves(x),[other.key]);assert.equal(x.asked.length,2);
+  }
+});
+
+test('a pair that waits for an answer, or has one, is not asked about again when another rule is turned down',async t=>{
+  // Each prompt as the rule asked about and the ones it is compared with.
+  const x=await uncompared(t),prompts=[],waiting=[];
+  x.$.model={complete:async({system,prompt})=>{
+    if(!system.startsWith('You compare'))return result([x.next]);
+    const {candidates,declined}=JSON.parse(prompt);prompts.push([candidates.map(rule=>rule.key).sort(),declined.map(rule=>rule.key).sort()]);
+    const reply=Promise.withResolvers();waiting.push(reply);return reply.promise;
+  }};
+  const skip=async(turn,rule,claimed)=>{x.next=rule;await classifyReview(x.$,x.ctx,await review(x,turn,'high','shown',claimed));
+    const batch=(await pendingRuleBatches(x.$,x.ctx,await x.events())).find(batch=>batch.items.some(item=>item.id===rule.key));await decideRuleBatch(x.$,x.ctx,batch,[]);await settle();};
+  const third={index:0,key:'short-commit-titles',scope:'project',text:'Write a commit title of at most fifty characters.'};
+  await x.session();assert.ok(await until(()=>prompts.length===1));waiting[0].resolve(result([other]));await until(async()=>(await x.of('rule.compared')).length===1);
+  assert.deepEqual(prompts,[[[other.key],[draft.key]]]);
+  await setAuto(x,false);for(const {id} of await savedRules(x))await dropAutoRules(x.$,x.ctx,[id]);
+  await skip('t8',apart,'Two suites wrote to one fixture.');await setAuto(x,true);
+  // One session asks about the new pair only, and another one asks nothing while that reply is out.
+  await x.session();assert.ok(await until(()=>prompts.length===2));assert.deepEqual(prompts[1],[[other.key],[apart.key]]);
+  await x.session();await settle();assert.equal(prompts.length,2,JSON.stringify(prompts));
+  // A third rule turned down meanwhile: only that pair is new.
+  await skip('t9',third,'A commit title ran over two lines.');await x.session();
+  assert.ok(await until(()=>prompts.length===3));await settle();assert.deepEqual(prompts.slice(2),[[[other.key],[third.key]]]);
+  waiting[2].resolve(result([other]));await settle();assert.deepEqual(await saves(x),[]);
+  waiting[1].resolve(result([other]));assert.ok(await until(async()=>(await saves(x)).length===1));assert.equal(prompts.length,3);
+});
+
+test('what version 1.7.14 kept of a lapsed session gives way too, also with its claim damaged',async t=>{
+  for(const damaged of [false,true]){
+    const x=await lapsed(t,[equal,other]),[first]=await x.of('rule.compare.started');
+    await emit(x.$,x.ctx,null,'rule.compared','kept-by-1.7.14',{claim:damaged?'gone':first.id,items:[{id:equal.key,same:equal.same}],declined:[draft.key]});
+    await x.answer(1);assert.deepEqual(await saves(x),[other.key]);
+  }
+  const x=await uncompared(t),real=Date.now,reply=Promise.withResolvers();let ahead=0;t.after(()=>{Date.now=real;});Date.now=()=>real()+ahead;
+  x.compare=()=>reply.promise;await x.session();assert.ok(await until(()=>x.asked.length===1));ahead=60000;reply.resolve(result([other]));
+  assert.ok(await until(async()=>(await saves(x)).length===1),'nobody else asked');
+});
+
+test('an answer about a rule gives the pairs that were tried out before it their tries again',async t=>{
+  const x=await uncompared(t),real=Date.now;let ahead=0;t.after(()=>{Date.now=real;});Date.now=()=>real()+ahead;
+  for(let n=0;n<2;n++){await x.session();await settle();}
+  // The third try is still open when another rule is turned down, and its session dies.
+  x.compare=()=>new Promise(()=>{});await x.session();assert.ok(await until(()=>x.asked.length===3));
+  const complete=x.$.model.complete;x.$.model.complete=async call=>call.system.startsWith('You compare')?complete(call):result([apart]);
+  await setAuto(x,false);await classifyReview(x.$,x.ctx,await review(x,'t8','high','shown','Two suites wrote to one fixture.'));
+  const batch=(await pendingRuleBatches(x.$,x.ctx,await x.events())).find(batch=>batch.items.some(item=>item.id===apart.key));await decideRuleBatch(x.$,x.ctx,batch,[]);await settle();
+  x.compare=()=>result([other]);await setAuto(x,true);await x.session();await settle();
+  ahead=60000;await x.session();assert.ok(await until(async()=>(await saves(x)).length===1),JSON.stringify(x.asked));
+});
+
+test('a reply keeps its place among the others when its claim is damaged or gone',async t=>{
+  for(const gone of [false,true]){
+    const x=await lapsed(t,[other,equal]),[,{id}]=await x.of('rule.compare.started'),root=`${x.ctx.dataRoot}/events/${x.ctx.projectId}`;await x.answer(1);
+    for(const month of await fs.readdir(root)){
+      const path=`${root}/${month}/${id}.json`,text=await fs.readFile(path,'utf8').catch(()=>null);
+      if(text!==null)await (gone?fs.rm(path):fs.writeFile(path,text.replace('occurredAt','occurredAx')));
+    }
+    forgetCaches();await x.answer(0);x.later();await x.session();await settle();
+    assert.deepEqual(await saves(x),[],'the session that asked last said it is the same');
+  }
 });
 
 test('sessions one after another ask an unanswered question three times in all',async t=>{
@@ -1446,6 +1572,26 @@ test('tries recorded by version 1.7.13 count towards the limit',async t=>{
   for(const n of [1,2])await emit(x.$,x.ctx,null,'rule.compared','old-'+n,{items:[],declined:data.declined,unanswered:data.unanswered});
   await x.session();await settle();assert.equal(x.asked.length,1);
 });
+
+for (const pending of [false, true]) {
+  test(`a punctuation change gets a fresh comparison despite ${pending ? 'an open legacy claim' : 'exhausted legacy retries'}`, async t => {
+    const original = 'Verify tests for path /src/A-B.';
+    const changed = 'Verify tests for path /src/A+B.';
+    const x = await uncompared(t, original);
+    const comparable = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const declined = JSON.stringify([draft.key, comparable(draft.text)]);
+    const question = await digest(JSON.stringify([other.key, comparable(original), [declined]]));
+    for (let index = 0; index < (pending ? 1 : 3); index++) {
+      const claim = await emit(x.$, x.ctx, null, 'rule.compare.started', 'legacy-claim-' + index, {questions: [question]});
+      if (!pending) await emit(x.$, x.ctx, null, 'rule.compared', 'legacy-reply-' + index, {claim, items: [], declined: []});
+    }
+    await reworded(x, changed);
+    x.compare = () => result([other]);
+    await x.session();
+    assert.ok(await until(async () => (await savedRules(x))[0]?.text === changed));
+    assert.deepEqual(x.asked, [[other.key]]);
+  });
+}
 
 test('a claim is neither pruned as routine nor counted as a lost answer when damaged',async t=>{
   const x=await uncompared(t);await x.session();await settle();
@@ -1514,7 +1660,7 @@ test('a purge notes only what it read itself, and brings no deleted catalog back
      if(deleted)disk.files.delete(path);
      else {const catalog=JSON.parse(disk.files.get(path).text);
       disk.put(path,JSON.stringify({...catalog,rules:[...catalog.rules,{id:'rule-other',scope:'project',role:'other',text:ruleOf('project',9).slice(2)}]}));
-      disk.put(paths.project,ruleOf('project',9)+'\n');}}
+      disk.put(paths.project,'# Agent Arbiter rules\n\n'+ruleOf('project',9)+'\n');}}
     return result;};
    await assert.rejects(purgeData($,ctx,true));assert.equal(other,false);if(deleted)assert.equal(disk.files.has(path),false);
   }});
@@ -1522,14 +1668,20 @@ test('a purge notes only what it read itself, and brings no deleted catalog back
  }
 });
 
-test('a rule saved by another session while a purge writes the rule file is taken out by its next try',async()=>{
- const {texts}=await aroundPurge({files:{project:'- own\n'},edit:async({disk,paths,$})=>{
-  const path=[...disk.files.keys()].find(path=>/projects\/[a-f0-9]{64}\/rules\.json$/.test(path)),write=$.fs.write;
-  $.fs.write=async(file,...args)=>{if(file===paths.project){$.fs.write=write;const catalog=JSON.parse(disk.files.get(path).text);
-   disk.put(path,JSON.stringify({...catalog,rules:[...catalog.rules,{id:'rule-other',scope:'project',role:'other',text:ruleOf('project',9).slice(2)}]}));
-   disk.put(file,disk.files.get(file).text+ruleOf('project',9)+'\n');}return write(file,...args);};
- }});
- assert.match(texts.project,/- own/);assert.doesNotMatch(texts.project,/Report result/);
+test('a rule saved by another session while a purge writes the rule file is taken out by its next try', async () => {
+  const {texts} = await aroundPurge({files: {project: '- own\n'}, edit: async ({paths, $, ctx}) => {
+    const write = $.fs.write;
+    $.fs.write = async (file, ...args) => {
+      if (file === paths.project) {
+        $.fs.write = write;
+        const rule = {id: 'rule-other', scope: 'project', role: 'other', text: ruleOf('project', 9).slice(2)};
+        assert.equal(await publishRuleSelections($, ctx, [rule], async () => true), 1);
+      }
+      return write(file, ...args);
+    };
+  }});
+  assert.match(texts.project, /- own/);
+  assert.doesNotMatch(texts.project, /Report result/);
 });
 
 test('an old catalog that became empty still shows that Arbiter wrote the reference',async()=>{
@@ -1540,4 +1692,614 @@ test('an old catalog that became empty still shows that Arbiter wrote the refere
   await dropAutoRules($,ctx,['rule-project-0-1']);await saveAgain('project',2,{auto:true})(world);
  }});
  assert.doesNotMatch(texts.index,/project rules/);
+});
+
+// A profile on a disk in memory with a home folder, where CLAUDE.md can be pointed at other files.
+async function dotfiles(){
+ const disk=memoryDisk(Date.now),config='/home/u/.claude',$=memoryHost({root:'/work/p',config,disk});
+ let home='/home/u';$.env.get=async key=>key==='CLAUDE_CONFIG_DIR'?config:key==='HOME'?home:undefined;
+ const memory=config+'/projects/x/memory';disk.mkdir('/work/p');disk.mkdir(memory);
+ const ctx=await observationContext($);await rememberRuleMemory($,ctx,memory);
+ const claude=config+'/CLAUDE.md',global=config+'/ARBITER.md',old='/home/u/old.md',neu='/home/u/new.md',line='@'+global;
+ const text=path=>disk.files.get(path)?.text,catalogs=()=>[...disk.files.keys()].filter(path=>/rules\.json$/.test(path));
+ const link=path=>{disk.files.delete(claude);disk.links.set(claude,path);};
+ const regular=content=>{disk.links.delete(claude);disk.files.delete(claude);if(content!==undefined)disk.put(claude,content);};
+ const save=(n=1,scope='global',at=ctx)=>publishRuleSelections($,at,[{id:`rule-${scope}-${n}`,scope,role:'other',text:ruleOf(scope,n).slice(2)}],async()=>true);
+ const purge=async()=>(await purgeData($,await observationContext($),true)).text;
+ // As another version saved them, which wrote its lines without a marker.
+ const rewrite=edit=>{for(const path of catalogs())disk.put(path,JSON.stringify(edit(JSON.parse(disk.files.get(path).text),path)));};
+ // As 1.7.14 noted an import: under the name of CLAUDE.md, whatever it linked to.
+ const as1714=(traces=true)=>{unmarked(disk);rewrite((catalog,path)=>!path.endsWith('/global-rules.json')?catalog:
+  {...catalog,references:{[claude]:line},...(!traces&&{traces:[]})});};
+ const as1713=(traces=true)=>{unmarked(disk);rewrite(({references,...catalog})=>({...catalog,...(!traces&&{traces:[]})}));};
+ return {disk,$,ctx,memory,config,claude,global,old,neu,line,text,link,regular,save,purge,rewrite,as1714,as1713,setHome:value=>{home=value;}};
+}
+const named=(said,path)=>new RegExp(path.replace(/[.\\/]/g,'\\$&')+'(?![.\\w])').test(said);
+
+test('a purge takes the import out of the file Arbiter wrote it in, whatever CLAUDE.md links to now',async()=>{
+ for(const original of ['# Old\n','# Old\n\n',''])for(const again of [false,true]){
+  const w=await dotfiles(),mine=`# New\n\n${w.line}\n`,at=JSON.stringify([original,again]);
+  w.disk.put(w.old,original);w.disk.put(w.neu,mine);w.link(w.old);await w.save();assert.ok(w.text(w.old).includes(w.line),at);
+  w.link(w.neu);if(again)await w.save(2);
+  const said=await w.purge();
+  assert.equal(w.text(w.neu),mine,at);assert.equal(w.text(w.old),original,at+said);assert.ok(!said.includes('new.md'),said);
+ }
+});
+
+test('each file Arbiter wrote an import in is cleaned, also after CLAUDE.md became a plain file and back',async()=>{
+ const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.disk.put(w.neu,'# New\n');
+ await w.save(1);w.link(w.old);await w.save(2);w.link(w.neu);await w.save(3);
+ // The person replaces the link by a file of their own that holds the same line.
+ const mine=`# Mine\n\n${w.line}\n`;w.regular(mine);
+ const said=await w.purge();
+ assert.equal(w.text(w.old),'# Old\n',said);assert.equal(w.text(w.neu),'# New\n',said);assert.equal(w.text(w.claude),mine);
+ // Plain, then a link, then plain again: the file Arbiter made at that name goes, the targets too.
+ const back=await dotfiles();back.disk.put(back.old,'# Old\n');await back.save(1);const made=back.text(back.claude);
+ back.link(back.old);await back.save(2);back.regular(made);
+ const done=await back.purge();
+ assert.equal(back.text(back.old),'# Old\n',done);assert.equal(back.text(back.claude),undefined,done);
+});
+
+test('a file that took the name of the one Arbiter wrote in keeps its line, and the person is told what to look for',async()=>{
+ const hand=w=>`# Mine\n\n${w.line}\n`,swap=(w,from,to,content)=>{const text=w.text(from);w.disk.files.delete(from);w.disk.put(to,text);w.disk.put(from,content);return text;};
+ for(const original of ['# Old\n','# Old\n\n','# Mine\n',''])for(const again of [false,true]){
+  const w=await dotfiles(),at=JSON.stringify([original,again]),moved='/home/u/moved.md';
+  w.disk.put(w.old,original);w.link(w.old);await w.save();
+  // Renamed, with a new file of the person's under the old name, and CLAUDE.md linked to yet another.
+  const written=swap(w,w.old,moved,hand(w));w.disk.put(w.neu,hand(w));w.link(w.neu);if(again)await w.save(2);
+  const said=await w.purge();
+  assert.deepEqual([w.text(w.old),w.text(w.neu),w.text(moved)],[hand(w),hand(w),written],at);
+  assert.ok(named(said,w.old)&&!named(said,w.neu),at+said);
+  assert.ok(written.split('\n').some(line=>line.includes('ARBITER.md')&&said.includes(line)),at+said);
+ }
+ // The same for a plain CLAUDE.md, whose new file gets an import of its own by a new approval.
+ for(const content of ['# Mine\n\n@ARBITER.md\n','# Mine\n']){
+  const w=await dotfiles();w.disk.put(w.claude,'# Old\n');await w.save();const written=swap(w,w.claude,w.neu,content);await w.save(2);
+  const said=await w.purge();assert.deepEqual([w.text(w.claude),w.text(w.neu)],[content,written],said);assert.ok(named(said,w.claude),said);
+ }
+ // And for the index of a memory folder.
+ const index='- [Agent Arbiter project rules](ARBITER.md)',w=await dotfiles(),path=w.memory+'/MEMORY.md';w.disk.put(path,'# Memory\n');await w.save(1,'project');
+ const written=swap(w,path,w.memory+'/old-index.md',`# Mine\n\n${index}\n`),said=await w.purge();
+ assert.deepEqual([w.text(path),w.text(w.memory+'/old-index.md')],[`# Mine\n\n${index}\n`,written],said);assert.ok(named(said,path),said);
+});
+
+test('an import is taken out after the usual changes to its file, and wherever CLAUDE.md now leads to it',async()=>{
+ for(const [label,edit] of [['around it',text=>'# Title\n\nFirst.\n\n'+text+'\nMore of mine.\n'],['rewritten above',text=>text.replace('# Old','# Other\n\n- a\n- b')],['CRLF',text=>text.replaceAll('\n','\r\n')]]){
+  const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save();
+  // An editor that saves a new file in the place of the old one.
+  const changed=edit(w.text(w.old));w.disk.files.delete(w.old);w.disk.put(w.old,changed);
+  const said=await w.purge();assert.doesNotMatch(w.text(w.old),/ARBITER/,label);assert.match(w.text(w.old),/^# (Title|Other|Old)/,label);assert.ok(!said.includes('.md'),label+said);
+ }
+ // The file was renamed and CLAUDE.md follows it, or a plain CLAUDE.md moved to a dotfiles folder.
+ for(const again of [false,true])for(const plain of [false,true]){
+  const w=await dotfiles(),at=JSON.stringify([again,plain]);w.disk.put(plain?w.claude:w.old,'# Old\n');if(!plain)w.link(w.old);await w.save();
+  const from=plain?w.claude:w.old;w.disk.put(w.neu,w.text(from));w.disk.files.delete(from);w.link(w.neu);if(again)await w.save(2);
+  const said=await w.purge();assert.equal(w.text(w.neu),'# Old\n',at+said);assert.ok(!said.includes('.md'),at+said);
+ }
+});
+
+test('a line without a marker under another name than the one Arbiter wrote is named and stays',async()=>{
+ // The plain CLAUDE.md is gone: moved to a dotfiles folder, or replaced by a link to the person's own file.
+ for(const [label,target] of [['moved',undefined],['own','# Mine\n\n@ARBITER.md\n']]){
+  const w=await dotfiles();await w.save();unmarked(w.disk);const content=target??w.text(w.claude);
+  w.disk.put(w.neu,content);w.link(w.neu);
+  const said=await w.purge();assert.equal(w.text(w.neu),content,label);assert.ok(named(said,w.neu),label+said);
+ }
+ // The same when the file a link pointed at was renamed.
+ const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save();unmarked(w.disk);
+ const content=w.text(w.old);w.disk.files.delete(w.old);w.disk.put(w.neu,content);w.link(w.neu);
+ const said=await w.purge();assert.equal(w.text(w.neu),content);assert.ok(named(said,w.neu),said);assert.ok(!named(said,w.old),said);
+});
+
+test('a new approval does not call a line without a marker the person\'s where the file Arbiter wrote in is gone',async()=>{
+ const w=await dotfiles();await w.save();unmarked(w.disk);const content=w.text(w.claude);
+ // Moved to a dotfiles folder and linked from there.
+ w.disk.put(w.neu,content);w.link(w.neu);await w.save(2);
+ const said=await w.purge();assert.equal(w.text(w.neu),content);assert.ok(named(said,w.neu),said);
+});
+
+test('a noted file that is gone needs nothing, and one that cannot be cleaned is named',async()=>{
+ for(const [label,spoil,expect] of [
+  ['deleted',w=>w.disk.files.delete(w.old),undefined],
+  ['deleted, written by 1.7.14',w=>{unmarked(w.disk);w.disk.files.delete(w.old);},null],
+  ['became a link',w=>{w.disk.put('/home/u/x.md',w.text(w.old));w.disk.files.delete(w.old);w.disk.links.set(w.old,'/home/u/x.md');},'/home/u/x.md'],
+  ['outside home',w=>w.setHome('/home/other'),w=>w.old],
+  ['unreadable',w=>{const read=w.$.fs.read;w.$.fs.read=async path=>{if(path===w.old)throw new Error('EACCES');return read(path);};},w=>w.old],
+ ]){
+  const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.disk.put(w.neu,'# New\n');w.link(w.old);await w.save();
+  const before=w.text(w.old);w.link(w.neu);await spoil(w);
+  const said=await w.purge();
+  assert.equal(w.text(w.neu),'# New\n',label);
+  // Perhaps the file was renamed, so the person is told what to look for.
+  if(expect===undefined)assert.ok(named(said,w.old)&&said.includes(w.line+MARK)&&!named(said,w.neu),label+said);
+  else if(expect===null)assert.ok(!said.includes('.md'),label+said);
+  else{
+   assert.ok(named(said,w.old),label+said);assert.ok(!named(said,w.neu)&&!named(said,w.claude),label+said);
+   assert.equal(w.text(typeof expect==='string'?expect:w.old),before,label);
+  }
+ }
+ // The link points at nothing now.
+ const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save();w.link('/home/u/none.md');
+ const said=await w.purge();assert.equal(w.text(w.old),'# Old\n',said);assert.ok(!said.includes('.md'),said);
+});
+
+test('a global rule file with the person\'s text keeps the import in every file Arbiter wrote it in',async()=>{
+ const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.disk.put(w.neu,'# New\n');w.link(w.old);await w.save(1);w.link(w.neu);await w.save(2);
+ const before=[w.text(w.old),w.text(w.neu)];w.disk.put(w.global,w.text(w.global)+'Mine too.\n');
+ const said=await w.purge();assert.deepEqual([w.text(w.old),w.text(w.neu)],before,said);assert.match(w.text(w.global),/Mine too/);
+ // A global rule file that cannot be cleared: each of them is named.
+ const u=await dotfiles();u.disk.put(u.old,'# Old\n');u.disk.put(u.neu,'# New\n');u.link(u.old);await u.save(1);u.link(u.neu);await u.save(2);
+ u.disk.put(u.global,u.text(u.global)+'~~~\n');const told=await u.purge();
+ for(const path of [u.global,u.old,u.neu])assert.ok(named(told,path),path+told);
+});
+
+test('an import noted by 1.7.14 under the name of a linked CLAUDE.md is taken only where a trace shows the file',async()=>{
+ const setup=async(original='# Old\n')=>{const w=await dotfiles();w.disk.put(w.old,original);w.link(w.old);await w.save();return w;};
+ let w=await setup();w.as1714();let said=await w.purge();
+ assert.equal(w.text(w.old),'# Old\n',said);assert.ok(!said.includes('.md'),said);
+ // Nothing tells which file it was.
+ w=await setup('# Old\n\n');w.as1714(false);const written=w.text(w.old);said=await w.purge();
+ assert.equal(w.text(w.old),written);assert.ok(named(said,w.old),said);
+ // The link switched: the trace names the old file, the new one holds the person's line, also after a new approval.
+ for(const again of [false,true])for(const traces of [true,false]){
+  const at=JSON.stringify([again,traces]),mine=`# New\n\n@${(w=await setup()).global}\n`;w.as1714(traces);w.disk.put(w.neu,mine);w.link(w.neu);
+  const then=w.text(w.old);if(again)await w.save(2);
+  said=await w.purge();assert.equal(w.text(w.neu),mine,at);assert.ok(named(said,w.neu),at+said);assert.equal(w.text(w.old),traces?'# Old\n':then,at+said);
+ }
+ // A session still on 1.7.14 writes the import again where a purge had noted the file as done: named.
+ w=await setup('# Old\n\n');unmarked(w.disk);w.rewrite((catalog,path)=>!path.endsWith('/global-rules.json')?catalog:{...catalog,traces:[],references:{[w.claude]:w.line,[w.old]:false}});
+ const written1714=w.text(w.old);said=await w.purge();assert.equal(w.text(w.old),written1714);assert.ok(named(said,w.old),said);
+ // A new approval while the link still points there does not call Arbiter's line the person's.
+ w=await setup('# Old\n\n');w.as1714(false);await w.save(2);const kept=w.text(w.old);said=await w.purge();
+ assert.equal(w.text(w.old),kept);assert.ok(named(said,w.old),said);
+});
+
+test('a line that a session of 1.7.14 wrote beside the marked one goes too, also after a new approval',async()=>{
+ for(const again of [false,true]){
+  const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save();
+  // 1.7.14 does not know the marker, so it writes and notes its own.
+  w.disk.put(w.old,w.text(w.old)+w.line+'\n');w.rewrite((catalog,path)=>path.endsWith('/global-rules.json')?{...catalog,references:{...catalog.references,[w.old]:w.line}}:catalog);
+  if(again)await w.save(2);
+  const said=await w.purge();assert.equal(w.text(w.old),'# Old\n',again+said);
+ }
+});
+
+test('a line of 1.7.14 of which only a trace is left goes where it was written, and one written elsewhere is named',async()=>{
+ const setup=async()=>{
+  const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save();const text=w.text(w.old);
+  // As 1.7.14 writes: below the marked line. Its note went with a later one under the name of CLAUDE.md.
+  const trace={path:w.old,line:w.line,gap:'\n',after:await digest(text)};
+  w.rewrite((catalog,path)=>path.endsWith('/global-rules.json')?{...catalog,traces:[...catalog.traces,trace]}:catalog);
+  return {...w,before:text};
+ };
+ let w=await setup();w.disk.put(w.old,w.before+'\n'+w.line+'\nMine.\n');let said=await w.purge();
+ assert.doesNotMatch(w.text(w.old),/ARBITER/);assert.match(w.text(w.old),/Mine\./);assert.ok(!said.includes('.md'),said);
+ w=await setup();w.disk.put(w.old,w.line+'\n\n'+w.before);said=await w.purge();
+ assert.ok(w.text(w.old).startsWith(w.line+'\n'),w.text(w.old));assert.doesNotMatch(w.text(w.old),/arbiter:import/);assert.ok(named(said,w.old),said);
+});
+
+// A rule approved by a session of version 1.7.14 that runs beside this one, as that version writes and notes it.
+const old1714=async(w,n)=>{
+ const linked=w.disk.links.has(w.claude),path=linked?w.disk.links.get(w.claude):w.claude,form=linked?w.line:'@ARBITER.md',text=w.text(path);
+ await w.save(n);const {length}=[...w.text(path).matchAll(/arbiter:import/g)];assert.ok(length<=2);
+ w.disk.put(path,text+'\n'+form+'\n');const trace={path,line:form,gap:'\n',after:await digest(text)};
+ w.rewrite((catalog,at)=>at.endsWith('/global-rules.json')?{...catalog,references:{...catalog.references,[w.claude]:form},traces:[...catalog.traces,trace]}:catalog);
+};
+const move=(w,from,to)=>{w.disk.put(to,w.text(from));w.disk.files.delete(from);if(w.disk.links.get(w.claude)===from||from===w.claude)w.link(to);};
+
+test('beside a session of 1.7.14, whatever Arbiter wrote in a CLAUDE.md that moved goes or is named',async()=>{
+ for(const [label,steps] of [
+  ['saved, old saved, moved',async w=>{await w.save(1);await old1714(w,2);move(w,w.claude,w.neu);}],
+  ['and saved again',async w=>{await w.save(1);await old1714(w,2);move(w,w.claude,w.neu);await w.save(3);}],
+  ['saved, moved, old saved',async w=>{await w.save(1);move(w,w.claude,w.neu);await old1714(w,2);}],
+  ['a plain file over the link, old saved',async w=>{w.disk.put(w.old,'# Mine\n');w.disk.files.delete(w.claude);w.link(w.old);await w.save(1);w.regular(w.text(w.old));await old1714(w,2);}],
+ ]){
+  const w=await dotfiles();w.disk.put(w.claude,'# Mine\n');await steps(w);const at=w.disk.links.get(w.claude)??w.claude,said=await w.purge();
+  assert.doesNotMatch(w.text(at),/arbiter:import/,label+said);assert.ok(!/ARBITER/.test(w.text(at)) || named(said,at),label+said+w.text(at));assert.match(w.text(at),/^# Mine\n/,label);
+ }
+});
+
+test('what the person is told to look for is the line that is left, and only where one is',async()=>{
+ const short='@ARBITER.md'+MARK,backup='/home/u/backup.md';
+ // The short form moved on with its file, which was replaced later.
+ let w=await dotfiles();w.disk.put(w.claude,'# Mine\n');await w.save(1);move(w,w.claude,w.neu);await w.save(2);move(w,w.neu,backup);w.disk.put(w.neu,'# Fresh\n');w.link(w.neu);await w.save(3);
+ let said=await w.purge();assert.ok(w.text(backup).includes(short));assert.ok(said.includes(short)&&!said.includes(w.line),said);
+ // Of two lines, the one that was found is not the one that is missed.
+ for(const again of [false,true]){
+  w=await dotfiles();w.disk.put(w.claude,'# Mine\n');w.disk.put(w.old,'# Old\n');await w.save(1);move(w,w.claude,backup);w.link(w.old);await w.save(2);move(w,w.old,w.neu);if(again)await w.save(3);
+  said=await w.purge();assert.equal(w.text(w.neu),'# Old\n',said);assert.ok(said.includes(short)&&named(said,w.claude)&&!named(said,w.old),said);
+ }
+ // Both in one file: both go.
+ w=await dotfiles();w.disk.put(w.claude,'# Mine\n');w.disk.put(w.old,'# Old\n');await w.save(1);move(w,w.claude,backup);w.link(w.old);await w.save(2);
+ w.disk.put(w.neu,w.text(backup)+w.text(w.old));w.disk.files.delete(backup);w.disk.files.delete(w.old);w.link(w.neu);
+ said=await w.purge();assert.doesNotMatch(w.text(w.neu),/ARBITER/,said);assert.ok(!said.includes('.md'),said);
+ // An indented one is still Arbiter's.
+ w=await dotfiles();w.disk.put(w.claude,'# Mine\n');await w.save(1);w.disk.put(w.claude,w.text(w.claude).replace('@ARB','  @ARB'));
+ said=await w.purge();assert.doesNotMatch(w.text(w.claude),/ARBITER/,said);assert.ok(!said.includes('.md'),said);
+ // The noted name is a link to the file it became.
+ w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save(1);w.disk.put(w.neu,w.text(w.old));w.disk.files.delete(w.old);w.disk.links.set(w.old,w.neu);w.link(w.neu);
+ said=await w.purge();assert.equal(w.text(w.neu),'# Old\n',said);assert.ok(!said.includes('.md'),said);
+});
+
+test('nothing is called missing that was never written, or that this purge or one before it took out',async()=>{
+ // The session ended before CLAUDE.md was written.
+ let w=await dotfiles();w.disk.put(w.claude,'# Mine\n');let write=w.$.fs.write,dead=false;
+ w.$.fs.write=async(path,...rest)=>{if(dead||path===w.claude){dead=true;throw new Error('dead');}return write(path,...rest);};
+ const run=w.$.process.run;w.$.process.run=async args=>{if(dead)throw new Error('dead');return run(args);};
+ await assert.rejects(w.save(1));w.$.fs.write=write;w.$.process.run=run;for(const path of [...w.disk.files.keys()])if(path.includes('.lock'))w.disk.files.delete(path);
+ assert.equal(w.text(w.claude),'# Mine\n');let said=await w.purge();assert.ok(!said.includes('arbiter:import'),said);
+ // The write that takes the line out reports an error after it was made: at once, and to the next purge.
+ for(const stop of [false,true]){
+  w=await dotfiles();w.disk.put(w.claude,'# Mine\n');await w.save(1);write=w.$.fs.write;dead=false;const real=w.$.process.run;
+  w.$.fs.write=async(path,...rest)=>{if(dead)throw new Error('dead');const done=await write(path,...rest);if(path===w.claude&&!dead){if(stop)dead=true;else w.$.fs.write=write;throw new Error('EIO');}return done;};
+  w.$.process.run=async args=>{if(dead)throw new Error('dead');return real(args);};
+  said=await w.purge().catch(()=>null);
+  if(stop){assert.equal(said,null);w.$.fs.write=write;w.$.process.run=real;for(const path of [...w.disk.files.keys()])if(path.includes('.lock'))w.disk.files.delete(path);said=await w.purge();}
+  assert.equal(w.text(w.claude),'# Mine\n');assert.ok(!said.includes('arbiter:import'),stop+said);
+ }
+});
+
+test('what a purge left is told also when the data folder cannot be deleted, and a failed approval keeps the note on a file that moved',async()=>{
+ let w=await dotfiles();w.disk.put(w.claude,'# Mine\n');await w.save(1);move(w,w.claude,'/home/u/backup.md');w.regular('# Fresh\n');
+ const run=w.$.process.run;w.$.process.run=async args=>args[1]==='-c'&&args.at(-1)==='agent-arbiter'?(await run(args),{exitCode:1}):run(args);
+ await assert.rejects(w.purge(),error=>error.message.includes('@ARBITER.md'+MARK)&&/delete/i.test(error.message));
+ w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);await w.save(1);move(w,w.old,w.neu);
+ const write=w.$.fs.write;w.$.fs.write=async(path,...rest)=>{if(path===w.global)throw new Error('EACCES');return write(path,...rest);};
+ await assert.rejects(w.save(2));w.$.fs.write=write;w.disk.put('/home/u/third.md','# Third\n');w.link('/home/u/third.md');
+ const said=await w.purge();assert.equal(w.text(w.neu),'# Old\n',said);
+});
+
+test('a catalog of 1.7.13 keeps the present file only where its traces name no other one',async()=>{
+ const setup=async()=>{const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.disk.put(w.neu,`# New\n\n${w.line}\n`);w.link(w.old);await w.save();return w;};
+ let w=await setup();w.as1713();w.link(w.neu);let said=await w.purge();
+ assert.equal(w.text(w.old),'# Old\n',said);assert.equal(w.text(w.neu),`# New\n\n${w.line}\n`);assert.ok(named(said,w.neu),said);
+ w=await setup();w.as1713(false);w.link(w.neu);said=await w.purge();
+ assert.equal(w.text(w.neu),'# New\n\n',said);assert.ok(!said.includes('.md'),said);
+});
+
+test('the index of a memory folder the project used before is cleaned too, and another one keeps its line',async()=>{
+ const index='- [Agent Arbiter project rules](ARBITER.md)';
+ for(const [label,approve] of [['moved only',false],['with rules there',true]]){
+  const w=await dotfiles(),next=w.config+'/projects/y/memory';
+  await publishRuleSelections(w.$,w.ctx,[{id:'rule-a',scope:'project',role:'other',auto:true,text:draft.text}],async()=>true);
+  assert.equal(await removeAutoRule(w.$,w.ctx,'rule-a'),true);assert.ok(w.text(w.memory+'/MEMORY.md').includes(index));
+  w.disk.mkdir(next);w.disk.put(next+'/MEMORY.md',`# Mine\n\n${index}\n`);await rememberRuleMemory(w.$,w.ctx,next);
+  if(approve)await w.save(1,'project');
+  const said=await w.purge();
+  assert.equal(w.text(w.memory+'/MEMORY.md'),undefined,label+said);assert.equal(w.text(w.memory+'/ARBITER.md'),undefined,label);
+  assert.equal(w.text(next+'/MEMORY.md'),`# Mine\n\n${index}\n`,label);assert.ok(!said.includes('.md'),label+said);
+ }
+});
+
+test('an approval through a link that failed leaves no note on the file, and a purge stopped halfway can be run again',async()=>{
+ const w=await dotfiles();w.disk.put(w.old,'# Old\n');w.link(w.old);
+ const run=w.$.process.run;let fail=true;
+ w.$.process.run=async args=>{if(fail&&args[1]==='-f'&&args.at(-1).endsWith('/global-rules.json')&&w.disk.files.has(w.global)){fail=false;return {exitCode:1};}return run(args);};
+ await assert.rejects(w.save(),/publish/);assert.equal(w.text(w.old),'# Old\n');
+ const mine=`# Old\n\n${w.line}\n`;w.disk.put(w.old,mine);await w.purge();assert.equal(w.text(w.old),mine);
+ const again=await dotfiles();again.disk.put(again.old,'# Old\n');again.disk.put(again.neu,'# New\n');again.link(again.old);await again.save(1);again.link(again.neu);await again.save(2);
+ const real=again.$.process.run;let once=true;
+ again.$.process.run=async args=>{if(once&&args[1]==='-c'&&args.at(-1)==='agent-arbiter'){once=false;return {exitCode:1};}return real(args);};
+ await assert.rejects(again.purge());const hand=`# Old\n\n${again.line}\n`;again.disk.put(again.old,hand);again.link(again.old);
+ const said=await again.purge();assert.equal(again.text(again.old),hand,said);assert.equal(again.text(again.neu),'# New\n');assert.ok(!said.includes('.md'),said);
+});
+
+// How lsof answers about the files moved aside to be deleted; every other program runs as before.
+function lsofSays($,answer){const run=$.process.run,asked=[];
+ $.process.run=async(args,init)=>{if(!args[0].endsWith('/lsof'))return run(args,init);asked.push({args,init});return answer(args,asked.length);};
+ return asked;}
+// What lsof -F fa prints: each process, its descriptors and how each was opened.
+const opened=(...modes)=>({exitCode:0,stdout:modes.map((mode,n)=>`p${4242+n}\nf3\na${mode}\n`).join(''),stderr:''});
+const free={exitCode:1,stdout:'',stderr:''},heldBy=opened('w');
+async function madeFiles(){const w=await dotfiles();await w.save(1,'project');await w.save(1,'global');
+ return {...w,files:[w.memory+'/MEMORY.md',w.memory+'/ARBITER.md',w.claude,w.global]};}
+const parts=w=>[...w.disk.files.keys()].filter(path=>path.endsWith('.part')&&path.includes('.md.'));
+
+test('a file is read and deleted only once lsof says that no program has it open',async()=>{
+ const w=await madeFiles(),run=w.$.process.run,read=w.$.fs.read,seen=[];
+ w.$.fs.read=async path=>{if(path.endsWith('.part')&&path.includes('.md.'))seen.push('read');return read(path);};
+ const asked=lsofSays(w.$,()=>{seen.push('lsof');return free;});
+ const said=await w.purge();
+ assert.deepEqual(w.files.map(w.text),[undefined,undefined,undefined,undefined],said);assert.ok(!said.includes('.md'),said);
+ assert.deepEqual(seen,Array(4).fill(['lsof','read']).flat());
+ for(const {args,init} of asked){assert.deepEqual(args.slice(0,4),['/usr/sbin/lsof','-F','fa','--']);assert.match(args[4],/\.md\.[0-9a-f-]+\.part$/);assert.ok(init.timeoutMs>0);}
+});
+
+test('a file that a program lets go of after a moment is deleted, and one that stays open is put back and named',async()=>{
+ const soon=await madeFiles(),slept=[];soon.$.clock.sleep=async ms=>slept.push(ms);
+ let asks=0;lsofSays(soon.$,()=>asks++===0?heldBy:free);
+ let said=await soon.purge();assert.deepEqual(soon.files.map(soon.text),[undefined,undefined,undefined,undefined],said);assert.ok(slept.length);
+ const w=await madeFiles(),before=w.files.map(w.text);
+ lsofSays(w.$,()=>heldBy);
+ said=await w.purge();
+ // The rules stay, and so do the lines that have them read: each rule file is named.
+ for(const path of [w.global,w.memory+'/ARBITER.md'])assert.ok(named(said,path),path+said);
+ assert.deepEqual(w.files.map(w.text),before);assert.deepEqual(parts(w),[]);
+ // What the program saves while it holds the file stays, and only Arbiter's line goes.
+ const typed=await madeFiles();let writes=0;
+ lsofSays(typed.$,args=>{const path=args.at(-1);typed.disk.put(path,typed.disk.files.get(path).text+`- typed ${writes+=1}\n`);return heldBy;});
+ await typed.purge();
+ for(const path of typed.files){const text=typed.text(path)??'';assert.doesNotMatch(text,/\.part/);}
+ assert.equal([1,2,3].filter(n=>Object.values(Object.fromEntries(typed.disk.files)).some(file=>file.text.includes(`- typed ${n}\n`))).length,3);
+});
+
+test('where lsof cannot tell, a file is emptied instead of deleted, without a warning',async()=>{
+ for(const [label,answer] of [
+  ['it warns',()=>({exitCode:1,stdout:'',stderr:'lsof: WARNING: can\'t stat() fuse file system\n'})],
+  ['it fails',()=>({exitCode:2,stdout:'',stderr:''})],
+  ['it prints no process',()=>({exitCode:0,stdout:'',stderr:''})],
+  // BusyBox ignores the arguments and lists every open file of the computer.
+  ['it lists all open files',()=>({exitCode:0,stdout:'1\t/bin/busybox\t0\t/dev/null\n1\t/bin/busybox\t1\tpipe:[6175864]\n',stderr:''})],
+  ['it lists readers but warns',()=>({...opened('r'),stderr:'lsof: WARNING: can\'t stat() fuse file system\n'})],
+  ['it lists readers but fails',()=>({...opened('r'),exitCode:1})],
+  ['it is missing or too slow',()=>{throw new Error('ENOENT');}],
+ ]){
+  const w=await madeFiles();lsofSays(w.$,answer);
+  const said=await w.purge();
+  assert.deepEqual(w.files.map(w.text),['','','',''],label+said);assert.ok(!said.includes('.md'),label+said);assert.deepEqual(parts(w),[],label);
+ }
+});
+
+test('a program that only reads a file does not keep it, one that may write does',async()=>{
+ for(const [label,answer,kept] of [
+  ['readers',opened('r','r'),false],
+  ['a writer',opened('w'),true],
+  ['reading and writing',opened('u'),true],
+  ['a writer among readers',opened('r','w'),true],
+  ['how it opened is not told',opened(' '),true],
+  ['a mapping without a mode',{exitCode:0,stdout:'p7\nftxt\na \nf3\nar\n',stderr:''},true],
+  ['a process without descriptors',{exitCode:0,stdout:'p7\n',stderr:''},true],
+ ]){
+  const w=await madeFiles(),before=w.files.map(w.text);lsofSays(w.$,()=>answer);
+  const said=await w.purge();
+  if(kept){assert.deepEqual(w.files.map(w.text),before,label);assert.ok(named(said,w.global),label+said);}
+  else{assert.deepEqual(w.files.map(w.text),[undefined,undefined,undefined,undefined],label+said);assert.ok(!said.includes('.md'),label+said);}
+ }
+});
+
+// The rule locks count as abandoned after 10 s, so one operation must not wait on lsof for each file.
+function slowLsof(t,$,takes,answer){let now=Date.now(),waited=0;t.mock.method(Date,'now',()=>now);
+ const asked=lsofSays($,()=>{const {timeoutMs}=asked.at(-1).init,time=Math.min(takes,timeoutMs);now+=time;waited+=time;
+  if(takes>=timeoutMs)throw new Error('timed out');return answer;});
+ return {asked,waited:()=>waited};}
+
+test('an lsof that hangs or is slow is waited for only once per deletion, not once per file',async t=>{
+ const hung=await madeFiles(),first=slowLsof(t,hung.$,Infinity);
+ let said=await hung.purge();
+ assert.deepEqual(hung.files.map(hung.text),['','','',''],said);assert.ok(!said.includes('.md'),said);
+ assert.equal(first.asked.length,1);assert.ok(first.waited()<=5000,String(first.waited()));
+ t.mock.restoreAll();
+ const slow=await madeFiles(),second=slowLsof(t,slow.$,2000,free);
+ said=await slow.purge();assert.ok(second.waited()<=5000,String(second.waited()));assert.ok(!said.includes('.md'),said);
+ assert.equal(slow.files.map(slow.text).filter(text=>text===undefined).length,2);
+ assert.equal(slow.files.map(slow.text).filter(text=>text==='').length,2);
+ t.mock.restoreAll();
+ // The same for the files made for a rule that then could not be saved.
+ const w=await dotfiles(),third=slowLsof(t,w.$,Infinity),inner=w.$.process.run;
+ w.$.process.run=async(args,init)=>args[0]==='/bin/mv'&&args.at(-1).endsWith('/rules.json')&&w.disk.files.has(w.memory+'/ARBITER.md')?{exitCode:1}:inner(args,init);
+ await assert.rejects(w.save(1,'project'),/publish/);assert.ok(third.waited()<=5000,String(third.waited()));
+ assert.equal(w.text(w.memory+'/ARBITER.md'),'');assert.equal(w.text(w.memory+'/MEMORY.md'),'');
+});
+
+test('an import of 1.7.14 that no trace places is spoken of, also when the link is gone or leads elsewhere',async()=>{
+ for(const [label,change] of [
+  ['link removed',w=>w.regular('# Mine\n')],
+  ['link switched',w=>{w.disk.put(w.neu,'# New\n');w.link(w.neu);}],
+  // The new approval notes and traces its own line, which places nothing of 1.7.14.
+  ['approved again elsewhere',async w=>{w.disk.put(w.neu,'# New\n');w.link(w.neu);await w.save(2);}],
+  ['approved again in a plain file',async w=>{w.regular('# Mine\n');await w.save(2);}],
+ ]){
+  const w=await dotfiles();w.disk.put(w.old,'# Old\n\n');w.link(w.old);await w.save();w.as1714(false);const written=w.text(w.old);
+  await change(w);
+  const said=await w.purge();
+  assert.equal(w.text(w.old),written,label);assert.ok(said.includes(w.line),label+said);
+ }
+ // A rule file that cannot be cleared says so too.
+ const w=await dotfiles();w.disk.put(w.old,'# Old\n\n');w.link(w.old);await w.save();w.as1714(false);w.regular('# Mine\n');
+ w.disk.put(w.global,w.text(w.global)+'~~~\n');const said=await w.purge();assert.ok(said.includes(w.line),said);
+});
+
+test('lsof is looked for where Linux keeps it too',async()=>{
+ const w=await madeFiles();
+ const asked=lsofSays(w.$,args=>{if(args[0]!=='/usr/bin/lsof')throw new Error('ENOENT');return free;});
+ await w.purge();assert.deepEqual(w.files.map(w.text),[undefined,undefined,undefined,undefined]);
+ assert.ok(asked.some(({args})=>args[0]==='/usr/bin/lsof'));
+});
+
+test('a second name that may not be the same file is left while a program has it open, and named',async()=>{
+ const w=await madeFiles(),run=w.$.process.run,before=w.text(w.global);
+ // The link call fails although it made the name: only the contents then show that the file is back.
+ w.$.process.run=async(args,init)=>{const answer=await run(args,init);return args[0]==='/bin/ln'&&args[2]===w.global?{exitCode:1}:answer;};
+ lsofSays(w.$,args=>args.at(-1).startsWith(w.global+'.')?heldBy:free);
+ const said=await w.purge();
+ assert.equal(w.text(w.global),before);assert.ok(parts(w).length,said);for(const path of parts(w)){assert.equal(w.text(path),before);assert.ok(said.includes(path),said);}
+});
+
+test('files made for a rule that then could not be saved are emptied where lsof cannot tell',async()=>{
+ const w=await dotfiles();lsofSays(w.$,()=>{throw new Error('ENOENT');});const inner=w.$.process.run;
+ w.$.process.run=async(args,init)=>args[0]==='/bin/mv'&&args.at(-1).endsWith('/rules.json')&&w.disk.files.has(w.memory+'/ARBITER.md')?{exitCode:1}:inner(args,init);
+ await assert.rejects(w.save(1,'project'),error=>/publish/.test(error.message)&&!error.message.includes('.part'));
+ assert.equal(w.text(w.memory+'/ARBITER.md'),'');assert.equal(w.text(w.memory+'/MEMORY.md'),'');assert.deepEqual(parts(w),[]);
+});
+
+test('a save through a handle opened before the file was moved aside is kept',{skip:!LSOF&&'lsof is not installed'},async t=>{
+ const w=await fixture(t);w.$.ui.ask=async(_,options)=>options[1];
+ const file=w.ctx.configRoot+'/ARBITER.md',late='- Written through an open file.\n';
+ await publishRuleSelections(w.$,w.ctx,[{id:'rule-open',scope:'global',role:'other',text:ruleOf('global',1).slice(2)}],async()=>true);
+ const handle=await fs.open(file,'a');t.after(()=>handle.close().catch(()=>{}));
+ const said=(await purgeData(w.$,w.ctx,true)).text;
+ await handle.appendFile(late);await handle.close();
+ assert.ok((await fs.readFile(file,'utf8')).includes(late));assert.ok(said.includes(file),said);
+ assert.deepEqual((await fs.readdir(w.ctx.configRoot)).filter(name=>name.endsWith('.part')),[]);
+});
+
+test('a file that a program only reads is deleted',{skip:!LSOF&&'lsof is not installed'},async t=>{
+ const w=await fixture(t);w.$.ui.ask=async(_,options)=>options[1];
+ const file=w.ctx.configRoot+'/ARBITER.md';
+ await publishRuleSelections(w.$,w.ctx,[{id:'rule-read',scope:'global',role:'other',text:ruleOf('global',1).slice(2)}],async()=>true);
+ const handle=await fs.open(file,'r');t.after(()=>handle.close().catch(()=>{}));
+ const said=(await purgeData(w.$,w.ctx,true)).text;
+ // A Linux lsof may warn about other file systems, and the file is then only emptied.
+ const left=await fs.readFile(file,'utf8').catch(error=>{if(error.code==='ENOENT')return null;throw error;});
+ assert.ok(left===null||process.platform!=='darwin'&&left==='',said+left);assert.ok(!said.includes(file),said);
+});
+
+test('a new ARBITER.md with the words of a rule keeps them, and the person is told that the written one is gone',async()=>{
+ for(const scope of ['global','project']){
+  const w=await dotfiles(),file=scope==='global'?w.global:w.memory+'/ARBITER.md',kept='/home/u/saved-rules.md',rule=ruleOf(scope,1);
+  await w.save(1,scope);assert.match(w.text(file),/<!-- arbiter:rule-/);
+  w.disk.put(kept,w.text(file));w.disk.files.delete(file);
+  for(const content of ['# My own guide\n\n'+rule+'\n',rule+'\n','# Agent Arbiter rules\n\n'+rule+'\n']){
+   const again=await dotfiles();await again.save(1,scope);again.disk.put(file,content);
+   const said=await again.purge();
+   assert.equal(again.text(file),content,scope);assert.ok(said.split('\n').filter(line=>line.includes(file)).length===2&&/arbiter:/.test(said),said);
+  }
+  // The file is gone altogether: told as well.
+  const said=await w.purge();assert.ok(said.includes(file),said);assert.match(w.text(kept),/arbiter:rule-/);
+ }
+});
+
+test('a purge still takes the rules after usual changes to the file, each copy that carries the marker',async()=>{
+ for(const edit of [text=>'# Mine\n\n'+text,text=>text+'\nMine below.\n',text=>text.replace('# Agent Arbiter rules\n\n','Mine.\n'),text=>text.replaceAll('\n','\r\n'),text=>text+text.split('\n').find(line=>/^- /.test(line))+'\n']){
+  const w=await dotfiles();await w.save(1);await w.save(2);w.disk.put(w.global,edit(w.text(w.global)));
+  const said=await w.purge();assert.doesNotMatch(w.text(w.global) ?? '',/Report result|arbiter:rule/,said);assert.ok(!said.includes(w.global),said);
+ }
+ // One of two taken out by hand is no reason to look for another file.
+ const w=await dotfiles();await w.save(1);await w.save(2);w.disk.put(w.global,w.text(w.global).replace(/^- .*number 1.*\n/m,''));
+ assert.ok(!(await w.purge()).includes(w.global));
+});
+
+test('a rule of 1.7.14, without a marker, goes only where the file shows it is the one Arbiter wrote in',async()=>{
+ const rule=ruleOf('global',1),kept=(said,w)=>said.split('\n').some(line=>/words of an approved rule/.test(line)&&line.includes(w.global));
+ for(const [content,after,named] of [
+  [text=>text,undefined,false],[text=>'Mine above.\n\n'+text,'Mine above.\n\n# Agent Arbiter rules\n\n',false],
+  [()=>'# My own guide\n\n'+rule+'\n','# My own guide\n\n'+rule+'\n',true]]){
+  const w=await dotfiles();await w.save(1);w.as1714();w.disk.put(w.global,content(w.text(w.global)));assert.doesNotMatch(w.text(w.global),/arbiter:/);
+  const said=await w.purge();assert.equal(w.text(w.global),after,said);assert.equal(kept(said,w),named,said);
+ }
+ // Below the person's own text: where the trace shows it, and named once the text above was changed.
+ for(const changed of [false,true]){
+  const w=await dotfiles();w.disk.put(w.global,'# Mine\n');await w.save(1);w.as1714();if(changed)w.disk.put(w.global,'New above.\n'+w.text(w.global));
+  const said=await w.purge();assert.equal(w.text(w.global).includes(rule),changed,said);assert.equal(kept(said,w),changed,said);
+ }
+});
+
+test('a new approval in a replaced ARBITER.md shows nothing about the words that stood there, nor does a session of 1.7.14',async()=>{
+ // The rule of 1.7.14 went with its file. What is saved next, marked and traced, goes in the new one.
+ const w=await dotfiles();await w.save(1);w.as1714();w.disk.put(w.global,'# My own guide\n\n'+ruleOf('global',1)+'\n');await w.save(2);
+ assert.match(w.text(w.global),/number 0 of kind 2.*arbiter:rule-global-2/);const said=await w.purge();
+ assert.ok(w.text(w.global).startsWith('# My own guide\n\n'+ruleOf('global',1)+'\n'),said);assert.doesNotMatch(w.text(w.global),/kind 2/);
+ assert.ok(said.split('\n').some(line=>/words of an approved rule/.test(line)&&line.includes(w.global)),said);
+ // Saved again without a marker by 1.7.14, the rule still has its marked line in the file.
+ const x=await dotfiles();await x.save(1);x.rewrite(catalog=>({...catalog,rules:catalog.rules.map(({marked,...rule})=>rule)}));
+ x.disk.put(x.global,x.text(x.global)+'\nMine.\n');await x.purge();assert.doesNotMatch(x.text(x.global),/kind 1/);
+});
+
+for (const scope of ['project', 'global']) {
+  test(`purge preserves a hand-written ${scope} rule below a newer marked rule`, async () => {
+    const w = await dotfiles();
+    const file = scope === 'project' ? w.memory + '/ARBITER.md' : w.global;
+    w.disk.put(file, '# Old guide\n');
+    await w.save(1, scope);
+    w.as1714();
+    w.disk.put(file, '# New guide\n');
+    await w.save(2, scope);
+    const handWritten = ruleOf(scope, 1);
+    w.disk.put(file, w.text(file) + handWritten + '\n');
+
+    const notice = await w.purge();
+    assert.equal(w.text(file), '# New guide\n\n' + handWritten + '\n');
+    assert.ok(notice.split('\n').some(line => /words of an approved rule/.test(line) && line.includes(file)));
+  });
+}
+
+test('the marker of an approved rule costs no room and no approval, and no agent gets it',async()=>{
+ const w=await dotfiles();for(let n=1;n<=4;n++)await w.save(n,'project');
+ const file=w.memory+'/ARBITER.md',read=async()=>rulesForPrompt(w.$,w.ctx,'Report the result number.','other',true);
+ let got=await read();assert.equal(got.receipts.length,4);assert.doesNotMatch(got.text,/arbiter:/);assert.equal(got.unapproved,null);
+ // The person cleans the markers up: the words were approved, so the rules stay in use.
+ w.disk.put(file,w.text(file).replace(/ <!-- arbiter:[a-z0-9-]+ -->/g,''));
+ got=await read();assert.equal(got.lines.length,4);assert.equal(got.unapproved,null);assert.equal(await w.save(1,'project'),0);
+});
+
+for (const scope of ['project', 'global']) {
+  test(`marked and unmarked copies of a ${scope} rule are supplied once`, async () => {
+    const w = await dotfiles();
+    await w.save(1, scope);
+    await w.save(2, scope);
+    const file = scope === 'project' ? w.memory + '/ARBITER.md' : w.global;
+    const duplicate = ruleOf(scope, 1);
+    const distinct = ruleOf(scope, 2);
+    w.disk.put(file, w.text(file) + duplicate + '\n');
+
+    const got = await rulesForPrompt(w.$, w.ctx, 'Report the result number.', 'other', true);
+    assert.deepEqual(got.text.split('\n').slice(1), [duplicate, distinct]);
+    assert.equal(got.lines.length, 2);
+  });
+}
+
+// Another finding confirmed for the rule brought other words under the same key: two sessions classified at once.
+async function reworded(x,text,turn='t7'){
+  const id=await review(x,turn,'high','shown','A change went in without a second look.');
+  await emit(x.$,x.ctx,null,'rule.batch',turn,{key:turn,reviewId:id,indices:[0],items:[{index:0,id:other.key,scope:'project',role:'other',severity:'high',text}]});
+  await recorded(x,id,'confirmed',40);
+}
+const SECOND='Ask another engineer to look at a change before it goes in.';
+
+test('an answer counts for the words that were compared, not for others under the same key',async t=>{
+  for(const [same,saved] of [[null,[other.key]],[draft.key,[]]]){
+    const x=await uncompared(t),first=Promise.withResolvers(),complete=x.$.model.complete,texts=[];
+    x.$.model.complete=async call=>{if(call.system.startsWith('You compare'))texts.push(JSON.parse(call.prompt).candidates[0].text);return complete(call);};
+    x.compare=()=>x.asked.length===1?first.promise:result([{key:other.key,same}]);
+    await x.session();assert.ok(await until(()=>x.asked.length===1));
+    await reworded(x,SECOND);first.resolve(result([other]));
+    assert.ok(await until(async()=>(await x.of('rule.compared')).length===2),'the new words are a question of their own');await settle();
+    assert.deepEqual(texts,['Name any verification step that was skipped.',SECOND]);
+    assert.deepEqual((await savedRules(x)).map(rule=>[rule.id,rule.text]),saved.map(id=>[id,SECOND]));
+    // Settled now: nothing is asked again.
+    await x.session();await settle();assert.equal(x.asked.length,2);
+  }
+});
+
+test('a comparison does not carry over when punctuation changes the rule', async t => {
+  const original = 'Verify tests for path /src/A-B.';
+  const changed = 'Verify tests for path /src/A+B.';
+  const x = await uncompared(t, original);
+  const first = Promise.withResolvers();
+  const complete = x.$.model.complete;
+  const texts = [];
+  x.$.model.complete = async call => {
+    if (call.system.startsWith('You compare')) texts.push(JSON.parse(call.prompt).candidates[0].text);
+    return complete(call);
+  };
+  x.compare = () => x.asked.length === 1 ? first.promise : result([other]);
+  await x.session();
+  assert.ok(await until(() => x.asked.length === 1));
+  await reworded(x, changed);
+  first.resolve(result([other]));
+  assert.ok(await until(async () => (await savedRules(x)).length === 1));
+  assert.deepEqual(texts, [original, changed]);
+  assert.equal((await savedRules(x))[0].text, changed);
+});
+
+test('an answer that names no words counts only while the rule has had one wording',async t=>{
+  for(const again of [false,true]){
+    const x=await uncompared(t);x.compare=()=>({isAnswered:false});
+    // As version 1.7.13 or 1.7.14 kept it.
+    await emit(x.$,x.ctx,null,'rule.compared','old',{items:[{id:other.key,same:null}],declined:[draft.key]});
+    if(again)await reworded(x,SECOND);
+    await x.session();await settle();
+    assert.deepEqual(await saves(x),again?[]:[other.key]);assert.equal(x.asked.length>0,again);
+  }
+});
+
+test('what a classification told apart holds for its own words',async t=>{
+  const x=await uncompared(t);await setAuto(x,false);await x.session();x.compare=()=>({isAnswered:false});
+  // Classified once the first rule was turned down, so it was told apart from that one.
+  await x.confirm(apart,'t8','Two suites wrote to one fixture.');
+  const [batch]=(await x.of('rule.batch')).filter(event=>event.data.items.some(item=>item.id===apart.key));
+  assert.equal(batch.data.wordings.length,batch.data.compared.length);
+  await emit(x.$,x.ctx,null,'rule.batch','t9',{key:'t9',reviewId:batch.data.reviewId,indices:[0],items:[{...batch.data.items[0],text:SECOND}]});
+  x.asked.length=0;await setAuto(x,true);await x.session();await settle();
+  assert.ok(!(await saves(x)).includes(apart.key));assert.ok(x.asked.flat().includes(apart.key));
 });

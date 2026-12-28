@@ -691,3 +691,44 @@ test('a hidden band returns for a question or approval that began later, not for
   assert.ok(await b.band());
   hideBand(b.$,b.ctx);await b.review('second');assert.ok(await b.band(),'a new review still returns it');
 });
+
+test('the band keeps a background Bash job visible until its own native completion', async t => {
+  const { register } = await import('../plugins/agent-arbiter/hooks/register.js');
+  const { $ } = await world(t);
+  const ctx = await observationContext($), hooks = [];
+  $.ui = { ...$.ui, resolve: () => table(), invalidate() {} };
+  register((...args) => { hooks.push(args); return { catch() {} }; }, { language: 'en' });
+  await refreshStatus($, ctx);
+  const hook = (event, component) => hooks.find(([name, matcher]) => name === event &&
+    (!component || matcher.component === component))?.at(-1);
+  const draw = () => hook('ui.render', 'AbovePrompt')($, {
+    surface: 'desktop', props: { bodyColumns: 90, maxRows: 8, hasSurvey: false },
+  }, () => null);
+  const launched = id => {
+    const reply = { result: { backgroundTaskId: id } };
+    return hook('tool.call')($, { tool: 'Bash', tool_use_id: 'call-' + id, command: 'sleep 5', run_in_background: true },
+      async () => reply).then(result => assert.equal(result, reply));
+  };
+  const notified = (id, status, kind = 'task-notification') => {
+    const event = { origin: { kind }, text: `<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n</task-notification>` };
+    return hook('session.receive')($, event, async got => assert.equal(got, event));
+  };
+  const labels = async () => find(await draw(), 'Svg').map(node => node.props.alt);
+  assert.equal(await draw(), null);
+  await launched('bg-first');
+  assert.ok((await labels()).includes('1 background command running'));
+  await launched('bg-second');
+  assert.ok((await labels()).includes('2 background commands running'));
+  await hook('turn.complete')($, { turnId: 'lead', reason: 'answer', answer: 'The tests are running.' }, async () => null);
+  assert.ok((await labels()).includes('2 background commands running'));
+  await notified('bg-first', 'completed', 'peer');
+  assert.ok((await labels()).includes('2 background commands running'));
+  await notified('bg-first', 'completed');
+  assert.ok((await labels()).includes('1 background command running'));
+  await notified('bg-second', 'failed');
+  assert.equal(await draw(), null);
+  // A quick job can notify before the tool hook has received its background ID.
+  await notified('bg-fast', 'completed');
+  await launched('bg-fast');
+  assert.equal(await draw(), null);
+});

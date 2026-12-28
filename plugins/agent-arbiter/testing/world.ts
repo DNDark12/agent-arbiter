@@ -51,6 +51,7 @@ export function world(on: On, failWrites: boolean | ((text: string) => boolean) 
         if (recursive) for (const key of [...files.keys()]) if (key.startsWith(path + '/')) files.delete(key)
       }
     }
+    else if (e.argv[0].endsWith('/lsof')) exitCode = 1 // No program has any file open.
     else if (e.argv[0] === 'git') {
       if (e.argv.includes('rev-parse')) stdout = 'fixture-head\n'
       else if (e.argv.includes('status')) stdout = ' M src/file.js\0'
