@@ -1068,8 +1068,15 @@ const KEYWORDS = new Set([...OPENERS, ...CLOSERS, 'then', 'else', 'elif', 'do', 
 // code: the command without its comments and the text of its heredocs.
 export function analyzeBash(command, cwd = '/', home = null, present = new Set()) {
   let code = '', from = 0;
-  if (typeof command === 'string') { for (const [start, end] of lex(command).hidden) { code += command.slice(from, start); from = end; } code = (code + command.slice(from)).trim(); }
-  return { code, ...analyze(command, cwd, 0, typeof home === 'string' && isAbsolute(home) ? home : null, null, present) };
+  const parsed = typeof command === 'string' ? lex(command) : null;
+  if (parsed) {
+    for (const [start, end] of parsed.hidden) {
+      code += command.slice(from, start);
+      from = end;
+    }
+    code = (code + command.slice(from)).trim();
+  }
+  return { code, ...analyze(command, cwd, 0, typeof home === 'string' && isAbsolute(home) ? home : null, null, present, { parsed }) };
 }
 
 // What a command reads: its text where the command line shows it, and whether a download
@@ -1079,14 +1086,14 @@ const NOTHING = { text: null, fetched: false };
 // lent: for a substitution, what the shell around it knows. reads: what this script finds on
 // its standard input. budget: how many scripts inside scripts, how much of their text, and how many commands
 // inside commands are still followed.
-function analyze(command, cwd, depth, home, nearby, present, { lent = null, reads = NOTHING, budget = null } = {}) {
+function analyze(command, cwd, depth, home, nearby, present, { lent = null, reads = NOTHING, budget = null, parsed = null } = {}) {
   if (typeof command !== 'string') return { actions: [], unknown: true, optional: [], commands: [], folders: [] };
   // How much text a pipe is followed with.
   const enough = command.length + 5000;
   // stirred: a command read so far may have put something anywhere, or taken it. made: folders made.
   budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [] };
   const sofar = () => ({ ...(budget.stirred && { stirred: true }), ...(budget.made.length && { made: [...budget.made] }) });
-  const parsed = lex(command);
+  parsed ??= lex(command);
   const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], folders: [], prints: NOTHING };
   const noted = new Set();
   let directory = typeof cwd === 'string' && isAbsolute(cwd) ? cwd : cwd === REMOTE ? REMOTE : null;
