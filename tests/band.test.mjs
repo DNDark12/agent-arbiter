@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js';
 import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows,textWidth} from '../plugins/agent-arbiter/hooks/visuals.js';
-import {bandRows,drawRow,agentStrips,registerBand} from '../plugins/agent-arbiter/hooks/band.js';
+import {bandRows,drawRow,agentStrips,registerBand,waitingLines} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
 import {timelineRow} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
@@ -13,7 +13,7 @@ import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {reportedOperation,saveChecklist} from '../plugins/agent-arbiter/hooks/checklist.js';
-import {emit} from '../plugins/agent-arbiter/hooks/events.js';
+import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation} from '../plugins/agent-arbiter/hooks/discipline.js';
 
 // A drawing table that records what was drawn, as $.ui.resolve's would.
@@ -736,42 +736,102 @@ test('a hidden band returns for a question or approval that began later, not for
 test('the band keeps a background Bash job visible until its own native completion', async t => {
   const { register } = await import('../plugins/agent-arbiter/hooks/register.js');
   const { $ } = await world(t);
-  const ctx = await observationContext($), hooks = [];
-  $.ui = { ...$.ui, resolve: () => table(), invalidate() {} };
+  const ctx = await observationContext($), hooks = [], realNow = Date.now, started = Date.now();
+  let now = started, surface = 'desktop', columns = 90;
+  Date.now = () => now; t.after(() => { Date.now = realNow; });
+  $.ui = { ...$.ui, resolve: () => table(surface !== 'terminal'), invalidate() {} };
   register((...args) => { hooks.push(args); return { catch() {} }; }, { language: 'en' });
   await refreshStatus($, ctx);
   const hook = (event, component) => hooks.find(([name, matcher]) => name === event &&
     (!component || matcher.component === component))?.at(-1);
   const draw = () => hook('ui.render', 'AbovePrompt')($, {
-    surface: 'desktop', props: { bodyColumns: 90, maxRows: 8, hasSurvey: false },
+    surface, props: { bodyColumns: columns, maxRows: 8, hasSurvey: false },
   }, () => null);
-  const launched = id => {
+  const launched = (id, input = {}, wait = 0) => {
     const reply = { result: { backgroundTaskId: id } };
-    return hook('tool.call')($, { tool: 'Bash', tool_use_id: 'call-' + id, command: 'sleep 5', run_in_background: true },
-      async () => reply).then(result => assert.equal(result, reply));
+    return hook('tool.call')($, { tool: 'Bash', tool_use_id: 'call-' + id, command: 'sleep 5', run_in_background: true, ...input },
+      async () => { now += wait; return reply; }).then(result => assert.equal(result, reply));
   };
   const notified = (id, status, kind = 'task-notification') => {
     const event = { origin: { kind }, text: `<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n</task-notification>` };
     return hook('prompt.submit')($, event, async got => assert.equal(got, event));
   };
-  const labels = async () => find(await draw(), 'Svg').map(node => node.props.alt);
+  // The commands as read: each name with its time, in the order drawn.
+  const words = node => texts(node).join(' ');
+  const commands = async () => find(await draw(), 'Box').filter(node => String(node.props?.key).startsWith('background:'))
+    .map(node => words(node).replace(/\s+/g, ' ').trim());
   assert.equal(await draw(), null);
-  await launched('bg-first');
-  assert.ok((await labels()).includes('1 background command running'));
-  await launched('bg-second');
-  assert.ok((await labels()).includes('2 background commands running'));
+  await launched('bg-first', { description: 'Run the randomised sweeps on the final code' });
+  now += 161000;
+  assert.deepEqual(await commands(), ['Run the randomised sweeps on the final code 2m 41s']);
+  // Without a list, the newest is named and the others are counted. The list names each, newest first.
+  await launched('bg-second', { description: 'Watch the build' });
+  now += 5000;
+  assert.deepEqual(await commands(), ['Watch the build 5s · +1']);
+  find(await draw(), 'Button').find(node => node.props.key === 'band-list').props.onPress();
+  assert.deepEqual(await commands(), ['Watch the build 5s', 'Run the randomised sweeps on the final code 2m 46s']);
+  assert.ok(!find(await draw(), 'Client').some(node => String(node.props.key).startsWith('band-toggle-background')), 'a command opens nothing');
   await hook('turn.complete')($, { turnId: 'lead', reason: 'answer', answer: 'The tests are running.' }, async () => null);
-  assert.ok((await labels()).includes('2 background commands running'));
   await notified('bg-first', 'completed', 'peer');
-  assert.ok((await labels()).includes('2 background commands running'));
-  await notified('bg-first', 'completed');
-  assert.ok((await labels()).includes('1 background command running'));
-  await notified('bg-second', 'failed');
+  assert.equal((await commands()).length, 2);
+  await notified('bg-second', 'completed');
+  assert.deepEqual(await commands(), ['Run the randomised sweeps on the final code 2m 46s']);
+  await notified('bg-first', 'failed');
   assert.equal(await draw(), null);
   // A quick job can notify before the tool hook has received its background ID.
   await notified('bg-fast', 'completed');
   await launched('bg-fast');
   assert.equal(await draw(), null);
+
+  // Newest by when it started, not by when it was moved to the background.
+  await hook('tool.call')($, { tool: 'Bash', tool_use_id: 'call-build', command: 'make', description: 'Build the app' }, async () => {
+    now += 60000;
+    await launched('bg-logs', { description: 'Watch logs of <pod> in `__x__`' });
+    now += 60000;
+    return { result: { backgroundTaskId: 'bg-build' } };
+  });
+  assert.deepEqual(await commands(), ['Watch logs of <pod> in `__x__` 1m 0s', 'Build the app 2m 0s']);
+  // Read as markdown in an editor, the name keeps its signs.
+  assert.deepEqual((await waitingLines($, ctx)).map(line => line.text), ["`Watch logs of <pod> in '__x__'` · 1m 0s", '`Build the app` · 2m 0s']);
+  await notified('bg-logs', 'completed');
+  await notified('bg-build', 'completed');
+
+  // One moved to the background later has run since its call; one sent there, since it was let through.
+  await launched('bg-moved', { run_in_background: undefined, description: 'Build' }, 120000);
+  assert.deepEqual(await commands(), ['Build 2m 0s']);
+  await notified('bg-moved', 'completed');
+  await launched('bg-asked', { description: 'Deploy' }, 60000);
+  assert.deepEqual(await commands(), ['Deploy 0s']);
+  await notified('bg-asked', 'completed');
+
+  // No description: the programs it runs, never the line itself. A secret in a description is masked.
+  await launched('bg-bare', { command: 'npm run watch -- --token abc123' });
+  assert.deepEqual(await commands(), ['npm 0s']);
+  await notified('bg-bare', 'completed');
+  await launched('bg-secret', { description: 'Call the API\nwith password=hunter2hunter2' });
+  const [masked] = await commands();
+  assert.match(masked, /^Call the API with password=\[REDACTED\] 0s$/);
+  await notified('bg-secret', 'completed');
+
+  // A name too long for the row gives way to the time, and to the buttons in a terminal.
+  const long = 'Check every rule against ' + 'a long list of files '.repeat(20);
+  await launched('bg-long', { description: long });
+  now += 3700000;
+  surface = 'terminal';
+  for (columns of [30, 60, 120]) {
+    const [line] = await commands();
+    assert.match(line, /^◉ Check.*… 1h 1m/, String(columns));
+    assert.ok([...line].length <= columns - 2, `${columns}: ${line}`);
+  }
+  // Where the surface runs a clock, the time counts there, from the start of the command.
+  surface = 'desktop'; columns = 90;
+  $.ui.resolve = () => ({ ...table(), Client: props => ({ type: 'Client', props, children: null }) });
+  const clock = find(await draw(), 'Client').find(node => node.props.module === './clock.js');
+  assert.deepEqual([clock.props.props.startedAt, clock.props.props.after], [now - 3700000, '']);
+  $.ui.resolve = () => table();
+  await notified('bg-long', 'completed');
+  assert.equal(await draw(), null);
+  assert.ok(!JSON.stringify((await readProject($, ctx)).events).includes('randomised'), 'the name is not stored');
 });
 
 test('the list of one bar never draws more rows than it has room for',()=>{

@@ -1672,3 +1672,128 @@ test('a filter that holds no violation says so, not that there never was one',as
  await p.press('refresh-rules');await p.press('tab-violations');await p.select('violation-filter','released');
  assert.match(p.text(),/No violations with this status/);assert.doesNotMatch(p.text(),/No violations recorded/);
 });
+
+// The message box of the desktop app, as its 20.3155 build works with the engine:
+// - It reports its text without the spaces at either end, and nothing when that is what it sent last.
+//   A space alone is heard only as a key, and only in a box the plugin has just rewritten.
+// - It shows an answer only while the box still reads what was sent, spaces aside.
+// - A command taken from the list with Tab counts as the app's own writing: no plugin is asked, but
+//   the engine knows the text. A click counts as the person's.
+const messageBox=async(t,{surfaces=['desktop'],placed=true,fills=true}={})=>{
+ const {$}=await world(t),hooks=[],opened=[],asked=[];let raw='',sent=null,known='';
+ const shown=()=>raw.trim();
+ $.session.surfaces=async()=>surfaces;
+ $.clock={...$.clock,sleep:ms=>new Promise(resolve=>setTimeout(resolve,Math.min(ms,5)))};
+ $.ui={...$.ui,invalidate(){},open:async pane=>{opened.push(pane);return {isPlaced:placed};}};
+ $.prompt={read:async()=>({text:known,cursor:known.length}),fill:async({text})=>{asked.push(text);if(!fills)return {isFilled:false};raw=known=text;sent=null;return {isFilled:true};}};
+ registerRulesPane((...args)=>{hooks.push(args);return {catch(){}};});
+ const hook=hooks.find(([name])=>name==='prompt.edit').at(-1);
+ // ahead: what the person has typed by the time the answer comes.
+ const edit=async(text,{ahead=text,key}={})=>{
+  raw=text;const report=shown(),before=known;
+  if(report===sent){raw=ahead;return;}
+  sent=known=report;let start=0;
+  while(start<Math.min(before.length,report.length)&&before[start]===report[start])start+=1;
+  const event={origin:{kind:'composer'},text:before,cursor:before.length,start,end:before.length,inputText:report.slice(start),...(key && {key:{key}})};
+  raw=ahead;
+  const answer=await hook($,event,async()=>({text:report,cursor:report.length}));
+  known=answer.text;
+  if(shown()===report && answer.text!==report){raw=answer.text;sent=null;}
+ };
+ const type=async(text,{ahead=''}={})=>{for(const [n,letter] of [...text].entries())await edit(raw+letter,{key:letter===' '?'space':letter,...(n===text.length-1 && ahead && {ahead:raw+letter+ahead})});};
+ const tab=text=>{raw=text;sent=known=shown();};
+ // The app empties the box itself when the text is sent, which no plugin hears as an edit.
+ const send=()=>{const text=shown();raw=sent=known='';return text;};
+ const until=async done=>{for(let n=0;n<2000&&!done();n+=1)await new Promise(resolve=>setTimeout(resolve,2));assert.ok(done());};
+ const settle=()=>new Promise(resolve=>setTimeout(resolve,30));
+ return {box:{get text(){return shown();}},opened,asked,edit,type,tab,send,settle,until};
+};
+// Lets the time pass in which words typed on belong to the command.
+const realNow=Date.now;
+const later=(t,ms)=>{const now=Date.now;Date.now=()=>now()+ms;t.after(()=>{Date.now=realNow;});};
+
+test('/arbiter in the message box opens the panel at once and is not sent',async t=>{
+ const b=await messageBox(t);
+ await b.type('/arbite');assert.equal(b.opened.length,0);
+ await b.type('r');assert.equal(b.box.text,'','nothing is left to send');
+ await b.until(()=>b.opened.length);
+ assert.deepEqual(b.opened.map(({id,focus})=>[id,focus]),[['arbiter-rules',undefined]],'the box keeps the keyboard');
+ later(t,5000);await b.type('go on with the tests.');await b.settle();
+ assert.equal(b.box.text,'go on with the tests.','a new message is no part of the command');assert.equal(b.opened.length,1);
+ await b.edit('');await b.type('off with it');assert.equal(b.box.text,'off with it');
+});
+
+test('/arbiter taken from the list of commands opens the panel, by click or by Tab',async t=>{
+ const click=await messageBox(t);
+ await click.type('/arb');await click.edit('/arbiter ');
+ assert.equal(click.box.text,'');await click.until(()=>click.opened.length===1);
+ for(const start of ['/','/arb']){
+  const b=await messageBox(t);
+  await b.type(start);await b.settle();assert.equal(b.opened.length,0);
+  b.tab('/arbiter ');await b.until(()=>b.opened.length);await b.settle();
+  assert.equal(b.box.text,'',start);assert.equal(b.opened.length,1);
+  await b.type('off');assert.equal(b.box.text,'/arbiter off','its words can follow');
+ }
+ // A box that refuses to be emptied keeps the command; the panel opens all the same.
+ const kept=await messageBox(t,{fills:false});await kept.type('/arb');kept.tab('/arbiter ');await kept.until(()=>kept.opened.length);await kept.settle();
+ assert.equal(kept.box.text,'/arbiter');assert.equal(kept.opened.length,1);
+ // Another command, words typed on at once, and a terminal: left as they are.
+ const other=await messageBox(t);await other.type('/a');other.tab('/agents ');await other.settle();
+ assert.equal(other.box.text,'/agents');assert.equal(other.opened.length,0);
+ const quick=await messageBox(t);await quick.type('/arb');quick.tab('/arbiter ');await quick.type('off');await quick.settle();
+ assert.equal(quick.box.text,'/arbiter off');assert.equal(quick.opened.length,0);
+ const terminal=await messageBox(t,{surfaces:['terminal']});await terminal.type('/arb');terminal.tab('/arbiter ');await terminal.settle();
+ assert.equal(terminal.box.text,'/arbiter');assert.equal(terminal.opened.length,0);
+});
+
+test('a command with words after /arbiter can still be typed, quickly or slowly',async t=>{
+ // At a steady pace: the space comes to an empty box.
+ const b=await messageBox(t);
+ await b.type('/arbiter off');await b.settle();assert.equal(b.box.text,'/arbiter off');
+ // Faster: the space is there before the box is emptied, and goes with the command.
+ const c=await messageBox(t);
+ await c.type('/arbiter',{ahead:' '});assert.equal(c.box.text,'');await c.type('mode off');await c.settle();
+ assert.equal(c.box.text,'/arbiter mode off');
+ // Faster than the answers: one that comes late changes nothing.
+ const d=await messageBox(t);
+ await d.type('/arbiter',{ahead:' up'});await d.type('date');await d.settle();assert.equal(d.box.text,'/arbiter update');
+ const e=await messageBox(t);
+ await e.type('/arbiter');await e.type(' ');await e.type('o',{ahead:'f'});await e.type('f');await e.settle();assert.equal(e.box.text,'/arbiter off');
+ // Slowly, key by key.
+ const f=await messageBox(t);await f.type('/arbiter');later(t,5000);
+ await f.type(' ');later(t,5000);await f.type('off');await f.settle();assert.equal(f.box.text,'/arbiter off');
+ // Taking the words away again is no request to open the panel, and what is typed next is a new message.
+ const g=await messageBox(t);
+ await g.edit('/arbiter off');await g.edit('/arbiter ');await g.edit('/arbiter');await g.settle();
+ assert.equal(g.box.text,'/arbiter');assert.equal(g.opened.length,0);
+ await f.edit('');await f.type('off we go');assert.equal(f.box.text,'off we go');
+});
+
+test('what is typed after /arbiter was sent or left is a new message',async t=>{
+ // Sent with nothing typed after the words came back: at once, and much later.
+ for(const wait of [0,600000]){
+  const b=await messageBox(t);await b.type('/arbiter');await b.edit('off');
+  assert.equal(b.send(),'/arbiter off');later(t,wait);
+  await b.type('fix the tests');assert.equal(b.send(),'fix the tests',`after ${wait} ms`);
+ }
+ // A space left behind after the command, or one that opens a later message, is no word of it.
+ const left=await messageBox(t);await left.type('/arbiter ');later(t,600000);
+ await left.type('fix the tests');assert.equal(left.send(),'fix the tests');
+ const spaced=await messageBox(t);await spaced.type('/arbiter');later(t,600000);
+ await spaced.type(' fix the tests');assert.equal(spaced.send(),'fix the tests');
+});
+
+test('/arbiter inside a message, and in a terminal, is left alone',async t=>{
+ const b=await messageBox(t);
+ for(const text of ['what does /arbiter','/arbiters','see /arbiter ']){await b.edit('');await b.edit(text);await b.settle();assert.equal(b.box.text,text.trim());}
+ assert.equal(b.opened.length,0);
+ const terminal=await messageBox(t,{surfaces:['terminal']});
+ await terminal.type('/arbiter');await terminal.settle();
+ assert.equal(terminal.box.text,'/arbiter');assert.equal(terminal.opened.length,0);
+});
+
+test('a panel that cannot open gives the command back to be sent',async t=>{
+ const b=await messageBox(t,{placed:false});
+ await b.type('/arbiter');await b.until(()=>b.asked.length);
+ assert.equal(b.box.text,'/arbiter');assert.deepEqual(b.asked,['/arbiter']);
+});

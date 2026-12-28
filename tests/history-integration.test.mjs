@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sessionTimeline} from '../plugins/agent-arbiter/hooks/history.js';
 import {setTimeout as delay} from 'node:timers/promises';
-import {backgroundCommandCount} from '../plugins/agent-arbiter/hooks/notes.js';
+import {backgroundCommands} from '../plugins/agent-arbiter/hooks/notes.js';
 import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
@@ -81,12 +81,12 @@ test('a background command that ends after Arbiter was turned off leaves the ban
   $.ui = {...$.ui, invalidate() {}};
   register((...args) => { hooks.set(args[0], args.at(-1)); return {catch() {}}; }, {language: 'en'});
   await hooks.get('tool.call')($, {tool: 'Bash', tool_use_id: 'off-call', command: 'sleep 1'}, async () => ({result: {backgroundTaskId: 'off-task'}}));
-  assert.equal(backgroundCommandCount(ctx), 1);
+  assert.equal(backgroundCommands(ctx).length, 1);
   await command('mode off');
   const before = (await readProject($, ctx)).events.length;
   await hooks.get('prompt.submit')($, {origin: {kind: 'task-notification'}, text: '<task-notification>\n<task-id>off-task</task-id>\n<status>completed</status>\n</task-notification>'}, async event => event);
   await new Promise(resolve => setTimeout(resolve, 50));
-  assert.equal(backgroundCommandCount(ctx), 0);
+  assert.equal(backgroundCommands(ctx).length, 0);
   assert.equal((await readProject($, ctx)).events.length, before);
 });
 
@@ -152,13 +152,13 @@ test('TaskStop closes the background command without scanning history or waiting
   };
   await hooks.get('tool.call')($, {tool: 'Bash', tool_use_id: 'background-start', command: 'sleep 2'},
     async () => ({result: {backgroundTaskId: 'stoppable'}}));
-  assert.equal(backgroundCommandCount(ctx), 1);
-  assert.equal(backgroundCommandCount({...ctx, sessionId: 'another-session'}), 0);
+  assert.equal(backgroundCommands(ctx).length, 1);
+  assert.equal(backgroundCommands({...ctx, sessionId: 'another-session'}).length, 0);
   const stop = reply => hooks.get('tool.call')($, {tool: 'TaskStop', tool_use_id: crypto.randomUUID(), task_id: 'stoppable'}, async () => reply);
   await stop({result: 'not found', isError: true});
-  assert.equal(backgroundCommandCount(ctx), 1);
+  assert.equal(backgroundCommands(ctx).length, 1);
   await stop({result: 'stopped'});
-  assert.equal(backgroundCommandCount(ctx), 0);
+  assert.equal(backgroundCommands(ctx).length, 0);
   assert.equal(scans, 0);
   assert.equal(locks, 0);
   await eventually(async () => (await readProject($, ctx)).events.filter(event => event.kind === 'tool.background')

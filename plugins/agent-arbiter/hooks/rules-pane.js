@@ -72,6 +72,10 @@ function terminalTable(h){
   }};
 }
 const PANE_ROWS=20;
+const COMMAND='/arbiter';
+// How long after the command was taken out of the message box a word counts as typed on: by hand, or
+// after it came whole from the list of commands, or once a space was heard. How long and how often the box is read for one.
+const TYPED_MS=700,PICKED_MS=3000,SPACED_MS=10000,LOOKOUT_MS=30000,LOOK_MS=250;
 function sectionTabs(h,surface,{key,prefix,parent,sections,selected,onSelect}){
   const desktop=surface==='desktop';
   return h.Box({key,flexDirection:'row',alignItems:'center',...(surface==='terminal'?{columnGap:2}:{gap:1}),flexWrap:'wrap',
@@ -1011,16 +1015,75 @@ export async function maybeOpenPinnedPane($,ctx,recheck=false){
   }catch{state.pinChecked=false;}
   finally{state.pinOpening=false;}
 }
-export async function openRulesPane($,ctx,tab='rules',focus=null){
+// takesKeys: false where the person may be typing on, as words meant for the message box would
+// go to the panel.
+export async function openRulesPane($,ctx,tab='rules',focus=null,takesKeys=true){
   const state=stateFor(ctx);state.tab=tab;state.data=null;state.globalScores=null;state.diagnostics=null;state.confirm=null;state.detail=null;state.editor=null;
   focusOn(state,focus);
   state.opened=false;state.dismissed=false;
   void refreshStatus($,ctx);
-  const opened=await $.ui.open({id:PANE,title:'Agent Arbiter',focus:true,rows:PANE_ROWS});
+  const opened=await $.ui.open({id:PANE,title:'Agent Arbiter',...(takesKeys && {focus:true}),rows:PANE_ROWS});
   if(!state.dismissed)state.opened=opened.isPlaced===true;
   return opened;
 }
+// Opens the panel for a command taken out of the message box. Where it cannot open, the command goes
+// back in the box, unless something else is there by now: sent, it answers in words.
+async function openForCommand($){
+  try{if((await openRulesPane($,await observationContext($),'inbox',null,false))?.isPlaced)return;}catch{ /* Given back below. */ }
+  try{if(!(await $.prompt.read()).text)await $.prompt.fill({text:COMMAND});}catch{ /* It can be typed again. */ }
+}
+function takeCommand($,typing,ms){typing.lookout=null;typing.taken={at:Date.now(),until:Date.now()+ms,restored:false};void openForCommand($);}
+async function onDesktop($){try{return (await $.session.surfaces()).includes('desktop');}catch{return false;}}
+// Tab puts a command from the list in the message box without an edit any plugin hears. So while the
+// start of the command stands there, the box is read until it holds the whole.
+async function lookOut($,typing){
+  const mine=typing.lookout={},until=Date.now()+LOOKOUT_MS;
+  let seen=false;
+  try{
+    if(!await onDesktop($))return;
+    while(typing.lookout===mine && Date.now()<until){
+      await $.clock.sleep(LOOK_MS);
+      const {text}=await $.prompt.read();
+      if(typing.lookout!==mine || !text)return;
+      if(text.trim()!==COMMAND)continue;
+      // Emptying the box takes along a letter typed at that very moment, so whoever types straight
+      // on is waited for once more.
+      if(!seen){seen=true;continue;}
+      typing.lookout=null;
+      if((await $.prompt.fill({text:''})).isFilled)takeCommand($,typing,PICKED_MS);
+      else void openForCommand($);
+    }
+  }catch{ /* Sent, the command still opens the panel. */ }
+}
 export function registerRulesPane(on,failures=()=>0){
+  // The desktop app keeps a command that was sent until the turn ends, also one registered as
+  // immediate. So the command opens the panel as soon as it stands alone in the message box, which
+  // is emptied: nothing is sent. Words typed on, as in `/arbiter off`, bring it back.
+  //
+  // The app reports its text without the spaces at either end. The space after the command is heard
+  // as a key in the emptied box, or not at all when it was there before: then what follows soon
+  // counts as typed on. An answer that comes after the next letter is dropped, so each is asked again.
+  const typing={taken:null,lookout:null};
+  on('prompt.edit',async($,e,next)=>{
+    typing.lookout=null;
+    const box=await next(e),text=box.text.trim();
+    const now=Date.now();
+    // Brought back once, the command stands in the box: an empty one before this edit was sent.
+    if(typing.taken?.restored && !e.text)typing.taken=null;
+    if(typing.taken && !text && !e.text){
+      if(e.key?.key==='space' && now-typing.taken.at<=SPACED_MS)typing.taken.until=now+SPACED_MS;
+      return box;
+    }
+    if(typing.taken && /^[a-z]/.test(box.text) && (typing.taken.restored || now<=typing.taken.until)){
+      typing.taken.restored=true;
+      return {...box,text:`${COMMAND} ${box.text}`,cursor:COMMAND.length+1+box.cursor};
+    }
+    typing.taken=null;
+    if(text && text!==COMMAND && COMMAND.startsWith(text))void lookOut($,typing);
+    if(!e.inputText || text!==COMMAND || box.text!==box.text.trimStart() || e.text.trim()===COMMAND || !await onDesktop($))return box;
+    takeCommand($,typing,e.inputText.length>1?PICKED_MS:TYPED_MS);
+    return {text:'',cursor:0};
+  });
   on('session.attach',{surface:'desktop'},async($,e,next)=>{
     const result=await next(e);
     // Opening may wait for a render from the client, which needs the attach reply.

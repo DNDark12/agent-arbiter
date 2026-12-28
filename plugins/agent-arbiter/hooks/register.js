@@ -432,8 +432,9 @@ export const register = (on, options = {}) => {
     const forgetResume = () => {
       if (resuming && resumingTasks.get(resuming) === data.toolCallId) resumingTasks.delete(resuming);
     };
-    let result;
-    try { result = await next(e); }
+    const calledAt = Date.now();
+    let result, returnedAt;
+    try { result = await next(e); returnedAt = Date.now(); }
     catch (error) {
       forgetResume();
       try { if (ctx) await emit($, ctx, actor, 'tool.result', key, { ...data, status: 'exception' }); } catch (error) { await warn($, error); }
@@ -461,7 +462,10 @@ export const register = (on, options = {}) => {
       finishTask($, ctx, { task: e.task_id, status: 'stopped' });
     }
     if (ctx && e.tool === 'Bash' && !result.deny && !result.isError) {
-      startBackgroundCommand($, ctx.sessionId, result.result?.backgroundTaskId);
+      // Sent to the background at once, it has run since the answer; the call before may have waited
+      // for permission. One moved there later has run since its call.
+      startBackgroundCommand($, ctx.sessionId, result.result?.backgroundTaskId,
+        { description: e.description, programs: data.names, startedAt: e.run_in_background === true ? returnedAt : calledAt });
     }
     // A line joined by && that succeeded ran its checks to the end, though it is no single command.
     const chained=judgedCheck && !check?.key && !result.deny && verificationResult({key:true},result).outcome==='passed'?chainedChecks(e.command):[];

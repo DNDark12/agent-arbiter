@@ -37,10 +37,10 @@ export function redrawActivity($) {
 const background = new Map();
 export const taskId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
 
-function recordBackground($, sessionId, id, running) {
+function recordBackground($, sessionId, id, running, shown = {}) {
   const key = JSON.stringify([sessionId, id]), prior = background.get(key);
   if (prior && (!prior.running || running)) return;
-  background.set(key, { sessionId, running });
+  background.set(key, { sessionId, id, running, ...shown });
   if (background.size > 512) {
     const finished = [...background].find(([, item]) => !item.running);
     background.delete(finished?.[0] ?? background.keys().next().value);
@@ -48,8 +48,11 @@ function recordBackground($, sessionId, id, running) {
   if (running || prior?.running) redrawActivity($);
 }
 
-export function startBackgroundCommand($, sessionId, id) {
-  if (taskId(id)) recordBackground($, sessionId, id, true);
+// The name is for the band alone and never stored: what the call says it does, or else its programs.
+export function startBackgroundCommand($, sessionId, id, { description, programs = [], startedAt = Date.now() } = {}) {
+  if (!taskId(id)) return;
+  const said = typeof description === 'string' ? redact(description).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim() : '';
+  recordBackground($, sessionId, id, true, { label: [...said].slice(0, 120).join('') || programs.join(', '), startedAt });
 }
 
 // What a native notification says about a task that was left running: its ID and how it ended.
@@ -69,10 +72,10 @@ export function endBackgroundCommand($, sessionId, id) {
   if (taskId(id)) recordBackground($, sessionId, id, false);
 }
 
-export function backgroundCommandCount(ctx) {
-  let count = 0;
-  for (const item of background.values()) if (item.sessionId === ctx.sessionId && item.running) count += 1;
-  return count;
+// Newest first by the start shown: one moved to the background late may have started before others.
+export function backgroundCommands(ctx) {
+  return [...background.values()].filter(item => item.sessionId === ctx.sessionId && item.running).reverse()
+    .sort((left, right) => right.startedAt - left.startedAt);
 }
 
 function activities(ctx) {

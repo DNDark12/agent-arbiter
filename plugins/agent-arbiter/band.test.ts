@@ -241,3 +241,22 @@ test('VS Code and the terminal open the agents under the band by a press', async
   expect(await held.find({ key: 'band-hide' })).toBeUndefined()
   await held.unmount()
 })
+
+test('a background command shows in the band by name and running time, on the desktop and in a terminal', async ($, on) => {
+  world(on)
+  on('tool.call', (_$, e) => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'task-' + e.tool_use_id } }))
+  await $.tool.call({ tool: 'Bash', tool_use_id: 'sweeps', command: 'sleep 60', description: 'Run the randomised sweeps on the final code', run_in_background: true })
+  for (const surface of ['desktop', 'terminal'] as const) {
+    let band = await $.ui.mount({ ...BAND, surface })
+    for (let n = 0; n < 400 && !(await band.find({ key: 'background:task-sweeps' })); n++) {
+      await band.unmount()
+      await new Promise(resolve => setTimeout(resolve, 2))
+      band = await $.ui.mount({ ...BAND, surface })
+    }
+    expect(await band.find({ key: 'background:task-sweeps' })).toBeDefined()
+    expect(await band.find({ text: 'Run the randomised sweeps on the final code' })).toBeDefined()
+    expect(await band.find({ key: 'command-time:background:task-sweeps' })).toBeDefined()
+    expect(await band.find({ key: 'band-hide' })).toBeDefined()
+    await band.unmount()
+  }
+})

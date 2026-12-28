@@ -6,7 +6,7 @@ import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
-import { backgroundCommandCount, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
+import { backgroundCommands, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
 import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf, textWidth } from './visuals.js';
 import { durationText } from './history.js';
@@ -134,12 +134,30 @@ const lengthOf = text => [...text].length;
 const countText = row => row.max ? `${row.value}/${row.max}` : '';
 // A used-up daily limit is full, not done.
 const terminalMark = row => row.detained ? '⛓' : row.running ? '◉' : row.max && row.value >= row.max && row.key !== 'judge' ? '✓' : '●';
+// A background command shows its name and how long it has run. The name gives way, never the time.
+const MIN_COMMAND_COLUMNS = 24;
+const moreText = row => row.more ? ` · +${row.more}` : '';
+const commandTime = row => row.time + moreText(row);
+function commandClock(h, row, text) {
+  return runningTime(h, 'command-time:' + row.key, { startedAt: row.startedAt, after: moreText(row), text })
+    ?? h.Text({ ...text, tabular: true, maxLines: 1, children: commandTime(row) });
+}
 function terminalLayout(rows) {
   const meters = rows.filter(row => row.max);
   const title = Math.max(0, ...meters.map(row => lengthOf(progressTitle(row.key)))), count = Math.max(0, ...meters.map(row => lengthOf(countText(row))));
-  return { title, count, used: Math.max(meters.length ? title + count + 3 : 0, ...rows.filter(row => !row.max).map(row => lengthOf(row.pill) + 2)) };
+  return { title, count, used: Math.max(meters.length ? title + count + 3 : 0, ...rows.filter(row => !row.max).map(row => 2 + (row.command ?
+    Math.min(MIN_COMMAND_COLUMNS, lengthOf(row.pill)) + 1 + lengthOf(commandTime(row)) : lengthOf(row.pill)))) };
 }
 function terminalRow(h, row, columns, onPress, layout, actions) {
+  if (row.command) {
+    // Room for an hour's clock, so the name keeps its length as the time grows.
+    const room = Math.max(1, columns - actions - (actions ? 1 : 0) - 3 - Math.max(7, lengthOf(row.time)) - lengthOf(moreText(row))), name = [...row.pill];
+    return h.Box({ flexDirection: 'row', flexShrink: 1, children: [
+      h.Text({ color: row.color, children: terminalMark(row) + ' ' }),
+      h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: name.length > room ? name.slice(0, room - 1).join('') + '…' : row.pill }),
+      h.Text({ children: ' ' }), h.Box({ flexShrink: 0, children: [commandClock(h, row, { dimColor: true })] }),
+    ] });
+  }
   const { title, count } = layout, free = columns - actions - (actions ? 1 : 0) - (title + count + 5);
   const cells = row.max && free >= MIN_TERMINAL_TRACK ? Math.min(TERMINAL_TRACK, free) : 0, share = fraction({ value: row.value, max: row.max });
   // One decided item must show: never round a started bar back to empty, nor a part-done one to full.
@@ -163,6 +181,23 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
   if (!Svg) return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
     terminalRow(h, row, columns, onPress, layout ?? terminalLayout([row]), layout?.actions ?? (tail ? GLYPH_ACTIONS : 0)), ...(tail ? [tail] : [])] });
   const free = columns - 4 - (tail || layout ? BUTTON_COLUMNS : 0);
+  if (row.command) {
+    const drawn = agentStripSvg({ state: 'running', width: trackPixels(surface, free), effects }), words = { size: 'caption', maxLines: 1 };
+    return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
+      h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, minWidth: 0, children: [
+        roleIcon(h, surface, row.role, BAND_ICON_PX, { animate: false }, row.alt),
+        h.Box({ position: 'relative', flexShrink: 1, minWidth: 0, children: [
+          Svg({ source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height }),
+          h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row', alignItems: 'center',
+            justifyContent: 'space-between', gap: 1, paddingLeft: STRIP_LEFT_COLUMNS, paddingRight: 1, children: [
+              h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...words, wrap: 'truncate', children: row.pill })] }),
+              h.Box({ flexShrink: 0, children: [commandClock(h, row, words)] }),
+            ] }),
+        ] }),
+      ] }),
+      ...(tail ? [tail] : []),
+    ] });
+  }
   const labelColumns = layout?.labelColumns;
   const spaceForTrack = label => row.max ? layout?.trackColumns ?? Math.min(MAX_TRACK_COLUMNS, free - columnsOf(label) - 1) : 0;
   const meterLabel = progressTitle(row.key);
@@ -350,11 +385,6 @@ function sessionRows(snapshot, ctx, now) {
     const label = t('progress.waitCount', { count: waits.length });
     rows.splice(afterDecisions < 0 ? rows.length : afterDecisions, 0, { key: 'waits', pill: label, alt: label, waiting: true, role: 'main', color: COLORS.review });
   }
-  const commands = backgroundCommandCount(ctx);
-  if (commands) {
-    const label = t(commands === 1 ? 'band.backgroundOne' : 'band.backgroundMany', { count: commands });
-    rows.push({ key: 'background', pill: label, alt: label, running: true, role: 'main', color: COLORS.clean });
-  }
   if (ctx.preferences.checklist) {
     const tasks = checklistSummary(snapshot.checklist);
     const closed = ctx.preferences.autoCloseChecklist && tasks.endedAt !== null && now - tasks.endedAt >= CHECKLIST_CLOSE_MS;
@@ -365,6 +395,11 @@ function sessionRows(snapshot, ctx, now) {
         pill: label, alt: t('progress.checklist') + ' · ' + label, value: tasks.completed, max: tasks.truncated ? null : tasks.total, endedAt: tasks.endedAt });
     }
   }
+  for (const { id, label, startedAt } of backgroundCommands(ctx)) {
+    const name = label || t('band.background');
+    rows.push({ key: 'background:' + id, command: true, pill: name, alt: name, running: true, role: 'main', color: COLORS.clean,
+      startedAt, time: durationText(Math.max(0, now - startedAt)), more: 0 });
+  }
   return rows;
 }
 
@@ -372,7 +407,9 @@ function sessionRows(snapshot, ctx, now) {
 export async function waitingLines($, ctx) {
   await refreshStatus($, ctx);
   const snapshot = bandSnapshot(ctx), commands = { jail: 'docket', reviews: 'findings', judge: 'findings' };
-  return !snapshot ? [] : sessionRows(snapshot, ctx, Date.now()).map(row => ({ text: row.alt, waiting: row.waiting === true, command: commands[row.key] ?? null }));
+  return !snapshot ? [] : sessionRows(snapshot, ctx, Date.now()).map(row => ({
+    // The reader is markdown, and the name is free text.
+    text: row.command ? `\`${row.alt.replaceAll('`', "'")}\` · ${row.time}` : row.alt, waiting: row.waiting === true, command: commands[row.key] ?? null }));
 }
 
 export function registerBand(on) {
@@ -386,7 +423,7 @@ export function registerBand(on) {
     if (!e.element.startsWith('band-toggle-') || e.data !== 'toggle') return next(e);
     const ctx = await contextOf($), snapshot = bandSnapshot(ctx);
     const key = e.element.slice('band-toggle-'.length);
-    if (key !== 'background' && snapshot && !snapshot.hidden && sessionRows(snapshot, ctx, Date.now()).some(row => row.key === key)) selectBandProgress($, ctx, key);
+    if (snapshot && !snapshot.hidden && sessionRows(snapshot, ctx, Date.now()).some(row => row.key === key && !row.command)) selectBandProgress($, ctx, key);
     return {};
   });
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -403,10 +440,12 @@ export function registerBand(on) {
     const openRun = agent => void openAgentRun($, ctx, agent?.agentId ?? null);
     const openChecklist = () => void openRulesPane($, ctx, 'citizens', { kind: 'checklist', sessionId: ctx.sessionId }).catch(() => {});
     // Waiting items lead, then unfinished work, then recent completions.
-    const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && row.key !== 'background') ?? rows.find(row => row.running) ?? rows.find(row => row.live);
+    const commands = rows.filter(row => row.command);
+    const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && !row.command) ??
+      (commands.length ? { ...commands[0], more: commands.length - 1 } : rows.find(row => row.live));
     if (!compact) { tick($, false); return next(e); }
     const h = $.ui.resolve(e);
-    tick($, !h.Client && agents.some(agent => agent.status === 'running'));
+    tick($, !h.Client && (commands.length > 0 || agents.some(agent => agent.status === 'running')));
     const ended = ctx.preferences.autoCloseChecklist === true ? rows.find(row => row.key === 'checklist')?.endedAt ?? null : null;
     redrawAt($, ended === null ? null : ended + CHECKLIST_CLOSE_MS);
     const expanded = Boolean(snapshot.expanded);
@@ -416,7 +455,7 @@ export function registerBand(on) {
     // while the band has the keyboard. Letters only: a bare digit would be taken from an empty prompt.
     const lines = Svg ? null : terminalLayout(selected ? [selected] : expanded ? rows : [compact]);
     const names = { 'band-list': [expanded && !selected ? 'band.fold' : 'band.list', 'l'], 'band-open': ['band.details', 'd'], 'band-hide': ['band.hide', 'h'] };
-    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key === 'band-list' ? rows.length > 1 : key === 'band-hide' || compact.key !== 'background' || selected);
+    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key === 'band-list' ? rows.length > 1 : key === 'band-hide' || !compact.command || selected);
     const keys = lines && e.props.isFocused === true ? 3 : 0;
     const columnsFor = (labelOf, key, gap) => shownActions.reduce((sum, name) => sum + labelOf(name) + key + gap, -gap);
     const fits = actions => lines.used + 2 + MIN_TERMINAL_TRACK + 1 + actions <= (bodyColumns ?? 80);
@@ -471,7 +510,7 @@ export function registerBand(on) {
     const strips = selected?.key === 'agents'
       ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
-      row.key === 'background' ? null : () => selectBandProgress($, ctx, row.key), layout, effects));
+      row.command ? null : () => selectBandProgress($, ctx, row.key), layout, effects));
     if (cut && !selected) bars.push(h.Box({ key: 'band-rest', paddingLeft: STRIP_LEFT_COLUMNS, children: [
       icon('band-more-rows', t('band.moreRows', { count: rows.length - visible.length }), () => setBandExpanded($, ctx, 'all'))] }));
     if (!selected || room < 1) return h.Box({ flexDirection: 'column', gap, children: bars });
