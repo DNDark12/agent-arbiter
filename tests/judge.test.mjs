@@ -163,6 +163,7 @@ test('nothing is reviewed, and no model is called, when there is no work, no bri
  assert.equal(await judge.judgeRun(w.$,ctx,turn('no-brief')),null);
  await ran(w,ctx,'dev-1');
  assert.equal(await judge.judgeRun(w.$,ctx,{...turn(),isAborted:true}),null);
+ for(const reason of ['aborted','refusal','error'])assert.equal(await judge.judgeRun(w.$,ctx,{...turn(),reason}),null,reason);
  assert.equal(await judge.judgeRun(w.$,ctx,{...turn(),answer:'  '}),null);
  assert.equal(await judge.judgeRun(w.$,ctx,{turnId:'t',answer:'main agent'}),null,'the main agent is not reviewed');
  await w.command('judge off');
@@ -596,4 +597,16 @@ test('a slot given back before any call does not count; one left by a session th
  const used=await slot('used');await emit(w.$,ctx,null,'judge.review','used',{trial:'used',reservation:used,scores:{},findings:[]});
  await slot('left');
  assert.equal(await usage(now),1);assert.equal(await usage(now+120000),2);
+});
+
+test('an agent given more work is judged by that request, not by its first one',async t=>{
+ const {w,ctx}=await fresh(t);
+ await ran(w,ctx);
+ assert.ok(await judge.judgeRun(w.$,ctx,turn()));
+ judge.rememberResumed(ctx,{resume:{agentId:'dev-1'},prompt:'Now rename function a to b.'});
+ assert.equal(await judge.judgeRun(w.$,ctx,{...turn(),turnId:'second-idle'}),null,'nothing done for the new request yet');
+ judge.noteActivity(ctx,'dev-1',{tool:'Edit',target:'src/a.js',status:'completed'});
+ assert.ok(await judge.judgeRun(w.$,ctx,{...turn(),turnId:'second'}));
+ const asked=JSON.stringify(w.requests.at(-1));
+ assert.match(asked,/rename function a to b/);assert.doesNotMatch(asked,/Add function a and run the tests/);
 });

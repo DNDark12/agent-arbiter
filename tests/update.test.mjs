@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { updatePlugin } from '../plugins/agent-arbiter/hooks/update.js';
+import { currentInstall, updatePlugin } from '../plugins/agent-arbiter/hooks/update.js';
 import { handleCourt } from '../plugins/agent-arbiter/hooks/controls.js';
 import { setLanguage } from '../plugins/agent-arbiter/hooks/i18n.js';
 
@@ -74,6 +74,7 @@ test('update says when the newest version is already installed', async () => {
 
 test('a local install is updated from its project folder', async () => {
   const { $, runs } = host({ scope: 'local', projectPath: '/work/app' });
+  $.session = { root: async () => '/work/app' };
   await updatePlugin($);
   assert.deepEqual(runs[1].argv.slice(-2), ['--scope', 'local']);
   assert.ok(runs.every(run => run.init.cwd === '/work/app'));
@@ -129,4 +130,48 @@ test('the engine is found with absolute tools only, and must be a file named cla
   const { executables } = await import('../plugins/agent-arbiter/hooks/update.js');
   assert.deepEqual(await executables($), ['claude']);
   assert.ok(seen.every(path => path.startsWith('/')));
+});
+
+test('a second update before the restart says what waits, not that nothing was installed', async () => {
+  setLanguage('en');
+  const { $ } = host();
+  await updatePlugin($);
+  assert.equal(await updatePlugin($), 'Agent Arbiter updated from 1.2.0 to 1.2.1. Restart Claude Code to load it.');
+});
+
+test('with the same version installed for two projects, the open one is updated', async () => {
+  setLanguage('en');
+  const { $, runs } = host();
+  const list = ['/work/other', '/work/app'].map(projectPath => ({ scope: 'project', projectPath, installPath: ROOT, version: '1.2.0' }));
+  $.fs.read = async path => { if (path !== INSTALLED) throw new Error('missing'); return JSON.stringify({ plugins: { 'agent-arbiter@agent-arbiter': list } }); };
+  $.session = { root: async () => '/work/app/api' };
+  await updatePlugin($);
+  assert.ok(runs.length === 2 && runs.every(run => run.init.cwd === '/work/app'));
+  $.session.root = async () => '/work/third'; runs.length = 0;
+  assert.match(await updatePlugin($), /none of which is this one: \/work\/other, \/work\/app\. Run/);
+  assert.equal(runs.length, 0);
+  list.push({ scope: 'user', installPath: ROOT, version: '1.2.0' });
+  await updatePlugin($);
+  assert.deepEqual(runs[1].argv.slice(-2), ['--scope', 'user']);
+});
+
+test('the version that runs, still installed for another project, does not stand for one that has moved on', async () => {
+  const { $ } = host(), next = ROOT.replace(/[^/]+$/, '1.9.0');
+  const other = { scope: 'project', projectPath: '/work/other', installPath: ROOT, version: '1.2.0' };
+  let list = [];
+  $.fs.read = async path => { if (path !== INSTALLED) throw new Error('missing'); return JSON.stringify({ plugins: { 'agent-arbiter@agent-arbiter': list } }); };
+  $.session = { root: async () => '/work/app' };
+  for (const own of [{ scope: 'user', installPath: next, version: '1.9.0' }, { scope: 'project', projectPath: '/work/app', installPath: next, version: '1.9.0' }])
+    for (list of [[other, own], [own, other]]) assert.deepEqual(await currentInstall($), { ...own, id: 'agent-arbiter@agent-arbiter' }, own.scope);
+  list = [{ scope: 'project', projectPath: '/work/app', installPath: next, version: '1.9.0' }, { scope: 'user', installPath: ROOT, version: '1.2.0' }];
+  assert.equal((await currentInstall($)).scope, 'project');
+  list = [other];
+  assert.equal(await currentInstall($), null);
+});
+
+test('Update does not launch either CLI command for a single unrelated project installation', async () => {
+  const { $, runs } = host({ scope: 'project', projectPath: '/work/other' });
+  $.session = { root: async () => '/work/app' };
+  assert.match(await updatePlugin($), /none of which is this one/);
+  assert.deepEqual(runs, []);
 });

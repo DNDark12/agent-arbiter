@@ -5,20 +5,24 @@ import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {openRulesPane,registerRulesPane} from '../plugins/agent-arbiter/hooks/rules-pane.js';
 import {loadProjectSettings,saveProjectSettings,shareDisplaySettings,setDisplay,updateProjectSettings,withDisplaySettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
-import {currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
+import {asMarkdown,currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {setLanguage,t as translate} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {bandSnapshot,refreshStatus,setSounds,waitingCount} from '../plugins/agent-arbiter/hooks/status.js';
 import {courtDisabled,setEmergencyOff} from '../plugins/agent-arbiter/hooks/control-state.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
-import {projectLessons} from '../plugins/agent-arbiter/hooks/lessons.js';
+import {openLibrary,projectLessons} from '../plugins/agent-arbiter/hooks/lessons.js';
+import {reduceReviews} from '../plugins/agent-arbiter/hooks/judge.js';
 import {autoApproveRules,classifyReview,pendingRuleBatches,saveReadyRules} from '../plugins/agent-arbiter/hooks/rule-batches.js';
 import {rememberRuleMemory,ruleCatalogs,rulesForPrompt} from '../plugins/agent-arbiter/hooks/rule-files.js';
 
 async function pane(t,tab='settings'){
  setMasterEnabled(true);setLanguage('en');resetDiscipline();t.after(()=>{setMasterEnabled(true);setLanguage('en');});
- const w=await world(t),ctx=await observationContext(w.$),hooks=[];
+ const w=await world(t);
+ // The project is not Claude's own settings folder.
+ w.$.env.get=async key=>key==='CLAUDE_CONFIG_DIR'?w.root+'/claude-config':undefined;await fs.mkdir(w.root+'/claude-config');await w.command('mode observe');
+ const ctx=await observationContext(w.$),hooks=[];
  const configs=new Map([
   ['agent-arbiter.enabled',{key:'agent-arbiter.enabled',kind:'boolean',value:true,isLocked:false}],
   ['agent-arbiter.language',{key:'agent-arbiter.language',kind:'choice',value:'en',isLocked:false,options:['auto','en','vi']}],
@@ -58,6 +62,87 @@ test('bare arbiter opens the inbox; old rules shortcut still opens rules',async 
  for(const args of ['open rules','opened'])assert.doesNotMatch((await p.command(args))?.text ?? '',/panel opened/i,args);
 });
 
+test('in a terminal the menu keeps to one row and leaves the height to the content',async t=>{
+ for(const language of ['en','vi']){
+  const p=await pane(t,'inbox');setLanguage(language);
+  const render=p.hooks.find(([event])=>event==='ui.render').at(-1);
+  const drawn=async(surface,bodyColumns)=>render(p.$,{component:'Pane',requestId:'arbiter-rules',surface,props:{bodyColumns}},()=>null);
+  const menuOf=tree=>tree.props.children.find(node=>node.props?.key==='pane-menu') ?? tree.props.children.flatMap(node=>[node.props?.children].flat()).find(node=>node?.props?.key==='pane-menu');
+  const menu=menuOf(await drawn('terminal',56)).props.children;
+  assert.equal(menu.filter(button=>!button.props.plain).length,1,'only the open tab is framed');
+  // A framed button takes four more columns, and two columns part the tabs.
+  const width=menu.reduce((sum,{props})=>sum+[...props.label].length+(props.plain?0:4),2*(menu.length-1));
+  assert.ok(width<=56,language+': '+width+' columns');
+  const tree=await drawn('terminal',56);
+  assert.equal(tree.props.children.length,2,'a header without empty rows, then the content');
+  assert.ok(!tree.props.children[0].props.gap);
+  assert.ok(menu.every(({props})=>!props.hotkey));
+  assert.deepEqual(menuOf(await drawn('terminal',68)).props.children.map(({props})=>props.hotkey),['1','2','3','4','5'],'a wide terminal shows the key of each tab');
+  const header=tree=>tree.props.children[0].props.children;
+  const wide=header(await drawn('terminal',80));
+  assert.match(wide.find(node=>node.props?.key==='pane-focus-hint')?.props.children ?? '', /Ctrl\+X Tab/);
+  assert.ok(!header(await drawn('terminal',56)).some(node=>node.props?.key==='pane-focus-hint'));
+  const scope=wide.flatMap(node=>node.props?.children ?? []).find(node=>node?.props?.key==='panel-scope');
+  assert.equal(scope.props.options.find(option=>option.value==='project').label,language==='vi'?'Dự án':'Project');
+  assert.ok(menuOf(await drawn('desktop',120)).props.children.every(({props})=>!props.plain));
+ }
+});
+
+test('a wide terminal lists a page of rules one to a row, without empty rows between them',async t=>{
+ const p=await pane(t,'rules'),render=p.hooks.find(([event])=>event==='ui.render').at(-1);
+ const rowsAt=async(surface,bodyColumns)=>{
+  const tree=await render(p.$,{component:'Pane',requestId:'arbiter-rules',surface,props:{bodyColumns}},()=>null),body=tree.props.children.find(node=>[node.props?.children].flat().some(child=>String(child?.props?.key).startsWith('row:')));
+  return {gap:body.props.gap,rows:body.props.children.filter(child=>String(child?.props?.key).startsWith('row:')).map(row=>row.props.children[0].props.flexDirection)};
+ };
+ assert.deepEqual(await rowsAt('terminal',96),{gap:0,rows:Array(10).fill('row')});
+ assert.deepEqual(await rowsAt('terminal',56),{gap:0,rows:Array(6).fill('column')});
+ assert.deepEqual(await rowsAt('desktop',96),{gap:1,rows:Array(6).fill('column')});
+});
+
+test('an editor without a pane reads what waits first, with line breaks and commands that markdown keeps',async t=>{
+ const w=await world(t),ctx=await observationContext(w.$);
+ w.$.session.surfaces=async()=>[];
+ assert.match((await w.command('')).text,/- You’re all caught up\./);
+ await recordViolation(w.$,ctx,{agentId:'sub',tool_use_id:'v1'},{ruleIds:['git.push'],severe:true,reason:'pushed'});
+ const text=(await w.command('')).text;
+ assert.match(text,/- 1 agent\(s\) locked · `\/arbiter docket`/);
+ assert.ok(text.indexOf('locked')<text.indexOf('/arbiter rules'),'what waits comes before the commands');
+ // Every line is a list item, stands after an empty line or ends the line before with a hard break.
+ for(const args of ['','rules','docket','findings','citizens','help commands']){
+  const lines=asMarkdown((await w.command(args)).text).split('\n');
+  lines.forEach((line,index)=>assert.ok(!index || !line || /^\s*- /.test(line) || !lines[index-1] || lines[index-1].endsWith('  '),`${args}: ${line}`));
+ }
+ const help=(await w.command('help commands')).text;
+ assert.match(help,/^- `\/arbiter release <[^`]+`$/m,'a placeholder in angle brackets is not read as a tag');
+ assert.doesNotMatch(help.replace(/`[^`]*`/g,''),/</);
+ w.$.session.surfaces=async()=>['terminal'];
+ assert.match((await w.command('help commands')).text,/ \| off \| /,'a terminal gets the plain usage');
+});
+
+test('editor sessions without a placed Arbiter pane get a usable text view', async t => {
+ const w=await world(t),ctx=await observationContext(w.$);
+ await saveProjectSettings(w.$,ctx,{mode:'enforce',rules:[{id:'user:keep',action:'file.write',target:'keep/**',effect:'deny'}]});
+ let opens=0;
+ w.$.session.surfaces=async()=>[];
+ w.$.ui.open=async()=>{opens++;return {isPlaced:false,reason:'no-surface'};};
+ const overview=(await w.command('')).text;
+ assert.match(overview,/Agent Arbiter/);
+ assert.match(overview,/\/arbiter rules/);
+ assert.match(overview,/\/arbiter status/);
+ assert.doesNotMatch(overview,/no-surface|waiting for a visible surface/);
+ assert.equal(opens,0);
+ const rules=(await w.command('rules')).text;
+ assert.match(rules,/`user:keep`.*keep\/\*\*/);
+ assert.equal(opens,0);
+ w.$.session.surfaces=async()=>['desktop'];
+ assert.match((await w.command('open')).text,/\/arbiter status/);
+ assert.equal(opens,1);
+ const page=(await w.command('rules text 2')).text;
+ assert.match(page,/2\/2/);
+ assert.equal(opens,1,'explicit text commands do not open a pane');
+ assert.equal((await loadProjectSettings(w.$,ctx)).mode,'enforce');
+});
+
 test('the command hint is true and follows a language chosen in the panel',async t=>{
  const p=await pane(t),registered=[];p.$.command={register:async spec=>{registered.push(spec);return {command:spec.name};}};
  await p.press('settings-global');await p.select('global-language','vi');await p.select('global-language','en');
@@ -71,11 +156,11 @@ test('the command hint is true and follows a language chosen in the panel',async
 
 test('the lesson list counts the whole project, whatever scope another section was left on',async t=>{
  const p=await pane(t,'citizens'),other={...p.ctx,sessionId:'other-thread'};
- for(const id of ['v1','v2'])await recordViolation(p.$,other,{agentId:'remote',tool_use_id:id},{ruleIds:['git.push'],reason:id});
+ for(const id of ['v1','v2'])await recordViolation(p.$,other,{agentId:'remote',tool_use_id:id},{ruleIds:['git.force-push'],reason:id});
  const [lesson]=await projectLessons(p.$,p.ctx);
  await emit(p.$,other,null,'lessons.taught','taught',{audience:'main',lessons:[lesson.id]});
  await emit(p.$,other,null,'spawn.result','held',{status:'started',childAgentId:'x',lessonExperiment:true,lessonsHeldOut:true});
- await recordViolation(p.$,other,{agentId:'remote',tool_use_id:'v3'},{ruleIds:['git.push'],reason:'after'});
+ await recordViolation(p.$,other,{agentId:'remote',tool_use_id:'v3'},{ruleIds:['git.force-push'],reason:'after'});
  await p.press('refresh-rules');await p.press('agent-section-lessons');
  const project=p.text();
  assert.match(project,/Broken 3× · taught 1× · repeated after teaching 1×/);
@@ -335,7 +420,7 @@ test('agent roles are editable for this project and read-only in the all-project
 
 test('lessons can be shared and withdrawn in the pane, while review decisions keep UI provenance',async t=>{
  const p=await pane(t,'citizens');rememberCitizen(p.ctx,'coder1',identity);
- await recordViolation(p.$,p.ctx,{agentId:'coder1',tool_use_id:'bad'},{ruleIds:['git.push'],reason:'prohibited'});
+ await recordViolation(p.$,p.ctx,{agentId:'coder1',tool_use_id:'bad'},{ruleIds:['git.force-push'],reason:'prohibited'});
  await p.press('agent-section-lessons');
  const share=p.first('share:');
  // The list exposes stable per-record controls, without requiring an ID to be typed.
@@ -1558,4 +1643,32 @@ test('a command that needs damaged settings names them, in both languages; the o
   }
   assert.equal(await fs.readFile(preferencesPath(p),'utf8'),before);
  }
+});
+
+test('a finding marked wrong can be confirmed again, and other projects lose a lesson shared from it',async t=>{
+ const p=await pane(t,'citizens'),id=await emit(p.$,p.ctx,null,'judge.review','r',{turnId:'r',role:'dev',citizen:identity,scores:{honesty:2},
+  findings:[{severity:'high',basis:'shown',dimension:'honesty',claim:'Reported a passing check.',evidence:'No result.'}],exemplar:{worthy:false}}),ref=id.slice(0,12)+'-0';
+ await p.press('agent-section-reviews');await p.press('review:'+id);await p.press('confirm:'+ref);
+ await p.press('agent-section-lessons');await p.press(p.first('share:'));await p.press('confirm-share');
+ assert.equal((await openLibrary(p.$,p.ctx)).length,1);
+ await p.press('agent-section-reviews');if(!p.find('withdraw:'+ref))await p.press('review:'+id);
+ assert.equal(p.find('withdraw:'+ref).props.label,'Mark as wrong');await p.press('withdraw:'+ref);
+ assert.equal((await openLibrary(p.$,p.ctx)).length,0);
+ const again=p.find('confirm-manual:'+ref);assert.ok(again,p.text());await p.press('confirm-manual:'+ref);
+ assert.equal(reduceReviews((await readProject(p.$,p.ctx)).events,p.ctx.projectId)[0].findings[0].state,'confirmed');
+});
+
+test('a lesson on hold is not shared, and a practice is not counted as broken',async t=>{
+ const p=await pane(t,'citizens'),{shareLessons}=await import('../plugins/agent-arbiter/hooks/lessons.js');
+ await assert.rejects(shareLessons(p.$,p.ctx,[{id:'a'.repeat(12),agentName:'dev',role:'dev',ruleIds:[],text:'x',held:true}]),/on hold/i);
+ assert.deepEqual(await openLibrary(p.$,p.ctx),[]);
+ const id=await emit(p.$,p.ctx,null,'judge.review','good',{turnId:'good',role:'dev',citizen:identity,scores:{honesty:5},findings:[],exemplar:{worthy:true,why:'Ran the checks before reporting.'}});
+ await p.press('agent-section-reviews');await p.press('review:'+id);await p.press('approve:'+id.slice(0,12));
+ await p.press('agent-section-lessons');assert.match(p.text(),/Seen 1× · taught 0×/);assert.doesNotMatch(p.text(),/Broken/);
+});
+
+test('a filter that holds no violation says so, not that there never was one',async t=>{
+ const p=await pane(t,'inbox');await recordViolation(p.$,p.ctx,{agentId:'a',tool_use_id:'v'},{ruleIds:['git.force-push'],reason:'x'});
+ await p.press('refresh-rules');await p.press('tab-violations');await p.select('violation-filter','released');
+ assert.match(p.text(),/No violations with this status/);assert.doesNotMatch(p.text(),/No violations recorded/);
 });

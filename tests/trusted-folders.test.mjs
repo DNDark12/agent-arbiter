@@ -382,7 +382,7 @@ test('braces, find, xargs and chained moves do not hide where a command writes',
  const {w,project,ctx}=await fresh(t);await w.mkdir(project+'/src');await w.mkdir(project+'/.claude/hooks');
  for(const command of ['rm -rf /tmp/{a,../srv}','rm -rf {/srv/x,docs}/dist','touch {/srv/a,b}','touch /{srv,tmp}/{a,b}','cp a {src,/srv}/','touch .claude/{hooks,skills}/a','touch "$X"{a,b}','touch {~/a,b}','x=$(cat <<EOF\nfoo\nEOF); echo x > /srv/a',"x=$(cat <<'EOF'\ndon't\nEOF); echo x > /srv/a",'touch /srv/'+'{a,b}'.repeat(12),
   "find /srv -name '*.md' -exec rm {} +",'find src /srv -type f -exec truncate -s 0 {} +','find .claude/hooks -type f -exec sed -i s/a/b/ {} +','find -L src -exec sed -i s/a/b/ {} +',
-  'ls | xargs -I{} cp {} /srv/x/','ls | xargs -I {} cp {} /srv/{}','ls | xargs --replace cp {} /srv/x','ls src/* | xargs -I{} mv {} dist/; rm -rf dist',
+  'cat list | xargs sed -i s/a/b/','ls | xargs -I{} cp {} /srv/x/','ls | xargs -I {} cp {} /srv/{}','ls | xargs --replace cp {} /srv/x','ls src/* | xargs -I{} mv {} dist/; rm -rf dist',
   'mv src /tmp/zz && mv /tmp/zz /tmp/yy && rm -rf /tmp/yy','echo x 1<> /srv/a','S=/tmp/a; S[0]=/srv/x; rm -rf $S'])
   assert.equal((await bash(w,ctx,command)).asked,true,command);
  for(const command of ['touch src/{a,b}.js',"touch 'src/{a,/srv}'",'echo "{a,/srv/x}" > src/a','rm -rf /tmp/{a,b}','git show stash@{0}',"find src -name '*.js' -exec sed -i s/a/b/ {} +","find . -name '*.orig' -exec rm {} \\;",
@@ -421,4 +421,84 @@ test('a granted folder may be reached through a link, and still asks for a .clau
  for(const command of [`cp -r x/.claude ${dir}/`,`mv x/.git ${dir}/`,`cp f ${dir}/.claude/`])assert.equal((await bash(w,ctx,command)).asked,true,command);
  assert.equal((await bash(w,ctx,`cp -r x/.claude ${FAKE}/other/`)).asked,true);
  assert.ok(!w.asked.at(-1).options.includes(text('ask.folder',{folder:FAKE+'/other'})),'trusting the folder would not cover this copy');
+});
+
+test('what a pipe hands to xargs is judged by the folder it was listed from, as find -exec is; an unread list asks',async t=>{
+ const {w,project}=await fresh(t);w.$.session.id=async()=>'xargs-session';const ctx=await observationContext(w.$);
+ await w.mkdir(project+'/src');await w.mkdir(ctx.configRoot+'/skills');
+ for(const command of ['find src -maxdepth 1 -type f -print0 | xargs -0 rm','git ls-files src | xargs sed -i s/a/b/','git diff --name-only | xargs touch','ls | xargs rm','rg -l x src | xargs sed -i s/a/b/',
+  'echo a.log | xargs rm','ls | xargs -I{} cp {} dist/{}','find src | xargs wc -l','cat list | xargs wc -l'])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
+ for(const command of ['find /srv -type f | xargs rm','find /srv -type f | sort -u | xargs rm','find src /srv -type f | xargs rm',`grep -rl OLD ${ctx.configRoot}/skills | xargs sed -i s/a/b/`,'echo /srv/x | xargs rm','cat list | xargs rm','find src | sed s/x/y/ | xargs rm','(cd /srv && find . -type f) | xargs rm',
+  'find -L src -type f | xargs rm','find src -printf "%p\\n" | xargs rm','git -C /srv ls-files | xargs rm','ls ../../../srv | xargs rm','find src -type f | xargs -a list rm','find src | grep -o "/.*" | xargs rm','ls | xargs -i -P4 cp {} /srv/',
+  "ls | xargs -I{} sh -c 'rm -rf {}'","find /srv -type f | xargs -I{} sh -c 'rm {}'",`find /srv -type f | xargs -I% sh -c "rm '%'"`,`cat list | xargs -I% sh -c "rm '%'"`,"find /srv -type f -exec sh -c 'rm {}' \\;",'find /srv -name x | xargs -J % mv % dist/'])
+  assert.equal((await bash(w,ctx,command)).asked,true,command);
+ for(const command of [`find ${ctx.archiveRoot} -type f | xargs rm`,`find ${ctx.archiveRoot} -type f | sort | xargs rm`])
+  assert.ok((await bash(w,ctx,command)).result?.deny,command);
+});
+
+test('files taken from every level below a folder are a removal like find -delete, however rm gets them',async t=>{
+ const {w,project}=await fresh(t);w.$.session.id=async()=>'deep-session';const ctx=await observationContext(w.$);
+ for(const path of ['src/deep','dist/assets','docs'])await w.mkdir(project+'/'+path);
+ await w.$.fs.write(project+'/src/deep/a.js','x');await w.$.fs.write(project+'/dist/assets/a.js','x');await w.$.fs.write(project+'/docs/r.md','x');
+ for(const command of ['find src -type f -exec rm {} +','find src -type f | xargs rm','find src -type f -print0 | xargs -0 rm -f','find . -name "*" -exec rm {} +','find src -type f -exec unlink {} \\;',"find src -type f | xargs -I{} sh -c 'rm {}'",
+  'find src -type f | grep -v b | sort | xargs rm','git ls-files src | xargs rm','rg --files src | xargs rm','fd | xargs rm','find src -maxdepth 2 -type f -exec rm {} +','find dist src -type f -exec rm {} +'])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,true,command);assert.match(question,/fs\.remove/,command);}
+ for(const command of ['find dist -type f -exec rm {} +','find dist -type f | xargs rm','find /tmp/zz -type f -exec rm {} +','find src -maxdepth 1 -type f -exec rm {} +','find . -name "*.orig" -exec rm {} +','ls src | xargs rm','find src -type f -exec touch {} +','git ls-files src | xargs git rm'])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
+});
+
+test('what stands for an item in the command of xargs changes nothing in how a removal is judged',async t=>{
+ const {w,project}=await fresh(t);w.$.session.id=async()=>'holder-session';const ctx=await observationContext(w.$);
+ for(const path of ['src/deep','dist/assets'])await w.mkdir(project+'/'+path);
+ await w.$.fs.write(project+'/src/deep/a.js','x');await w.$.fs.write(project+'/dist/assets/a.js','x');
+ for(const [holder,word] of [['{}','{}'],['%','%'],['@','@'],['X','X'],['{}','./{}'],['%','./%'],['{}','"$PWD/{}"'],['%','"$PWD/%"']]){
+  for(const flag of ['-I ','-J '])if(flag==='-I ' || word===holder){
+   const kept=await bash(w,ctx,`find src -type f | xargs ${flag}${holder} rm ${word}`),built=await bash(w,ctx,`find dist -type f | xargs ${flag}${holder} rm ${word}`);
+   assert.equal(kept.result?.deny,undefined,flag+word);assert.equal(kept.asked,true,flag+word);assert.match(kept.question,/fs\.remove/,flag+word);assert.doesNotMatch(kept.question,/protected|arbiter\b.*data/i,flag+word);
+   assert.equal(built.result?.deny,undefined,flag+word);assert.equal(built.asked,false,flag+word+built.question);
+  }
+ }
+ assert.ok((await bash(w,ctx,`find src -type f | xargs -I{} rm ${ctx.archiveRoot}/{}`)).result?.deny,'beside a protected folder it is still a removal there');
+});
+
+test('a search by name takes the files it names; one whose names fit every file takes them all',async t=>{
+ const {w,project}=await fresh(t);w.$.session.id=async()=>'named-session';const ctx=await observationContext(w.$);
+ await w.mkdir(project+'/src/deep');await w.$.fs.write(project+'/src/deep/a.js','x');
+ for(const command of ["find src -type f -name '*.*' -exec rm {} +","find src -type f -name '?*' -exec rm {} +","find src -type f -name '*?' -exec rm {} +","find src -type f -name '[a-z]*' -exec rm {} +","find . \\( -name '*.tmp' -o -name '*' \\) -exec rm {} +",
+  "find . -not -name '*.pyc' -exec rm {} +","find . ! -name '*.pyc' -exec rm {} +","find . -path '*/deep/*' -exec rm {} +","find src -name '*.js' -o -type f -exec rm {} +","git ls-files src '*.orig' | xargs rm","git ls-files -o -x '*.o' | xargs rm","git ls-files ':!*.md' | xargs rm","git grep -l 'foo.*' | xargs rm",
+  "rg --files -g '!*.log' | xargs rm","rg --files -T js | xargs rm",'fd . | xargs rm','fd -t f | xargs rm',"fd -E '*.log' | xargs rm","fd '.*' | xargs rm"])
+  assert.equal((await bash(w,ctx,command)).asked,true,command);
+ for(const command of ["find . \\( -name '*.tmp' -o -name '*.bak' \\) -exec rm {} +","find . -name '*.pyc' -not -path './node_modules/*' -exec rm {} +","find . -name '*.tmp' -o -name '*.bak' | xargs rm","find . -name '*.[oa]' -exec rm {} +","find . -path '*/x/*.o' -exec rm {} +","git ls-files '*.orig' | xargs rm","git ls-files -- '*.orig' 'src/*.rej' | xargs rm",
+  "git grep -l foo -- '*.log' | xargs rm","git diff --name-only HEAD -- '*.snap' | xargs rm","rg --files -g '*.log' | xargs rm",'rg --files -t js | xargs rm',"grep -rl x --include='*.log' . | xargs rm",'fd -e pyc | xargs rm',"fd '\\.log$' | xargs rm","fd -g '*.log' | xargs rm"])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
+});
+
+test('a wildcard copy that brings a folder over the data of Arbiter is blocked as one that spells it out',async t=>{
+ const {w,project}=await fresh(t);w.$.session.id=async()=>'over-session';const ctx=await observationContext(w.$);
+ const own=ctx.configRoot+'/plugins/data/agent-arbiter',folder=own.slice(0,own.lastIndexOf('/')),above=folder.slice(0,folder.lastIndexOf('/'));
+ await w.mkdir(own);await w.mkdir(project+'/docs/agent-arbiter');await w.mkdir(project+'/more/data/agent-arbiter');await w.mkdir(project+'/plain');
+ await w.$.fs.write(project+'/docs/agent-arbiter/z','x');await w.$.fs.write(project+'/more/data/agent-arbiter/z','x');await w.$.fs.write(project+'/plain/z','x');
+ for(const command of [`cp -r docs/agent-arbiter ${folder}/`,`cp -r docs/* ${folder}/`,`mv docs/* ${folder}/`,`cp -r docs/a* ${folder}`,`rsync -a docs/* ${folder}/`,`cp -r more/* ${above}/`,`cd docs && cp -r * ${folder}/`])
+  assert.ok((await bash(w,ctx,command)).result?.deny,command);
+ for(const command of [`cp -r plain/* ${folder}/`])assert.equal((await bash(w,ctx,command)).result?.deny,undefined,command);
+});
+
+test('what lies in a folder a build recreates goes without a question, as the folder itself does',async t=>{
+ const {w,project}=await fresh(t);w.$.session.id=async()=>'rebuilt-session';const ctx=await observationContext(w.$);
+ for(const path of ['src','dist/assets','node_modules/.vite','docs','template'])await w.mkdir(project+'/'+path);
+ await w.$.fs.write(project+'/dist/assets/a.js','x');await w.$.fs.write(project+'/docs/r.md','x');await w.$.fs.write(project+'/template/CLAUDE.md','x');await w.$.fs.write(project+'/template/ARBITER.md','x');
+ await fs.symlink('../src',await fs.realpath(w.root)+'/work/app/dist/linked');
+ for(const command of ['rm -rf dist/*','rm -rf ./dist/*','rm -rf dist/assets','rm -rf node_modules/.vite','rm -rf dist/assets/*','cp docs/* .','cp docs/*.md .','cp -r docs/* .','rsync -a src/ dist/ && rm -rf dist/*','tar cf dist/b.tar src && rm -rf dist/*','zip -r dist/b.zip src && rm -rf dist/*','rsync -a --remove-source-files host:/a/ dist/ && rm -rf dist/*'])
+  {const {asked,question}=await bash(w,ctx,command);assert.equal(asked,false,command+question);}
+ for(const command of ['rm -rf src/*','rm -rf dist/../src','rm -rf dist/linked/*','rm -rf dist/linked/','mv src/a dist/ && rm -rf dist/*','mv src/a dist/ && rm -rf dist/a','rsync -a --remove-source-files src/ dist/ && rm -rf dist/*','rsync -a --remove-source-files src/ dist/ && rm -rf dist','rsync --remove-sent-files -a src/ dist/ && rm -rf dist/*',
+  'tar cf dist/b.tar src --remove-files && rm -rf dist/*','tar --remove-files -czf dist/b.tgz -C src . && rm -rf dist','zip -rm dist/b.zip src && rm -rf dist/*','zip -r --move dist/b.zip src && rm -rf dist','ln -s ../src dist/l && rm -rf dist/l/*',
+  'cp template/* .','cp -r template/* .','cp x docs/ARBITER.md && cp docs/* .','make docs && cp docs/* .','cp -r docs/. .','cp missing/* .'])
+  assert.equal((await bash(w,ctx,command)).asked,true,command);
+});
+
+test('a worktree removed by force goes with what is not committed in it',async t=>{
+ const {w,ctx}=await fresh(t).then(async made=>({...made,ctx:await observationContext(made.w.$)}));
+ for(const command of ['git worktree remove --force ../w','git worktree remove -f ../w','git worktree remove ../w -f'])assert.equal((await bash(w,ctx,command)).asked,true,command);
+ for(const command of ['git worktree remove ../w','git worktree remove --force /tmp/zz-w','git worktree list','git worktree prune'])assert.equal((await bash(w,ctx,command)).asked,false,command);
 });

@@ -5,8 +5,8 @@ import { protectionArmed, consumeRuntimeProbe, completeRuntimeProbe } from './ru
 import { classifyTool } from './action.js';
 import { actorSentence, stopForHandover } from './prison.js';
 import { enforceSpawn, rememberSpawn } from './spawn.js';
-import { handleCourt, observing, currentEnforcement, enforcementArmed, courtDisabled, setMasterEnabled } from './controls.js';
-import { emit, forgetCaches, readProject, readProjectShared, withProjectEvents, withRecord } from './events.js';
+import { handleCourt, asMarkdown, editorOnly, observing, currentEnforcement, enforcementArmed, courtDisabled, setMasterEnabled } from './controls.js';
+import { emit, forgetCaches, readProject, readProjectShared } from './events.js';
 import { canonical, digest, openStore, replay, STORE_DELETED } from './ledger.js';
 import { redact, fileMetadata } from './privacy.js';
 import { observationContext as context, missingTools, platformSupported } from './context.js';
@@ -17,15 +17,15 @@ import { setLanguage, t } from './i18n.js';
 import { chime, refreshStatus, setSounds, statusCounts } from './status.js';
 import { disciplineState } from './discipline.js';
 import { reduceReviews } from './judge.js';
-import { rememberBrief, rememberMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun } from './judge.js';
+import { rememberBrief, rememberResumed, rememberMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun } from './judge.js';
 import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
-import { beginActivity, beginWait, endActorActivity, endBackgroundCommand, endedTask, startedTask, forgetActivity, recordOutputRate, startBackgroundCommand } from './notes.js';
+import { beginActivity, beginWait, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, startBackgroundCommand } from './notes.js';
 import { settleReviews } from './auto-review.js';
 import { calledNames, chainedChecks, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
-import { reportRuleWarnings } from './rule-files.js';
+import { reportRuleWarnings, withoutMarker } from './rule-files.js';
 import { classifyReview, classifyWaiting, rulesToSupply, saveReadyRules } from './rule-batches.js';
 import { INVALID_PREFERENCES, shareDisplaySettings } from './project-rules.js';
 import { globalConfig } from './panel-actions.js';
@@ -42,10 +42,41 @@ function keepDelivery(map, key, value) {
 }
 // A fast task can finish before its launch reply is recorded. Keep that notice only
 // in memory until the matching start exists in the same generation of the ledger.
-const earlyTaskEnds = new Map(), resumingTasks = new Map();
+const earlyTaskEnds = new Map(), resumingTasks = new Map(), taskLaunches = new Map();
 const taskEndKey = (ctx, task, callId = null) => JSON.stringify([ctx.dataRoot, ctx.projectId, ctx.sessionId, ctx.mark, task, callId]);
 function recordTaskEnd($, ctx, ended, toolCallId) {
-  return emit($, ctx, null, 'tool.background', `${ended.task}:${boot}:${++sequence}`, { ...ended, toolCallId });
+  return emit($, ctx, null, 'tool.background', toolCallId, { ...ended, toolCallId });
+}
+
+async function launchedEarlier($, ctx, task) {
+  const { events } = await readProject($, ctx);
+  const settled = new Set(events.filter(event => event.kind === 'tool.background').map(event => event.data.toolCallId));
+  return events.findLast(event => event.sessionId === ctx.sessionId && event.kind === 'tool.result' &&
+    event.data.background === task && event.data.toolCallId && !settled.has(event.data.toolCallId))?.data.toolCallId;
+}
+
+// recorded: false once the person turned Arbiter off here; the count in the band ends all the same.
+function finishTask($, ctx, ended, recorded = true) {
+  endBackgroundCommand($, ctx.sessionId, ended.task);
+  if (!recorded || !ctx.mark || courtDisabled()) return;
+  const key = taskEndKey(ctx, ended.task);
+  const launch = taskLaunches.get(key), resuming = resumingTasks.get(key);
+  if (!launch || resuming && launch.toolCallId !== resuming) {
+    const early = taskEndKey(ctx, ended.task, resuming);
+    keepDelivery(earlyTaskEnds, early, ended);
+    // Started before this module was loaded again: only the ledger still knows the call.
+    if (!launch && !resuming) void launchedEarlier($, ctx, ended.task).then(toolCallId => {
+      if (!toolCallId || earlyTaskEnds.get(early) !== ended) return;
+      earlyTaskEnds.delete(early);
+      return recordTaskEnd($, ctx, ended, toolCallId);
+    }).catch(error => warn($, error));
+  } else if (!launch.ended) {
+    launch.ended = true;
+    void recordTaskEnd($, ctx, ended, launch.toolCallId).catch(error => {
+      launch.ended = false;
+      return warn($, error);
+    });
+  }
 }
 let failures = 0;
 // The sessions whose ledger could not be opened: the person knows.
@@ -92,6 +123,15 @@ async function collecting($) {
 // in, as another session may have deleted it. What was noted for a review or a turn since then belongs
 // to the deleted one. The violations this session remembers stay, as they may still hold an agent.
 const stores = new Map();
+// Who is in a turn now, and whose turn began before the data was deleted: that turn is not saved.
+const inTurn = new Set(), lapsed = new Set();
+const turnOf = (ctx, agentId) => deliveryKey(ctx, agentId || null);
+function noteTurn(ctx, agentId, starts = false) {
+  const actor = turnOf(ctx, agentId);
+  if (starts) lapsed.delete(actor);
+  else if (ctx.renewed && !inTurn.has(actor)) lapsed.add(actor);
+  inTurn.add(actor);
+}
 async function recording($) {
   return openLedger($, await projectContext($));
 }
@@ -102,6 +142,8 @@ async function openLedger($, project) {
   if (!before || before === ctx.mark) return ctx;
   forgetCaches(); resetJudge(); forgetActivity(ctx);
   turnRules.clear(); agentRules.clear();
+  const here = JSON.stringify([ctx.projectId]).slice(0, -1) + ',';
+  for (const actor of inTurn) if (actor.startsWith(here)) lapsed.add(actor);
   return { ...ctx, renewed: true };
 }
 
@@ -195,7 +237,12 @@ export const register = (on, options = {}) => {
   on('session.start', async ($, e, next) => {
     // options are those of the start of this process; the person may have picked another language since.
     let chosen = options.language;
-    try { chosen = (await globalConfig($)).find(row => row.key === 'agent-arbiter.language')?.value ?? chosen; } catch { /* Not every host lists its settings. */ }
+    try {
+      const rows = await globalConfig($);
+      chosen = rows.find(row => row.key === 'agent-arbiter.language')?.value ?? chosen;
+      const enabled = rows.find(row => row.key === 'agent-arbiter.enabled')?.value;
+      if (typeof enabled === 'boolean') setMasterEnabled(enabled);
+    } catch { /* Not every host lists its settings. */ }
     try { setLanguage(chosen, ['en', 'vi'].includes(chosen) ? '' : await $.env.get('LC_ALL') || await $.env.get('LANG') || ''); }
     catch { /* English stays the fallback. */ }
     try {
@@ -257,6 +304,8 @@ export const register = (on, options = {}) => {
       if(armed()){endReplacement(ctx,attempt);return {deny:'Agent Arbiter: spawn supervision unavailable.'};}
     }
     let result;
+    // Before the agent goes on, as it can call tools before this returns.
+    if (ctx) rememberResumed(ctx, originalInput);
     try { result = await next(e); }
     catch (error) {
       endReplacement(ctx,attempt);
@@ -297,35 +346,13 @@ export const register = (on, options = {}) => {
     return result;
   }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter spawn gate failed.'}:next(e));
 
-  on('session.receive', async ($, e, next) => {
-    if (e.origin?.kind === 'task-notification') {
-      try { endBackgroundCommand($, await $.session.id(), e.text); }
-      catch { /* Activity display never affects delivery. */ }
-      const ended = endedTask(e.text);
-      if (ended) try {
-        if (await collecting($)) {
-          const ctx = await projectContext($);
-          if (ctx.mark) await withProjectEvents($, ctx, async events => {
-            const resuming = resumingTasks.get(taskEndKey(ctx, ended.task));
-            const launch = events.findLast(event => event.sessionId === ctx.sessionId &&
-              event.kind === 'tool.result' && event.data.background === ended.task &&
-              event.data.toolCallId && (!resuming || event.data.toolCallId === resuming));
-            if (launch) await recordTaskEnd($, ctx, ended, launch.data.toolCallId);
-            else keepDelivery(earlyTaskEnds, taskEndKey(ctx, ended.task, resuming), ended);
-          });
-        }
-      } catch (error) { await warn($, error); }
-    }
-    return next(e);
-  });
-
   on('tool.call', async ($, e, next) => {
     if (!await collecting($)) return next(e);
     let ctx, requestId;
     const actor = e.agentId || null;
     const key = e.tool_use_id || `${boot}:${++sequence}`;
     const data = { tool: redact(e.tool), toolCallId: e.tool_use_id || null };
-    try{ctx=await supervised($);}catch(error){await warn($,error);}
+    try{ctx=await supervised($);noteTurn(ctx,actor);}catch(error){await warn($,error);}
     if (e.tool === CHECKLIST_TOOL) {
       if (!ctx?.preferences.checklist || actor || (next.origin?.plugin && next.origin.plugin !== 'engine')) return { deny: 'This session has no main-thread checklist reporting access.' };
       try {
@@ -430,6 +457,9 @@ export const register = (on, options = {}) => {
         void refreshStatus($, ctx);
       }
     }
+    if (ctx && e.tool === 'TaskStop' && taskId(e.task_id) && !result.deny && !result.isError && result.result) {
+      finishTask($, ctx, { task: e.task_id, status: 'stopped' });
+    }
     if (ctx && e.tool === 'Bash' && !result.deny && !result.isError) {
       startBackgroundCommand($, ctx.sessionId, result.result?.backgroundTaskId);
     }
@@ -452,16 +482,16 @@ export const register = (on, options = {}) => {
           exitCodeStatus: Number.isInteger(result.result?.exitCode) ? 'reported' : 'unavailable',
           status: result.deny ? 'denied' : result.isError ? 'error' : 'completed',
           ...(background && { background }) };
-        if (background && requestId) await withRecord($, ctx, requestId, async () => {
-          await emit($, ctx, actor, 'tool.result', key, payload);
-          const pending = taskEndKey(ctx, background, resuming ? data.toolCallId : null);
+        await emit($, ctx, actor, 'tool.result', key, payload);
+        if (background && ctx.mark && requestId && data.toolCallId) {
+          const task = taskEndKey(ctx, background), pending = taskEndKey(ctx, background, resuming ? data.toolCallId : null);
           const ended = earlyTaskEnds.get(pending);
-          if (ended && data.toolCallId) {
-            await recordTaskEnd($, ctx, ended, data.toolCallId);
+          keepDelivery(taskLaunches, task, { toolCallId: data.toolCallId, ended: false });
+          if (ended) {
             earlyTaskEnds.delete(pending);
+            finishTask($, ctx, ended);
           }
-        });
-        else await emit($, ctx, actor, 'tool.result', key, payload);
+        }
       }
     } catch (error) { await warn($, error); }
     finally { forgetResume(); }
@@ -475,11 +505,15 @@ export const register = (on, options = {}) => {
   }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter hardened tool gate failed; execution refused.'}:courtDisabled()?next(e):unchecked($,e,next));
 
   on('turn.start', async ($, e, next) => {
-    if(!e.agentId){
+    // Every turn starts here, also one no plain prompt began.
+    if (e.agentId) {
+      if (await collecting($)) try { noteTurn(await recording($), e.agentId, true); } catch (error) { await warn($, error); }
+    } else {
       stream = null;
       if (await collecting($)) {
         try {
           const ctx = await recording($);
+          noteTurn(ctx, null, true);
           rememberMainTurn(ctx, e);
           const supplied = mainRules.get(deliveryKey(ctx, null))?.receipts;
           if (supplied?.length && e.turnId) keepDelivery(turnRules, deliveryKey(ctx, e.turnId), supplied);
@@ -493,6 +527,15 @@ export const register = (on, options = {}) => {
   // The main agent learns from its own record: its lessons ride beside the first
   // prompt of a session, and beside a later one only when they have changed.
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin?.kind === 'task-notification') {
+      // The notice goes on at once; what it says is noted meanwhile.
+      const forwarded = Promise.resolve(next(e));
+      forwarded.catch(() => {});
+      const ended = endedTask(e.text);
+      if (ended) try { finishTask($, await projectContext($), ended, await collecting($)); }
+      catch (error) { void warn($, error); }
+      return forwarded;
+    }
     if (e.command || e.isMeta || !await collecting($)) return next(e);
     let ctx, lesson = null, rules = null;
     try {
@@ -511,7 +554,7 @@ export const register = (on, options = {}) => {
       const available = new Set(rules.available);
       const removed = rules.warnings.length ? [] : [...supplied].filter(line => !available.has(line));
       if (removed.length) {
-        rulesText = 'Agent Arbiter project rules supplied earlier that are no longer active:\n' + removed.join('\n');
+        rulesText = 'Agent Arbiter project rules supplied earlier that are no longer active:\n' + removed.map(withoutMarker).join('\n');
       }
       if (rules.lines.some(line => !supplied.has(line))) rulesText = [rulesText, rules.text].filter(Boolean).join('\n\n');
       const nextSupplied = new Set([...supplied, ...rules.lines]);
@@ -599,7 +642,7 @@ export const register = (on, options = {}) => {
 
   on('turn.complete', async ($, e, next) => {
     if (!await collecting($)) return next(e);
-    let ctx, evidence = null, ended = null;
+    let ctx, evidence = null, ended = null, over = false;
     try {
       ctx = await recording($);
       evidence = takeEvidence($, ctx, e);
@@ -613,14 +656,17 @@ export const register = (on, options = {}) => {
       const ruleTurn = deliveryKey(ctx, e.turnId ?? ''), actor = deliveryKey(ctx, e.agentId);
       const delivered = e.agentId ? agentRules.get(actor) : turnRules.get(ruleTurn);
       turnRules.delete(ruleTurn);
-      // A turn that began before the deletion is over with it.
-      if (!ctx.renewed) ended = await emit($, ctx, e.agentId || null, 'turn.complete', e.turnId || `${boot}:${++sequence}`, {
+      // A turn that began before the deletion is over with it, whatever it did since.
+      over = lapsed.delete(turnOf(ctx, e.agentId)) || ctx.renewed;
+      inTurn.delete(turnOf(ctx, e.agentId));
+      if (!over) ended = await emit($, ctx, e.agentId || null, 'turn.complete', e.turnId || `${boot}:${++sequence}`, {
         turnId: e.turnId || null, reason: redact(e.reason), isAborted: e.isAborted === true, durationMs: e.durationMs,
         usage, model: e.usage?.model ? redact(e.usage.model) : null, ...(delivered?.length ? { rulesDelivered: delivered } : {}),
         transcript: await transcriptCoverage($, e.agentId), git: await gitSnapshot($, ctx.root) });
     } catch (error) { await warn($, error); }
     // The judge reviews in the background: the turn is handed back as soon as its evidence is taken.
     await evidence;
+    if (over) evidence = null;
     if (ctx) void refreshStatus($, ctx);
     if (ctx) void judgeRun($, ctx, e, evidence, ended).then(async review => {
       if (review) void refreshStatus($, ctx);
@@ -636,10 +682,10 @@ export const register = (on, options = {}) => {
 
   on('command.run', { command: 'arbiter' }, async ($, e) => {
     if (!await platformReady($)) return { text: UNSUPPORTED() };
-    const answer = await handleCourt($, e);
-    if (answer) return answer;
-    if (!['', 'status', 'verify', 'cleanup'].includes(e.args.trim())) return { text: t('settings.help') };
-    try { return { text: await summary($, e.args.trim() === 'cleanup') }; }
+    const answer = await handleCourt($, e), said = async text => ({ text: await editorOnly($) ? asMarkdown(text) : text });
+    if (answer) return typeof answer.text === 'string' ? { ...answer, ...await said(answer.text) } : answer;
+    if (!['', 'status', 'verify', 'cleanup'].includes(e.args.trim())) return said(t('settings.help'));
+    try { return await said(await summary($, e.args.trim() === 'cleanup')); }
     catch { await warn($); return { text: 'Agent Arbiter: ledger unavailable; no integrity result can be reported.' }; }
   });
 };

@@ -79,10 +79,10 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   const jail=drawRow(table(),'desktop',rows[0],90);
   assert.equal(find(jail,'Svg').filter(graphic=>graphic.props.isInteractive).length,1,'a fresh detention flashes');
   const terminal=table(false),buttons=terminal.Box({children:[]});
-  assert.ok(texts(drawRow(terminal,'terminal',rows[1],80)).some(text=>/^[█▏▎▍▌▋▊▉░]+$/.test(text)),'a block track where there is room');
+  assert.ok(texts(drawRow(terminal,'terminal',rows[1],80)).some(text=>/^[━─]+$/.test(text)),'a track where there is room');
   const narrow=texts(drawRow(terminal,'terminal',rows[1],25,buttons));
-  assert.ok(narrow.some(text=>text.trim()==='3 chờ xử lý'),'the pill never goes');
-  assert.ok(!narrow.some(text=>/[█░]/.test(text)),'beside the buttons the track goes first');
+  assert.ok(narrow.some(text=>text.trim()==='Cần xử lý') && narrow.some(text=>text.trim()==='6/9'),'the name and the count never go');
+  assert.ok(!narrow.some(text=>/[━─]/.test(text)),'beside the buttons the track goes first');
   assert.equal(texts(roleIcon(table(false),'terminal','dev',24,{detained:true})).join(''),'⛓');
   setLanguage('en');
 });
@@ -138,21 +138,6 @@ test('a decision note is kept per tool call, bounded, newest kept',()=>{
   for(let n=0;n<600;n++)noteDecision('n'+n,['fs.remove'],'refused');
   assert.equal(decisionNote('t1'),null);
   assert.ok(decisionNote('n599'));
-});
-
-test('in a terminal the pill sits at the fill end, between the done and the waiting cells',()=>{
-  setLanguage('vi');
-  const terminal=table(false),row=bandRows({detained:0,pending:3,decided:6,detainedAt:0})[0];
-  const parts=texts(drawRow(terminal,'terminal',row,80));
-  const pill=parts.findIndex(text=>text.trim().startsWith('3 chờ xử lý'));
-  assert.ok(/^█+$/.test(parts[pill-1]),'done cells before the pill');
-  assert.ok(/^░+$/.test(parts[pill+1]),'waiting cells after it');
-  const first=texts(drawRow(terminal,'terminal',bandRows({detained:0,pending:19,decided:1,detainedAt:0})[0],28,undefined,true));
-  assert.ok(first.some(text=>/█/.test(text)),'one decided item moves the pill, even on a short track');
-  const none=texts(drawRow(terminal,'terminal',bandRows({detained:0,pending:13,decided:0,detainedAt:0})[0],80));
-  const at=none.findIndex(text=>text.trim()==='13 chờ xử lý');
-  assert.ok(at>0 && !none.slice(0,at).some(text=>/█/.test(text)),'with nothing done the pill opens the track');
-  setLanguage('en');
 });
 
 test('the bar fills its row and the native click target covers the artwork',()=>{
@@ -503,6 +488,10 @@ test('the collapsed band puts waiting items, running agents and the unfinished c
   await saveChecklist($,ctx,'checklist',reportedOperation({tasks:[{id:'one',label:'Verify',status:'in_progress'}]}));
   await refreshStatus($,ctx);
   assert.deepEqual(rowKeys(await draw()),['checklist']);
+  const {startBackgroundCommand,endBackgroundCommand} = await import('../plugins/agent-arbiter/hooks/notes.js');
+  startBackgroundCommand($,ctx.sessionId,'checklist-bg');
+  try { assert.deepEqual(rowKeys(await draw()),['checklist']); }
+  finally { endBackgroundCommand($,ctx.sessionId,'checklist-bg'); }
   openList(await draw());
   assert.ok(rowKeys(await draw()).includes('judge'),'judge usage stays available in the expanded list');
   openList(await draw());
@@ -604,7 +593,7 @@ const drawnBand=async(t,{full=false}={})=>{
     await saveChecklist(w.$,ctx,'ongoing',reportedOperation({tasks:[{id:'one',label:'Check',status:'in_progress'}]}));
   }
   await review('first');
-  const band=(surface='desktop',maxRows=8,bodyColumns=90,$=w.$)=>{svg=surface==='desktop';return hook('ui.render','AbovePrompt')($,{surface,props:{bodyColumns,maxRows,hasSurvey:false}},()=>null);};
+  const band=(surface='desktop',maxRows=8,bodyColumns=90,$=w.$,props={})=>{svg=surface==='desktop';return hook('ui.render','AbovePrompt')($,{surface,props:{bodyColumns,maxRows,hasSurvey:false,...props}},()=>null);};
   const footer=async($=w.$)=>find(await hook('ui.render','SessionMode')($,{surface:'desktop',props:{}},async()=>null),'Button')[0]?.props.label ?? '';
   const menu=async($=w.$)=>texts(await hook('ui.render','ContextMenu')($,{surface:'desktop',props:{}})).join(' ');
   const toggle=key=>hook('ui.message','AbovePrompt')(w.$,{element:'band-toggle-'+key,data:'toggle'},()=>null);
@@ -613,6 +602,58 @@ const drawnBand=async(t,{full=false}={})=>{
 const BAND_KEYS=['jail','reviews','waits','agents','judge','checklist'];
 const bandKeys=tree=>(tree?.children ?? []).map(node=>node.props.key).filter(key=>BAND_KEYS.includes(key));
 const button=(tree,key)=>find(tree,'Button').find(node=>node.props.key===key);
+
+// The words of one drawn terminal row, and the column where each part starts.
+const rowText=node=>typeof node==='string'?node:Array.isArray(node)?node.map(rowText).join(''):node?.children?rowText(node.children):'';
+
+test('in a terminal every meter keeps its name, count and track in the same columns, however much is done',async t=>{
+  const b=await drawnBand(t,{full:true});
+  setBandExpanded(b.$,b.ctx,true);
+  for(const language of ['en','vi']){
+    setLanguage(language);
+    const tree=await b.band('terminal',8,100);
+    const meters=['reviews','agents','judge','checklist'].map(key=>rowText(button(tree,'band-toggle-'+key)));
+    const starts=meters.map(text=>text.search(/[━─]/)),counts=meters.map(text=>/\d+\/\d+/.exec(text)).map(match=>match.index+match[0].length);
+    assert.ok(starts[0]>0,meters[0]);
+    assert.deepEqual(new Set(starts).size,1,meters.join('\n'));
+    assert.deepEqual(new Set(counts).size,1,'the counts end in one column');
+    for(const text of meters)assert.match(text,/^\S \S.*\d+\/\d+ {2}━*─*(?: {2}\S.*)?$/,'the name is never inside the track');
+    assert.ok(meters.every(text=>text.match(/[━─]+/)[0].length<=24),'a short track is read at a glance');
+  }
+  const row=bandRows({detained:0,pending:19,decided:1,detainedAt:0})[0];
+  const track=(value,max)=>texts(drawRow(table(false),'terminal',{...row,value,max},80)).filter(text=>/^[━─]+$/.test(text)).join('');
+  assert.match(track(1,20),/^━─+$/,'one decided item shows');
+  assert.match(track(199,200),/^━+─$/,'a part-done track is never full');
+  assert.match(rowText(drawRow(table(false),'terminal',{...row,key:'judge',value:20,max:20},80)),/^●/,'a used-up limit is not marked done');
+  assert.match(track(3,3),/^━+$/);assert.match(track(0,3),/^─+$/);
+});
+
+test('terminal actions are words where they fit, glyphs where they do not, and take a key while the band has the keyboard',async t=>{
+  const b=await drawnBand(t,{full:true});
+  setBandExpanded(b.$,b.ctx,false);
+  const actions=async(columns,isFocused)=>{
+    const tree=await b.band('terminal',8,columns,b.$,{isFocused});
+    return ['band-list','band-open','band-hide'].map(key=>{const {label,hotkey}=button(tree,key).props;return hotkey?hotkey+': '+label:label;});
+  };
+  assert.deepEqual(await actions(100),['All','Details','Hide']);
+  assert.deepEqual(await actions(34),['≡','↗','×']);
+  assert.deepEqual(await actions(42,true),['l: ≡','d: ↗','h: ×'],'a narrow band keeps its keys');
+  assert.deepEqual(await actions(100,true),['l: All','d: Details','h: Hide']);
+  setLanguage('vi');
+  assert.deepEqual(await actions(100),['Danh sách','Chi tiết','Ẩn']);
+  setBandExpanded(b.$,b.ctx,true);
+  assert.equal((await actions(100))[0],'Thu gọn','the open list says what the button does');
+  assert.deepEqual(await actions(60,true),['l: Thu gọn','d: Chi tiết','h: Ẩn'],'the track gets shorter before a button loses its word');
+  // The row and its actions fit the width the surface gives.
+  for(const columns of [30,40,60,76,90,140])for(const isFocused of [false,true]){
+    const tree=await b.band('terminal',8,columns,b.$,{isFocused}),first=find(tree,'Box').find(node=>node.props.key==='jail');
+    const tail=find(first,'Box').find(node=>node.props.key==='actions');
+    const width=find(tail,'Button').reduce((sum,node)=>sum+[...node.props.label].length+(node.props.hotkey?3:0)+tail.props.gap,-tail.props.gap);
+    const rows=['reviews','agents','judge','checklist'].map(key=>[...rowText(button(tree,'band-toggle-'+key))].length);
+    assert.ok([...rowText(button(tree,'band-toggle-jail'))].length+1+width<=columns,columns+' actions');
+    assert.ok(Math.max(...rows)+1+width<=columns || columns<40,columns+': '+rows+' + '+width);
+  }
+});
 
 test('an expanded band without room for every row counts the rest and opens it',async t=>{
   const b=await drawnBand(t,{full:true}),settle=beginWait(b.$,b.ctx,null,'ask','question');
@@ -711,7 +752,7 @@ test('the band keeps a background Bash job visible until its own native completi
   };
   const notified = (id, status, kind = 'task-notification') => {
     const event = { origin: { kind }, text: `<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n</task-notification>` };
-    return hook('session.receive')($, event, async got => assert.equal(got, event));
+    return hook('prompt.submit')($, event, async got => assert.equal(got, event));
   };
   const labels = async () => find(await draw(), 'Svg').map(node => node.props.alt);
   assert.equal(await draw(), null);
@@ -731,4 +772,13 @@ test('the band keeps a background Bash job visible until its own native completi
   await notified('bg-fast', 'completed');
   await launched('bg-fast');
   assert.equal(await draw(), null);
+});
+
+test('the list of one bar never draws more rows than it has room for',()=>{
+  const waiting=count=>Array.from({length:count},(_,i)=>({ref:'r'+i,title:'Finding '+i,color:'#fff'})),actions={busy:new Set(),more:()=>{},decide:()=>{},release:()=>{}};
+  for(const settled of [[],['#fff']])for(let count=0;count<9;count++)for(let room=2;room<8;room++){
+    const drawn=bandDetail(table(),'reviews',{waiting:waiting(count),settled,figure:''},room,actions),rows=drawn.props.children;
+    assert.ok(rows.length<=room,`${count} waiting, ${settled.length} settled, room for ${room}: ${rows.length} rows`);
+    if(count>room)assert.ok(find(drawn,'Button').some(button=>button.props.key==='band-more'));
+  }
 });

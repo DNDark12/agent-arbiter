@@ -107,9 +107,10 @@ function validate(input) {
   const validated = rules.map(rule => {
     if (!rule || typeof rule !== 'object' || typeof rule.id !== 'string' || !/^[a-zA-Z0-9:_-]{1,128}$/.test(rule.id) || ids.has(rule.id)) throw new Error('Invalid or duplicate user rule ID');
     if (!ACTIONS.includes(rule.action) || !EFFECTS.includes(rule.effect)) throw new Error('Invalid user rule action or effect');
-    if (typeof rule.target !== 'string' || !rule.target.trim() || rule.target.length > 512 || /[\x00-\x1f\x7f]/.test(rule.target)) throw new Error('Invalid target pattern');
+    if (typeof rule.target !== 'string' || !rule.target.trim() || rule.target.length > (rule.action === 'file.write' && rule.target.endsWith('/**') ? 514 : 512) || /[\x00-\x1f\x7f]/.test(rule.target)) throw new Error('Invalid target pattern');
     ids.add(rule.id);
-    const target = rule.action === COMMAND_ACTION ? normalizeCommand(rule.target) : normalizeTarget(rule.target.trim());
+    const raw = rule.target.trim(), folder = rule.action === 'file.write' && /[\\/]$/.test(raw);
+    const target = rule.action === COMMAND_ACTION ? normalizeCommand(raw) : normalizeTarget(folder ? raw + '**' : raw);
     return { id: rule.id, action: rule.action, target, effect: rule.effect };
   });
   // lessons: teach new agents what earlier ones were stopped for. roles: the

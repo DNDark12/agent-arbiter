@@ -87,3 +87,13 @@ test('masking covers common token shapes, credential URLs, key blocks and secret
   'config/secrets.yml','gcp/service-account.json','infra/prod.tfvars','infra/terraform.tfstate','.ssh/config','.aws/credentials','auth.json'])assert.ok(SECRET_FILE.test(path),path);
  for(const path of ['src/app.js','config/app.php','README.md','src/keyboard.ts','docs/environment.md'])assert.ok(!SECRET_FILE.test(path),path);
 });
+
+test('masking covers names that end in a secret word, passwords given to a tool and webhook addresses',async()=>{
+ const {redact}=await import('../plugins/agent-arbiter/hooks/privacy.js');
+ for(const [text,secret] of [["SECRET_KEY = 'dj;ang o&1'",'dj;ang'],["SECRET_KEY = 'dj;ang o&1'",'o&1'],['APP_KEY=base64:Zm9v','Zm9v'],['DB_PASS=hunter2','hunter2'],['MYSQL_PASS: hunter2','hunter2'],['ENCRYPTION_KEY="a b"','a b'],['JWT_KEY=hunter2','hunter2'],
+  ['redis://:hunter2@cache:6379','hunter2'],['curl -u admin:hunter2 https://a.example','hunter2'],['curl -su admin:hunter2 https://a.example','hunter2'],['curl -sSu admin:hunter2 https://a.example','hunter2'],['curl -u \'admin:hun ter2\' https://a.example','ter2'],['curl --user "admin:hun \\"ter2" https://a.example','ter2'],['curl -u admin:"hun ter2" https://a.example','ter2'],
+  ['wget --user admin --password hunter2 https://a.example','hunter2'],['tool --token "hun ter2" x','ter2'],['curl -H "Authorization: token hunter2" x','hunter2'],['curl -H "Authorization: ApiKey hunter2" x','hunter2'],["'password' => 'hunter2'",'hunter2'],['curl -sS --user "admin:hunter2" https://a.example','hunter2'],['curl https://a.example -uadmin:hunter2','hunter2'],['mysql -u root -phunter2 db','hunter2'],["sshpass -p 'hunter2' ssh a",'hunter2'],
+  ['https://hooks.slack.com/services/T0/B0/hunter2','hunter2'],['https://discord.com/api/webhooks/1/hunter2','hunter2'],['password="hunt\\"er2"','er2'],['{"private_key": "hunter2"}','hunter2']])
+  {assert.ok(!redact(text).includes(secret),redact(text));assert.equal(redact(redact(text)),redact(text),'masked text stays as it is');}
+ for(const text of ['docker run -u 1000:1000 app','mysql -u root -p db','curl https://a.example/x','PRIMARY KEY: id','CACHE_KEY = users','the tests pass: 12 of 12','mkdir -p a/b','git push -u origin main','bypass=1'])assert.equal(redact(text),text);
+});

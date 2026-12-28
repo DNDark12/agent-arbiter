@@ -6,6 +6,8 @@ import {enforceTool} from '../plugins/agent-arbiter/hooks/gate.js';
 import {enforceSpawn} from '../plugins/agent-arbiter/hooks/spawn.js';
 import {loadProjectSettings,saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {readProject} from '../plugins/agent-arbiter/hooks/events.js';
+import {canonical} from '../plugins/agent-arbiter/hooks/ledger.js';
+import {t as translate} from '../plugins/agent-arbiter/hooks/i18n.js';
 import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
 
 const REMOVE='r'+'m -rf';
@@ -268,4 +270,43 @@ test('a lock can be seen and cleared by command while the project settings are d
  await w.$.fs.write(`${ctx.archiveRoot}/projects/${ctx.projectId}/preferences.json`,'{"mode":"enf');
  assert.match((await w.command('docket')).text,/locked/);assert.match((await w.command('release all')).text,/Cleared 1 violation/);
  assert.equal(await enforceTool(w.$,ctx,{tool:'Bash',command:'ls',agentId:'dev-1'},{},'two'),null);
+});
+
+test('a lock on a built-in agent type outlives an update of Claude Code, also one recorded by an earlier version',async t=>{
+ const {w,ctx}=await fresh(t,[{...secret,effect:'jail'}]);
+ const explore=engineVersion=>({id:null,name:'Explore',source:'built-in',provider:null,definitionHash:null,resolvedModel:'claude-sonnet-5-5',engineVersion});
+ discipline.rememberCitizen(ctx,'e1',explore('2.1.325'));
+ await enforceTool(w.$,ctx,write(w,'e1'),{},'one');
+ const state=await discipline.disciplineState(w.$,ctx,true),held=version=>discipline.jailed(state,discipline.definitionKey(explore(version))).length;
+ assert.deepEqual([held('2.1.325'),held('2.2.0')],[1,1]);
+ const [record]=state.violations,events=[{id:'v',projectId:ctx.projectId,sessionId:'s',agentId:'a',occurredAt:Date.now(),kind:'discipline.violation',
+  data:{sanction:'detain',ruleIds:['x'],citizen:{...record.citizen,definition:canonical(['Explore','built-in',null,'2.1.325'])}}}];
+ assert.equal(discipline.jailed(discipline.reduceDiscipline(events,ctx.projectId),discipline.definitionKey(explore('2.2.0'))).length,1,'recorded up to 1.7.14');
+ assert.notEqual(discipline.definitionKey(identity()),discipline.definitionKey({...identity(),definitionHash:'e'.repeat(64)}),'another definition file is another type');
+});
+
+test('what was allowed for the session is asked again after the mode is switched or the rules are put back',async t=>{
+ const {w,ctx}=await fresh(t),{changeProjectMode,resetRules}=await import('../plugins/agent-arbiter/hooks/panel-actions.js');
+ const push=async()=>{const before=w.asks;await enforceTool(w.$,ctx,{tool:'Bash',command:'git push --force origin main'},{},'req');return w.asks-before;};
+ w.answer=translate('ask.session');
+ assert.deepEqual([await push(),await push()],[1,0]);
+ await changeProjectMode(w.$,ctx,'off');await changeProjectMode(w.$,ctx,'enforce');
+ assert.deepEqual([await push(),await push()],[1,0]);
+ await resetRules(w.$,ctx);
+ assert.deepEqual([await push(),await push()],[1,0]);
+});
+
+test('a rule the person deleted or switched off is no lesson any more',async t=>{
+ const {w,ctx}=await fresh(t,[secret]);
+ const {projectLessons}=await import('../plugins/agent-arbiter/hooks/lessons.js');
+ const violate=(key,...ruleIds)=>discipline.recordViolation(w.$,ctx,{agentId:'a',tool_use_id:key},{ruleIds,reason:'x'});
+ await violate('one','user:secret');await violate('two','git.force-push');await violate('three','git.force-push','user:secret');
+ const told=async()=>(await projectLessons(w.$,ctx)).map(lesson=>lesson.ruleIds.join('+')).sort();
+ assert.deepEqual(await told(),['git.force-push','git.force-push+user:secret','user:secret']);
+ const settings=await loadProjectSettings(w.$,ctx);
+ await saveProjectSettings(w.$,ctx,{...settings,rules:[]});
+ assert.deepEqual(await told(),['git.force-push','git.force-push+user:secret']);
+ assert.ok((await projectLessons(w.$,ctx)).every(lesson=>!lesson.text.includes('user:')),'only the rule that still holds is named');
+ await saveProjectSettings(w.$,ctx,{...settings,rules:[],disabledRules:['git.force-push']});
+ assert.deepEqual(await told(),[]);
 });

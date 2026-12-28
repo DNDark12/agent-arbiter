@@ -11,9 +11,9 @@ import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
 import { progressGraph, progressItems, progressTitle } from './progress-view.js';
 import { invalidateProjectScan, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
-import {projectLessons,shareLessons,unshareLessons,openLibrary,LIBRARY_REFUSED,lessonEffects,experimentResults,heldNotice} from './lessons.js';
+import {projectLessons,shareLessons,withdrawShared,unshareLessons,openLibrary,LIBRARY_REFUSED,lessonEffects,experimentResults,heldNotice} from './lessons.js';
 import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,heldRules,saveReadyRules} from './rule-batches.js';
-import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
+import {ruleCatalogs,rulesLeftOut,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,settlesReviews,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot,soundsEnabled} from './status.js';
 import {settleReviews} from './auto-review.js';
@@ -60,11 +60,23 @@ export async function registerCommand($){
 function change($,state,values){Object.assign(state,values);state.viewRevision=(state.viewRevision ?? 0)+1;redraw($);}
 // The tabs inside a main tab: one strip that opens with the main tab's name, in
 // plain text, so they do not read as more main tabs.
+// A terminal pane is a few rows high, so empty rows push the content out of sight: rows of one
+// list stand together there, a wider gap (2) between groups shrinks to a single row, and words
+// that wrap keep their space from each other without one between the lines.
+function terminalTable(h){
+  return {...h,Box:props=>{
+    if(!props?.gap)return h.Box(props);
+    const {gap,...rest}=props;
+    if(props.flexDirection==='column')return h.Box({...rest,gap:gap-1});
+    return h.Box(props.flexWrap==='wrap'?{...rest,columnGap:gap+1}:props);
+  }};
+}
+const PANE_ROWS=20;
 function sectionTabs(h,surface,{key,prefix,parent,sections,selected,onSelect}){
   const desktop=surface==='desktop';
-  return h.Box({key,flexDirection:'row',alignItems:'center',gap:1,flexWrap:'wrap',
+  return h.Box({key,flexDirection:'row',alignItems:'center',...(surface==='terminal'?{columnGap:2}:{gap:1}),flexWrap:'wrap',
     ...(desktop?{borderStyle:'round',borderColor:'promptBorder',paddingX:1,paddingY:'xs'}:{}),children:[
-      h.Text({dimColor:true,children:parent+' ›'}),
+      ...(surface==='terminal'?[]:[h.Text({dimColor:true,children:parent+' ›'})]),
       ...sections.map(([value,label])=>{
         const active=value===selected;
         return h.Button({key:prefix+value,label,...(active?{variant:'primary'}:{}),...(desktop || !active?{plain:true}:{}),
@@ -201,9 +213,11 @@ function editorView($,h,ctx,state){
 }
 function rulesView($,h,ctx,state,settings){
   if(state.editor)return editorView($,h,ctx,state);
+  // A wide terminal keeps a rule and what it does on one row, so a page holds more of them.
+  const oneLine=state.surface==='terminal' && state.columns>=72;
   const rows=listRules(settings),q=state.search.toLocaleLowerCase(),filtered=rows.filter(rule=>
     (state.group==='all' || groupOf(rule)===state.group) && `${ruleLabel(rule)} ${rule.action} ${rule.target}`.toLocaleLowerCase().includes(q));
-  const {visible,controls}=paged($,h,state,'page',filtered);
+  const {visible,controls}=paged($,h,state,'page',filtered,oneLine?10:PAGE_SIZE);
   const filter=values=>{state.pages.page=0;change($,state,values);};
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
@@ -215,7 +229,7 @@ function rulesView($,h,ctx,state,settings){
       h.Text({dimColor:true,children:t('pane.count',{count:filtered.length,enabled:filtered.filter(rule=>rule.enabled).length})}),
     ]}),
     ...visible.map(rule=>h.Box({key:'row:'+rule.id,flexDirection:'row',gap:1,alignItems:'center',children:[
-      h.Box({flexDirection:'column',flexGrow:1,flexShrink:1,minWidth:0,children:[
+      h.Box({...(oneLine?{flexDirection:'row',justifyContent:'space-between',gap:2}:{flexDirection:'column'}),flexGrow:1,flexShrink:1,minWidth:0,children:[
         h.Text({bold:true,children:ruleLabel(rule)}),
         h.Text({dimColor:true,children:`${t(rule.source==='user'?'pane.group.custom':'pane.group.'+groupOf(rule))} · ${t('effect.'+rule.effect)}`}),
       ]}),
@@ -334,7 +348,7 @@ async function violationsView($,h,ctx,state,settings){
         h.Button({key:'violation:'+record.id,label:t('settings.details'),onPress:()=>change($,state,{detail:{kind:'violation',id:record.id}})}),
         ...(record.status==='active'?[h.Button({key:'release:'+record.id,label:t('pane.release',{who:record.who}),onPress:()=>askConfirmation($,state,'release',{id:record.id,reason:''})})]:[]),
       ]}),
-    ]})):[h.Text({dimColor:true,children:t('pane.docketNone')})]),
+    ]})):[h.Text({dimColor:true,children:t(records.length?'pane.docketNoneHere':'pane.docketNone')})]),
     ...controls,
   ]});
 }
@@ -355,6 +369,7 @@ async function decide($,ctx,kind,drawn,ref,decision,extra={}){
       invalidateProjectScan(current);
       throw new Error(t('pane.decideGone'));
     }
+    if(['dismissed','rejected'].includes(decision))await withdrawShared($,current);
     for(const review of state.data?.reviews ?? []){
       if(kind==='finding'){
         const finding=review.findings.find(item=>item.ref===ref);
@@ -478,12 +493,14 @@ async function scoresView($,h,ctx,state,settings,data){
     h.Input({key:'agent-search',label:t('settings.agentSearch'),value:state.agentSearch,onInput:value=>{state.pages.scores=0;change($,state,{agentSearch:value});},onSubmit:value=>{state.pages.scores=0;change($,state,{agentSearch:value});}}),
     h.Text({dimColor:true,children:t('score.enforcementHint')}),
     ...(state.scoreScope==='all'?[h.Text({dimColor:true,children:t('settings.allScores',{count:allScores.projects})})]:[]),
-    ...(visible.length?visible.map(row=>{
+    ...(visible.length?visible.map((row,index)=>{
       // Main and unidentified rows are not agent types: a role set for them would
       // override the role each turn's brief gives.
       const role=!seen.has(row.name) && state.scope==='project' && state.scoreScope==='project' && row.kind==='subagent' && row.name!=='unidentified-agent';seen.add(row.name);
       const name=row.kind==='main'?t('pane.agentKind.main'):row.name;
-      return h.Box({key:'score:'+row.kind+':'+row.name+':'+(row.model ?? ''),flexDirection:'column',gap:1,children:[
+      // In a terminal the levels of one card start in the same column.
+      const terminal=state.surface==='terminal',levels=scoreLevels(row),labelColumns=terminal?Math.max(...levels.map(({label})=>label.length)):0;
+      return h.Box({key:'score:'+row.kind+':'+row.name+':'+(row.model ?? ''),flexDirection:'column',gap:1,...(terminal && index?{marginTop:1}:{}),children:[
         h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
           roleIcon(h,state.surface,row.kind==='main'?'main':row.role,32,{animate:true},t('role.'+row.role)),
           h.Box({flexDirection:'row',flexWrap:'wrap',flexShrink:1,columnGap:1,children:[
@@ -491,7 +508,7 @@ async function scoresView($,h,ctx,state,settings,data){
             h.Text({dimColor:true,children:`${row.model ?? t('pane.modelUnknown')} · ${t(row.kind==='main'?'score.turns':'score.runs',{runs:row.runs})}${row.detained?' · '+t('tbl.detained').replace(/^ · /,''):''}`}),
           ]}),
         ]}),
-        ...scoreLevels(row).map(metric=>levelRow(h,state.surface,metric,state.columns)),
+        ...levels.map(metric=>levelRow(h,state.surface,{...metric,label:metric.label.padEnd(labelColumns)},state.columns)),
         h.Text({dimColor:true,children:scoreUsage(row)}),
         ...(row.ruleRepeatPoints?[h.Text({dimColor:true,children:t('pane.ruleRepeatPoints',{points:row.ruleRepeatPoints})})]:[]),
         ...(row.ruleRepeatHeld?[h.Text({dimColor:true,children:t('pane.ruleRepeatHeld',{points:row.ruleRepeatHeld})})]:[]),
@@ -525,10 +542,10 @@ async function lessonsView($,h,ctx,state,settings,data){
       const effect=effects?.get(lesson.id) || {taught:0,repeatsAfter:0},shared=sharedLessons.some(entry=>entry.id===lesson.id);
       return h.Box({flexDirection:'column',gap:1,children:[
         h.Text({bold:true,children:`${lesson.agentName} · ${lesson.role}`}),h.Text({children:lesson.text}),
-        ...(!library?[h.Text({dimColor:true,children:t('settings.lessonStats',{count:lesson.count,taught:effect.taught,repeats:effect.repeatsAfter})+(lesson.held?' · '+t('pane.onHold'):'')})]:[]),
+        ...(!library?[h.Text({dimColor:true,children:t(lesson.kind==='exemplar'?'settings.exampleStats':'settings.lessonStats',{count:lesson.count,taught:effect.taught,repeats:effect.repeatsAfter})+(lesson.held?' · '+t('pane.onHold'):'')})]:[]),
         ...(library?[h.Button({key:'unshare:'+lesson.id,label:t('settings.unshare'),onPress:()=>askConfirmation($,state,'unshare',{lesson})})]:
           [h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
-            ...(shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
+            ...(shared?[h.Text({dimColor:true,children:t('pane.sharedAlready')})]:lesson.held?[]:[h.Button({key:'share:'+lesson.id,label:t('pane.share'),onPress:()=>askConfirmation($,state,'share',{lesson})})]),
           ]})]),
       ]});
     }):[h.Text({dimColor:true,children:t(library?'cmd.libraryNone':'pane.lessonsNone')})]),...controls,
@@ -539,6 +556,7 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
     pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),pendingRuleLines($,ctx),
   ]);
   const {visible,controls}=paged($,h,state,'rule-batches',batches.filter(batch=>inScope(ctx,state,batch)));
+  const leftOut=rulesLeftOut(catalogs.project.rules);
   const automatic=paged($,h,state,'auto-rules',catalogs.project.rules.filter(rule=>rule.auto).reverse());
   const held=automatic.visible.length?await heldRules($,ctx,await data.scan,catalogs.project.rules):{ids:[]};
   return h.Box({flexDirection:'column',gap:1,children:[
@@ -569,6 +587,7 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
         ]}),
       ]})),...automatic.controls]:[]),
     h.Text({children:t('pane.ruleCatalogCounts',{project:catalogs.project.rules.length,global:catalogs.global.rules.length})}),
+    ...(leftOut?[h.Text({children:t('pane.rulesLeftOut',{count:leftOut})})]:[]),
     ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[]),
     ...(locations.repo?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
     ...(catalogs.project.rules.length?[h.Button({key:'export-arbiter',label:t('pane.ruleExport'),onPress:async()=>{
@@ -600,6 +619,8 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
   const eligible=judging(settings)?waiting.filter(finding=>canAutoReview(state,finding)):[];
   const manualCount=waiting.filter(finding=>state.autoNotes.get(finding.ref)?.decision==='unsure').length;
   const retry=eligible.length>0 && eligible.every(finding=>state.autoNotes.get(finding.ref)?.decision==='failed');
+  // Those that failed and were answered since are not waiting any more.
+  const stillFailed=data.reviews.flatMap(review=>review.findings).filter(finding=>['open','noted'].includes(finding.state) && state.autoNotes.get(finding.ref)?.decision==='failed').length;
   const answer=(key,label,ref,run)=>h.Button({key,label:state.busy.has(ref)?t('settings.working'):label,onPress:()=>state.busy.has(ref) || state.autoRun?undefined:run()});
   const {visible,controls}=paged($,h,state,inbox?'inbox-reviews':'reviews',rows),usage=judgeUsage(data.projectEvents,ctx.projectId);
   const visibleFindings=review=>review.findings.filter(finding=>filter==='unseen'?isUnseen(finding):auto?!isUnseen(finding) && (filter!=='noted' || finding.state==='noted'):finding.state===reviewState && !isUnseen(finding) || filter==='all' && isNote(finding));
@@ -632,7 +653,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
           label:t('pane.confirmAgain'),onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')})]:[]),
         h.Button({key:'withdraw:'+finding.ref,label:t('pane.ruleWithdrawFinding'),
           onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'dismissed')}),
-      ]:finding.state==='dismissed' && finding.automatic?[h.Button({key:'confirm-manual:'+finding.ref,label:t('pane.confirmFinding'),
+      ]:finding.state==='dismissed'?[h.Button({key:'confirm-manual:'+finding.ref,label:t('pane.confirmFinding'),
         onPress:()=>decide($,ctx,'finding',drawn,finding.ref,'confirmed')})]:[]),
     ]})),
     ...(detail.exemplar.state!=='none'?[h.Text({children:`${t('pane.exemplar')} · ${t('settings.decision.'+detail.exemplar.state)}${held(detail.exemplar,'approved')?' · '+t('pane.onHold'):''}: ${shown(detail.exemplar.why)}`})]:[]),
@@ -659,7 +680,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
       ...translation,
     ]})]:[]),
     ...(state.autoResult?[h.Text({key:'review-auto-summary',
-      children:t('pane.autoDone',state.autoResult)+(state.autoResult.failed?' '+t('pane.autoFailed',state.autoResult):'')})]:[]),
+      children:t('pane.autoDone',state.autoResult)+(stillFailed?' '+t('pane.autoFailed',{failed:stillFailed}):'')})]:[]),
     ...(manualCount?[h.Text({key:'review-manual-count',children:t('pane.autoManual',{count:manualCount})})]:[]),
     ...(!inbox && eligible.length && !state.autoRun?[h.Text({dimColor:true,children:t('pane.autoHint',{model:settings.judgeModel ?? JUDGE_MODEL})})]:[]),
     ...(inbox?[]:[h.Select({key:'review-filter',label:t('settings.filter'),value:filter,options:(auto?['all','completed','noted','unseen']:['pending','noted','unseen','suggested','completed','all']).map(value=>({value,label:t('settings.'+value)})),onSelect:value=>{state.pages.reviews=0;change($,state,{reviewFilter:value,detail:null});}})]),
@@ -993,10 +1014,11 @@ export async function maybeOpenPinnedPane($,ctx,recheck=false){
 export async function openRulesPane($,ctx,tab='rules',focus=null){
   const state=stateFor(ctx);state.tab=tab;state.data=null;state.globalScores=null;state.diagnostics=null;state.confirm=null;state.detail=null;state.editor=null;
   focusOn(state,focus);
-  state.opened=true;state.dismissed=false;
+  state.opened=false;state.dismissed=false;
   void refreshStatus($,ctx);
-  try{return await $.ui.open({id:PANE,title:'Agent Arbiter',focus:true});}
-  catch(error){state.opened=false;throw error;}
+  const opened=await $.ui.open({id:PANE,title:'Agent Arbiter',focus:true,rows:PANE_ROWS});
+  if(!state.dismissed)state.opened=opened.isPlaced===true;
+  return opened;
 }
 export function registerRulesPane(on,failures=()=>0){
   on('session.attach',{surface:'desktop'},async($,e,next)=>{
@@ -1012,7 +1034,7 @@ export function registerRulesPane(on,failures=()=>0){
     return next(e);
   });
   on('ui.render',{component:'Pane',requestId:PANE},async($,e)=>{
-    const h=$.ui.resolve(e);let ctx;
+    const elements=$.ui.resolve(e),h=e.surface==='terminal'?terminalTable(elements):elements;let ctx;
     try{ctx=await observationContext($);}
     catch(error){return h.Box({flexDirection:'column',children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(error.message)}),h.Button({key:'refresh-rules',label:t('pane.retry'),onPress:()=>redraw($)})]});}
     const state=stateFor(ctx);
@@ -1038,7 +1060,10 @@ export function registerRulesPane(on,failures=()=>0){
       h.Button({key:'reset-rules',label:t('pane.reset'),onPress:()=>askConfirmation($,state,'reset')}),body]});
     const showScope=!closed() && !['rules','settings'].includes(state.tab) && !(state.tab==='citizens' && state.agentSection==='lessons');
     const Svg=e.surface==='desktop'?svgOf(h,e.surface):null;
-    return h.Box({flexDirection:'column',gap:1,children:[
+    // A terminal pane is a few rows high: its header takes no empty rows, and its menu one row.
+    // Where the menu has room each tab shows the digit that opens it while the pane has the keyboard.
+    const terminal=e.surface==='terminal',digits=terminal && state.columns>=68;
+    const header=[
       h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,justifyContent:'space-between',children:[
         h.Text({bold:true,children:ctx.projectRoot.split('/').filter(Boolean).at(-1) || '/'}),
         h.Box({key:'panel-status',flexDirection:'row',alignItems:'center',gap:1,children:[
@@ -1053,14 +1078,18 @@ export function registerRulesPane(on,failures=()=>0){
         ...(!problem && e.surface==='desktop'?[h.Button({key:'pin-project',label:t(settings.panelPinned?'panel.unpin':'panel.pin'),plain:true,
           onPress:()=>mutate($,ctx,latest=>({...latest,panelPinned:!settings.panelPinned}))})]:[]),
       ]})]:[]),
-      h.Box({key:'pane-menu',flexDirection:'row',alignItems:'center',gap:1,flexWrap:'wrap',children:Object.entries(MENU_ICONS).map(([tab,[glyph,shape]])=>{
+      h.Box({key:'pane-menu',flexDirection:'row',alignItems:'center',...(terminal?{columnGap:2}:{gap:1}),flexWrap:'wrap',children:Object.entries(MENU_ICONS).map(([tab,[glyph,shape]],index)=>{
         const label=t('pane.tab.'+tab),selected=state.tab===tab;
-        return h.Button({key:'tab-'+tab,label:Svg?label:glyph+' '+label,...(selected?{variant:'primary'}:{}),
+        return h.Button({key:'tab-'+tab,label:Svg || terminal?label:glyph+' '+label,...(selected?{variant:'primary'}:terminal?{plain:true}:{}),...(digits?{hotkey:String(index+1)}:{}),
           ...(Svg?{children:[h.Box({flexDirection:'row',alignItems:'center',gap:'xs',children:[
             navigationIcon(Svg,shape,selected),h.Text({children:label}),
           ]})]}:{}),
           onPress:()=>{if(!state.pending)change($,state,{tab,editor:null,confirm:null,detail:null,message:''});}});
       })}),
+      ...(digits?[h.Text({key:'pane-focus-hint',dimColor:true,children:t('pane.focusHint')})]:[]),
+    ];
+    return elements.Box({flexDirection:'column',gap:1,children:[
+      ...(terminal?[h.Box({key:'pane-header',flexDirection:'column',children:header})]:header),
       body,
       ...(state.pending || state.message?[h.Text({children:state.pending?t('settings.working'):state.message})]:[]),
     ]});

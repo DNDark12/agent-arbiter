@@ -12,6 +12,7 @@ import { allProjectScoreRows, reduceScores } from '../plugins/agent-arbiter/hook
 import { lostOrUnread } from '../plugins/agent-arbiter/hooks/retention.js';
 import { disciplineState, releaseViolations } from '../plugins/agent-arbiter/hooks/discipline.js';
 import { setLanguage } from '../plugins/agent-arbiter/hooks/i18n.js';
+import { saveProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
 import { purgeData } from '../plugins/agent-arbiter/hooks/panel-actions.js';
 
 // What the judge found and what was approved reaches later agents as lessons. These records
@@ -316,9 +317,10 @@ test('a shared lesson from a violation does not come back to its own project onc
       { sanction: name === 'main' ? 'warning' : 'fine', reason: 'x', ruleIds: ['user:secret'], detail: `file.write on secrets/${key}`, citizen: name === 'main' ? null : citizen(name) });
     await disciplineState(w.$, w.ctx, true); return id; // The commands read a short-lived snapshot.
   };
+  const ruled = async t => { const w = await fixture(t); await saveProjectSettings(w.$, w.ctx, { rules: [{ id: 'user:secret', action: 'file.write', target: 'secrets/**', effect: 'deny' }] }); return w; };
   const ui = { kind: 'ui', origin: 'ui', id: 'press' };
   for (const [name, told] of [['dev', 'spawn'], ['main', 'main']]) {
-    const w = await fixture(t), id = await broken(w, 'one', name);
+    const w = await ruled(t), id = await broken(w, 'one', name);
     assert.match(await w[told](), STOPPED); await w.command('lessons share all'); assert.equal((await loadLibrary(w.$, w.ctx)).length, 1);
     const twice = await w[told](); assert.equal(twice.match(/stopped for: file\.write/g).length, 1); assert.doesNotMatch(twice, /another project/);
     await releaseViolations(w.$, w.ctx, [id], ui);
@@ -331,7 +333,7 @@ test('a shared lesson from a violation does not come back to its own project onc
     await broken(w, 'two', name); assert.match(await w[told](), /secrets\/two/);
   }
   // Only the violation is lost, and nobody cleared it: the shared copy is what is left of it.
-  const w = await fixture(t), id = await broken(w, 'one', 'dev'); await w.command('lessons share all'); await w.damage(id);
+  const w = await ruled(t), id = await broken(w, 'one', 'dev'); await w.command('lessons share all'); await w.damage(id);
   assert.match(await w.spawn(), STOPPED);
 });
 

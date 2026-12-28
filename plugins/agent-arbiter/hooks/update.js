@@ -18,22 +18,41 @@ async function installations($) {
 const sameInstall = (left, right) => left.id === right.id && left.scope === right.scope &&
   (left.scope === 'user' || left.projectPath === right.projectPath);
 
-// The installation whose files are running now: a copy loaded from a source
-// folder has none, and is updated from that source instead.
-export async function currentInstall($) {
-  const root = trim($.plugin.root);
+// The installations whose files may be running now: those in this very folder, and those of the same plugin
+// in a folder beside it, where an update has moved them on. A copy loaded from a source folder has
+// none, and is updated from that source instead.
+async function candidates($) {
+  const root = trim($.plugin.root), above = path => path.slice(0, path.lastIndexOf('/'));
   try {
-    return (await installations($)).find(entry => trim(entry.installPath) === root && /^[^@\s]+@[^@\s]+$/.test(entry.id)) ?? null;
-  } catch { return null; }
+    const valid = (await installations($)).filter(entry => /^[^@\s]+@[^@\s]+$/.test(entry.id)), runs = entry => trim(entry.installPath) === root;
+    const beside = root.includes('/plugins/cache/') ? valid.filter(entry => !runs(entry) && above(trim(entry.installPath)) === above(root)) : [];
+    return [valid.filter(runs), beside];
+  } catch { return [[], []]; }
 }
 
-export async function loadedVersion($) {
+// Two projects can have the same version from the same folder: the one that is open counts, then the
+// person's own installation. null when neither tells.
+export async function currentInstall($) {
+  const [running, beside] = await candidates($);
+  let project = '';
+  try { project = trim(await $.session.root()); } catch { /* Only the installations tell. */ }
+  const found = [...running, ...beside];
+  const scoped = found.filter(entry => ['local', 'project'].includes(entry.scope) &&
+    trim(entry.projectPath) && (project + '/').startsWith(trim(entry.projectPath) + '/'));
+  scoped.sort((left, right) => trim(right.projectPath).length - trim(left.projectPath).length ||
+    Number(right.scope === 'local') - Number(left.scope === 'local'));
+  return scoped[0] ?? found.find(entry => entry.scope === 'user') ?? null;
+}
+
+async function runningVersion($) {
   try {
     const manifest = JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`));
     if (manifest.name === 'agent-arbiter' && versionParts(manifest.version)) return manifest.version;
-  } catch { /* Fall back to the installation registry. */ }
-  return (await currentInstall($))?.version ?? null;
+  } catch { /* The folder is named after its version. */ }
+  const folder = trim($.plugin.root).split('/').at(-1);
+  return versionParts(folder) ? folder : null;
 }
+export async function loadedVersion($) { return await runningVersion($) ?? (await currentInstall($))?.version ?? null; }
 
 // A read-only check. Use a fixed public URL and never send credentials or session data.
 export async function updateAvailability($) {
@@ -87,7 +106,10 @@ const tail = result => String(result.stderr || result.stdout || '').trim().split
 
 export async function updatePlugin($) {
   const install = await currentInstall($);
-  if (!install) return t('update.notInstalled');
+  if (!install) {
+    const projects = [...new Set((await candidates($)).flat().map(entry => entry.projectPath).filter(Boolean))];
+    return projects.length ? t('update.otherProjects', { projects: projects.join(', ') }) : t('update.notInstalled');
+  }
   const marketplace = install.id.slice(install.id.indexOf('@') + 1);
   // A project or local install is updated from its own project folder.
   const init = { timeoutMs: TIMEOUT_MS, ...(install.scope !== 'user' && install.projectPath ? { cwd: install.projectPath } : {}) };
@@ -95,20 +117,21 @@ export async function updatePlugin($) {
     ['marketplace update', ['plugin', 'marketplace', 'update', marketplace]],
     ['plugin update', ['plugin', 'update', install.id, ...(install.scope ? ['--scope', install.scope] : [])]],
   ];
-  let candidates = await executables($), failure = '';
+  let programs = await executables($), failure = '';
   for (const [step, args] of steps) {
     let result = null;
     // The first step keeps the first executable that starts; the second reuses it.
-    while (!result && candidates.length) {
-      try { result = await $.process.run([candidates[0], ...args], init); }
-      catch (error) { failure = String(error?.message || error).slice(0, 400); candidates = candidates.slice(1); }
+    while (!result && programs.length) {
+      try { result = await $.process.run([programs[0], ...args], init); }
+      catch (error) { failure = String(error?.message || error).slice(0, 400); programs = programs.slice(1); }
     }
     if (!result) return t(step === steps[0][0] ? 'update.noCli' : 'update.failed', { step, code: '-', detail: failure });
-    candidates = candidates.slice(0, 1);
+    programs = programs.slice(0, 1);
     if (result.exitCode !== 0) return t('update.failed', { step, code: result.exitCode, detail: tail(result) });
   }
   let after = null;
   try { after = (await installations($)).find(entry => sameInstall(entry, install)) ?? null; } catch { /* Report what is known. */ }
-  const version = after?.version ?? install.version;
-  return version === install.version ? t('update.current', { version, marketplace }) : t('update.done', { from: install.version, to: version });
+  // Until a restart the version that runs is the one before the last update.
+  const version = after?.version ?? install.version, from = await runningVersion($) ?? install.version;
+  return version === from ? t('update.current', { version, marketplace }) : t('update.done', { from, to: version });
 }

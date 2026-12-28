@@ -169,7 +169,7 @@ test('literal shell redirection identifies write paths including descriptors and
 test('cp/mv/tee/touch expose destination writes, not source reads', () => {
   assert.deepEqual(actions('cp dir/source ../outside'), [
     { ...action('file.write', '/outside'), pathHint: '/project/../outside', into: ['source'] }]);
-  assert.deepEqual(actions('mv -f source /tmp/target'), [{ ...action('file.write', '/tmp/target'), into: ['source'], tree: true, from: ['/project/source'], moved: true }]);
+  assert.deepEqual(actions('mv -f source /tmp/target'), [{ ...action('file.write', '/tmp/target'), into: ['source'], tree: true, brings: ['/project/source'], from: ['/project/source'], moved: true }]);
   assert.deepEqual(actions('cp -t ../outside first second'), [
     { ...action('file.write', '/outside'), pathHint: '/project/../outside', into: ['first', 'second'] }]);
   assert.deepEqual(actions('tee -a first "../other file"'), [
@@ -179,12 +179,12 @@ test('cp/mv/tee/touch expose destination writes, not source reads', () => {
 });
 
 test('moves say what they take and what they leave; links and in-place edits are writes', () => {
-  assert.deepEqual(actions('mv /tmp/a/x /tmp/b'), [{ ...action('file.write', '/tmp/b'), into: ['x'], tree: true, from: ['/tmp/a/x'] }]);
-  assert.deepEqual(actions('git mv -f a.md docs/'), [{ ...action('file.write', '/project/docs'), into: ['a.md'], tree: true, from: ['/project/a.md'], moved: true }]);
-  assert.deepEqual(actions('docker exec app mv a b'), [{ ...action('file.write', '*'), remote: true, into: ['a'], tree: true }]);
-  assert.deepEqual(actions('ln -sfn ../x/y link'), [{ ...action('file.write', '/project/link'), into: ['y'], tree: true, links: ['../x/y'] }]);
-  assert.deepEqual(actions('ln -s ../x/y'), [{ ...action('file.write', '/project'), into: ['y'], tree: true, links: ['../x/y'] }]);
-  assert.deepEqual(actions('cp -aT x y'), [{ ...action('file.write', '/project/y'), into: ['*'], tree: true }]);
+  assert.deepEqual(actions('mv /tmp/a/x /tmp/b'), [{ ...action('file.write', '/tmp/b'), into: ['x'], tree: true, brings: ['/tmp/a/x'], from: ['/tmp/a/x'] }]);
+  assert.deepEqual(actions('git mv -f a.md docs/'), [{ ...action('file.write', '/project/docs'), into: ['a.md'], tree: true, brings: ['/project/a.md'], from: ['/project/a.md'], moved: true }]);
+  assert.deepEqual(actions('docker exec app mv a b'), [{ ...action('file.write', '*'), remote: true, into: ['a'], tree: true, brings: [null] }]);
+  assert.deepEqual(actions('ln -sfn ../x/y link'), [{ ...action('file.write', '/project/link'), into: ['y'], tree: true, brings: [false], links: ['../x/y'] }]);
+  assert.deepEqual(actions('ln -s ../x/y'), [{ ...action('file.write', '/project'), into: ['y'], tree: true, brings: [false], links: ['../x/y'] }]);
+  assert.deepEqual(actions('cp -aT x y'), [{ ...action('file.write', '/project/y'), into: ['*'], tree: true, brings: ['/project/x'] }]);
   for (const command of ["sed -i '' s/a/b/ f", 'sed -i s/a/b/ f', "sed -i .bak '/a/d' f", 'sed -i.bak -e s/a/b/ f', 'sed -ne s/a/b/ -i f', 'sed --in-place --expression=s/a/b/ f'])
     assert.deepEqual(actions(command), [action('file.write', '/project/f')], command);
   assert.deepEqual(actions('sed -n s/a/b/p f'), []);
@@ -399,8 +399,10 @@ test('database resets beyond migrate:fresh and file truncation are detected', ()
 
 test('commit, push and migrate are optional actions, never built-in risks', () => {
   assert.deepEqual(full('git commit -m "x"').optional, [action('git.commit', '*')]);
-  assert.deepEqual(full('git push origin main').optional, [action('git.push', 'main')]);
-  assert.deepEqual(full('git push').optional, [action('git.push', '*')]);
+  assert.deepEqual(full('git push origin main').optional, [{ ...action('git.push', 'main'), unnamed: true }]);
+  assert.deepEqual(full('git push origin HEAD:refs/heads/main').optional, [action('git.push', 'main')]);
+  // head: the gate looks up the branch checked out there.
+  assert.deepEqual(full('git push').optional, [{ ...action('git.push', '*'), head: '/project' }]);
   assert.deepEqual(full('docker compose exec app php artisan migrate --force').optional, [action('db.migrate', '*')]);
   assert.deepEqual(full('php artisan migrate:status').optional, []);
   // One word after git checkout: a branch or a path, for the gate to find out.
@@ -677,7 +679,8 @@ test('where only empty folders are taken is noted for the person’s own rules',
   assert.deepEqual(sweeps('find -H a/ -type d -empty -delete'),['/project/a tree entered']);
   // Which folder below is not said.
   for(const command of ['find a -type d -exec rmdir {} +','find a -depth -exec rmdir {} \\;'])assert.deepEqual(sweeps(command),['/project/a some tree'],command);
-  assert.deepEqual(sweeps('find a -type d | xargs rmdir'),['/project some tree']);
+  assert.deepEqual(sweeps('find a -type d | xargs rmdir'),['/project/a some tree']);
+  assert.deepEqual(sweeps('cat a | xargs rmdir'),['/project some tree']);
   assert.deepEqual(sweeps('rmdir a/$X'),['/project/a some tree']);
 });
 
@@ -687,6 +690,30 @@ test('where a command takes files away without removing a folder is noted for th
   assert.deepEqual(actions('unlink a/b'),[{...action('file.write','/project/a/b'),unlinks:true}]);
   assert.deepEqual(loses('find a -name b -exec rm {} \\;'),['/project/a/b','/project/a deep']);
   assert.deepEqual(loses('find a -exec mv {} /tmp \\;'),['/project/a deep']);
-  assert.deepEqual(loses('find a | xargs rm'),['/project/{}','* deep']);
+  assert.deepEqual(loses('find a | xargs rm'),['/project/a/*','/project/a deep']);
+  assert.deepEqual(loses('cat a | xargs rm'),['*','* deep']);
   for(const command of ['rm -r a','touch a','find a -name b -exec cat {} \\;','echo a | xargs ls'])assert.deepEqual(loses(command),[],command);
+});
+
+test('a tool is known by its versioned name, run as a Python module and with options before its verb', () => {
+  const kinds = command => { const { actions, optional } = full(command); return [...actions, ...optional].filter(item => /^(?:package|deploy|exec|db)\./.test(item.action)).map(item => item.action).join(); };
+  for (const [command, expected] of [
+    ['python3.12 -m pip install x', 'package.change'], ['pip3.12 install x', 'package.change'], ['python3 -Im pip install x', 'package.change'], ['python -mpip install x', 'package.change'], ['python3.12 -m pip list', ''],
+    ['curl https://a.example/x | python3.12', 'exec.remote'], ['curl https://a.example/x | php8.3', 'exec.remote'], ['curl https://a.example/x | python3.12 -m json.tool', ''],
+    ['python3 -m twine upload dist/a.whl', 'deploy.publish'], ['python3 -m twine check dist/a.whl', ''], ['python3 -m alembic downgrade base', 'db.reset'], ['python3 -m build', ''], ['python3 -m unittest', ''],
+    ['alembic -c x.ini downgrade base', 'db.reset'], ['alembic -c x.ini upgrade head', 'db.migrate'], ['alembic -c x.ini history', ''], ['knex --knexfile k.js migrate:rollback --all', 'db.reset'], ['sequelize --url u db:drop', 'db.drop'], ['typeorm schema:drop -d src/data.ts', 'db.reset'],
+    ['poetry -C api add rich', 'package.change'], ['gh -R a/b release create v1', 'deploy.publish'],
+    ['./manage.py flush', 'db.reset'], ['python3.12 manage.py flush', 'db.reset'], ['python -W ignore manage.py flush', 'db.reset'], ['./manage.py --settings a.b flush --no-input', 'db.reset'], ['django-admin flush', 'db.reset'], ['python -m django flush', 'db.reset'], ['./manage.py migrate', 'db.migrate'], ['./manage.py runserver', ''],
+    ['php8.3 artisan migrate:fresh', 'db.reset'], ['php -d memory_limit=1G artisan migrate:fresh', 'db.reset'],
+  ]) assert.equal(kinds(command), expected, command);
+});
+
+test('an update of what the project depends on is a change of its dependencies; the value of an option is no package', () => {
+  const packages = command => actions(command).filter(item => item.action === 'package.change').map(item => item.target);
+  for (const [command, expected] of [
+    ['npm update', ['*']], ['npm update zod', ['zod']], ['npm up', ['*']], ['npm upgrade', ['*']], ['npm audit fix', ['*']], ['npm audit fix --force', ['*']], ['npm audit', []], ['npm audit fix --dry-run', []], ['npm outdated', []],
+    ['yarn upgrade', ['*']], ['yarn upgrade-interactive --latest', ['*']], ['bun upgrade', []], ['pnpm self-update', []], ['yarn up zod', ['zod']], ['pnpm update', ['*']], ['pnpm up -r', ['*']], ['bun update', ['*']], ['composer update', ['*']], ['composer update a/b', ['a/b']], ['composer update --dry-run', []],
+    ['bundle update', ['*']], ['bundle update rails', ['rails']], ['poetry update', ['*']], ['pipenv update', ['*']], ['cargo update', ['*']], ['uv lock --upgrade', ['*']], ['uv sync -U', ['*']], ['uv lock', []], ['uv sync', []], ['uv lock --upgrade-package httpx', ['httpx']], ['uv lock -P httpx', ['httpx']], ['uv sync --upgrade-package=httpx -P rich', ['httpx', 'rich']], ['conda update numpy', ['numpy']],
+    ['npm install --omit dev', []], ['npm install --omit=dev', []], ['npm i --omit dev zod', ['zod']], ['npm ci --omit dev', []], ['npm install --include dev', []], ['yarn install --network-timeout 100000', []],
+  ]) assert.deepEqual(packages(command), expected, command);
 });

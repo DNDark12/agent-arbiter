@@ -372,7 +372,7 @@ test('-p and find -type d -empty -delete go up only through folders that hold no
 });
 test('which folder find or xargs hands to rmdir is not known: the person is asked where one may go',async t=>{
  const files=['reports/a.tmp'],empty=made('hollow','deep/a/b');
- await each(t,'hollow',{ask:['find hollow -type d -exec rmdir {} +','find . -type d -empty -exec rmdir {} \\;','echo hollow | xargs rmdir','rmdir "hol$X"']},files,empty);
+ await each(t,'hollow',{ask:['find hollow -type d -exec rmdir {} +','find . -type d -empty -exec rmdir {} \\;','cat list | xargs rmdir','rmdir "hol$X"'],deny:['echo hollow | xargs rmdir']},files,empty);
  await each(t,'reports',{allow:['find . -type d -empty -exec rmdir {} \\;','echo hollow | xargs rmdir']},files,empty);
  await each(t,'deep',{ask:['find deep/a -type d -exec rmdir -p {} +']},files,empty);
 });
@@ -427,7 +427,9 @@ test('find that hands each file to rm takes it from any depth',async t=>{
   ask:['find reports -mtime +7 -exec rm {} \\;'],deny:['find reports -type f -exec rm {} +',"find reports -name '*.tmp' -exec rm {} \\;",'find reports -exec rm -f {} \\;']},files);
  await each(t,'reports/sub',{allow:['find reports -type f -exec rm {} +']},files);
  const {w,ctx}=await custom(t,[rule('reports')],files),preferences=await loadProjectSettings(w.$,ctx);
- assert.equal(await fallbackTool({tool:'Bash',command:'find reports -type f -exec rm {} +'},{...ctx,preferences}),null,'by words no stricter than before');
+ assert.equal(await fallbackTool({tool:'Bash',command:"find reports -name '*.md' -exec rm {} +"},{...ctx,preferences}),null,'by words no stricter than before');
+ // Taking every file is a removal, which is refused by words just as find -delete is.
+ for(const command of ['find reports -type f -exec rm {} +','find reports -type f -delete'])assert.ok((await fallbackTool({tool:'Bash',command},{...ctx,preferences}))?.deny,command);
 });
 test('find handing files to rm searches nothing that is not there, nor past a link it does not enter',async t=>{
  await each(t,'no*',{allow:['find nope -type f -exec rm {} +']},['x.tmp']);
@@ -483,9 +485,9 @@ test('a wildcard in a folder part is judged by the paths it stands for',async t=
  await each(t,'packages/app/secrets',{deny:['rm -rf packages/*/secrets']},files);
  await each(t,'logs',{allow:['rm */k && rmdir logs']},files);
 });
-test('what is copied into a folder is judged by that folder, as before, and may keep it from being empty',async t=>{
+test('what is copied into a folder is judged by its destination and may keep the folder from being empty',async t=>{
  const files=['a.md','src/b/c.txt'],empty=made('b','p/b');
- await each(t,'b/a.md',{allow:['cp a.md b/','cp -n a.md b','cp -R src/ b/','ln -s a.md b/',"find . -name '*.tmp' -delete; cp -n a.md b/"]},files,empty);
+ await each(t,'b/a.md',{ask:['cp -R src/ b/'],deny:['cp a.md b/','cp -n a.md b','ln -s a.md b/',"find . -name '*.tmp' -delete; cp -n a.md b/"]},files,empty);
  await each(t,'b',{deny:['cp a.md b/']},files,empty);
  await each(t,'p/b',{ask:['cp a.md p/b/x; rmdir p/b'],deny:['cp a.md p/; rmdir p/b']},files,empty);
 });
@@ -604,4 +606,258 @@ test('Git putting back . in a folder reached through a link is judged in that fo
  const files=['src/b.js','x.js'],links=async w=>{await symlink('src',w.root+'/cur');};
  await each(t,'src/**',{deny:['cd cur && git checkout -- .','cd cur && git restore .','cd cur && git clean -fdx .']},files,links);
  await each(t,'cur',{allow:['cd cur && git checkout -- .']},files,links);
+});
+
+test('piped and recursive file operations respect a protected subtree', async t => {
+  const {w, ctx, run} = await custom(t, [{id:'user:private',action:'file.write',target:'secrets/**',effect:'deny'}], undefined, true);
+  await saveProjectSettings(w.$, ctx, {rules:[{id:'user:private',action:'file.write',target:'secrets/**',effect:'deny'}]});
+  w.$.ui.ask = async (_, options) => options[1];
+  assert.equal(await run('rm -r disposable'), null);
+  for (const command of ['find secrets -type f | xargs rm', 'find secrets -name key -exec rm -rf {} +']) {
+    assert.match(await run(command) ?? '', /blocked by rule: .*user:private/);
+  }
+  for (const command of ['find . -type f -name "*.js" | xargs rm', 'find src -type f | xargs rm']) assert.equal(await run(command), null, command);
+  assert.match(await run('echo key | xargs -I{} rm secrets/{}') ?? '', /blocked by rule: .*user:private/);
+  assert.match(await run('find ' + ctx.archiveRoot + ' -type f | xargs rm') ?? '', /blocked by rule/);
+});
+
+test('writes into a directory are checked against their resulting file paths', async t => {
+  const rules = [{id:'user:key',action:'file.write',target:'secrets/key',effect:'deny'}];
+  const {run, asked} = await custom(t, rules, ['secrets/key', 'key', 'regular', 'tree/file']);
+  for (const command of ['cp key secrets/', 'mv key secrets/', 'install key secrets/', 'cd secrets && cp ../key .']) {
+    assert.match(await run(command) ?? '', /blocked by rule: user:key/, command);
+  }
+  assert.equal(await run('cp regular secrets/'), null);
+  assert.equal(asked(), 0);
+  assert.equal(await run('tar -xf fixture.tar -C secrets'), null);
+  assert.equal(asked(), 1, 'unknown archive members require approval');
+});
+
+test('checkout paths require approval with default settings while named branches do not', async t => {
+  const {w, ctx, run, asked} = await custom(t, [], ['src/a.js']);
+  await saveProjectSettings(w.$, ctx, {});
+  await w.$.fs.write(w.root + '/.git/HEAD', 'ref: refs/heads/main\n');
+  await w.$.fs.write(w.root + '/.git/refs/heads/main', 'a'.repeat(40));
+  assert.equal(await run('git checkout main'), null);
+  assert.equal(asked(), 0);
+  await run('git checkout src/a.js');
+  assert.equal(asked(), 1);
+  await run('git checkout-index -f -a');
+  await run('git reset --merge');
+  assert.equal(asked(), 3);
+});
+
+test('directory glob expansion for custom writes is skipped when there are no such rules', async t => {
+  const {w, run} = await custom(t, [], ['packages/one/src/file.ts']);
+  let listed = 0;
+  const list = w.$.fs.list;
+  w.$.fs.list = async path => {
+    if (path.includes('/packages')) listed++;
+    return list(path);
+  };
+  assert.equal(await run('rm -f packages/*/src/*.ts'), null);
+  assert.equal(await run('sed -i s/a/b/ packages/*/src/*.ts'), null);
+  assert.equal(listed, 0);
+});
+
+test('file rules apply to directory shorthand, home paths and the name used to write through a link', async t => {
+  const {w, ctx, run} = await custom(t, [
+    {id:'user:folder',action:'file.write',target:'secrets/',effect:'deny'},
+    {id:'user:home',action:'file.write',target:'~/.private/**',effect:'deny'},
+    {id:'user:alias',action:'file.write',target:'current/**',effect:'deny'},
+  ], ['secrets/key', '.private/key', 'releases/v2/key']);
+  ctx.home = w.root;
+  await symlink(w.root+'/releases/v2',w.root+'/current');
+  for (const [command, rule] of [
+    ['touch secrets/key','folder'],
+    ['touch ~/.private/key','home'],
+    ['touch current/key','alias'],
+  ]) assert.match(await run(command) ?? '', new RegExp('user:' + rule),command);
+});
+
+test('directory glob expansion with write rules falls back to approval when its entry budget runs out', async t => {
+  const {w, ctx, run, asked} = await custom(t, [
+    {id:'user:keep',action:'file.write',target:'packages/one/src/file.ts',effect:'deny'},
+  ], ['packages/one/src/file.ts']);
+  const list = w.$.fs.list, stat = w.$.fs.stat;
+  let lookedUp = 0;
+  w.$.fs.stat = async (...args) => { lookedUp++; return stat(...args); };
+  w.$.fs.list = async path => path === ctx.root+'/packages'
+    ? [{name:'one',kind:'dir'},...Array.from({length:5000},(_,i)=>({name:'other'+i,kind:'dir'}))]
+    : list(path);
+  assert.equal(await run('sed -i s/a/b/ packages/*/src/*.ts'), null);
+  assert.equal(asked(),1);
+  assert.ok(lookedUp<100, 'the gate did not resolve the synthetic entries individually');
+});
+
+test('files a folder wildcard stands for are judged from its listing, without a lookup for each', async t => {
+  const names = Array.from({length: 300}, (_, i) => 'packages/p' + i % 3 + '/src/f' + i + '.ts');
+  const {w, run} = await custom(t, [{id:'user:one',action:'file.write',target:'packages/p1/src/f4.ts',effect:'deny'}], names);
+  await symlink(w.root + '/packages/p1/src/f4.ts', w.root + '/packages/p2/src/link.ts');
+  let calls = 0;
+  for (const name of ['stat', 'exists', 'list']) { const real = w.$.fs[name]; w.$.fs[name] = (...args) => { calls++; return real(...args); }; }
+  for (const [command, denied] of [['rm -f packages/*/src/*.ts', true], ['sed -i s/a/b/ packages/*/src/*.ts', true], ['rm -f packages/*/src/f5*.ts', false], ['sed -i s/a/b/ packages/p2*/src/l*.ts', true], ['rm packages/p2*/src/l*.ts', false]]) {
+    calls = 0;
+    assert.equal(/user:one/.test(await run(command) ?? ''), denied, command);
+    assert.ok(calls < 100, command + ': ' + calls + ' lookups');
+  }
+});
+
+const denied = async (t, target, table, files) => {
+  const {run, asked} = await custom(t, [{id:'user:r',action:'file.write',target,effect:'deny'}], files, true);
+  for (const [command, expected] of table) {
+    const before = asked(), result = await run(command);
+    assert.equal(/user:r/.test(result ?? '') ? 'deny' : asked() > before ? 'ask' : 'allow', expected, command);
+  }
+};
+test('words find hands to a command are no conditions of the search', async t => {
+  await denied(t, 'docs/**', [['find docs -type f -exec rm -f -- {} -maxdepth 0 \\;','deny'],['find docs -type f -exec rm -f -- {} -name zz \\;','deny'],['find docs -maxdepth 0 -type f -exec rm {} \\;','allow']], ['docs/deep/k.md']);
+});
+test('git reads a wildcard in a path itself, and it reaches into every folder', async t => {
+  await denied(t, 'src/deep/b.js', [["git rm '*.js'",'deny'],["git rm 'src/*.js'",'deny'],['git rm src/*.js','ask'],["git rm ':(glob)src/**/b.js'",'ask'],["git rm 'src/d*/b.js'",'ask'],["git rm '*.md'",'allow'],["git rm 'docs/*.js'",'allow'],['git rm src/a.js','allow']], ['src/deep/b.js','src/a.js','docs/r.md','docs/a.js']);
+});
+test('git takes .. by its text past a doubled slash', async t => {
+  const {w, run} = await custom(t, [{id:'user:r',action:'file.write',target:'t/key',effect:'deny'}], ['t/key','other/deep/x']);
+  await symlink(w.root + '/other/deep', w.root + '/cur');
+  for (const command of ['git rm cur/../t/key','git rm cur//../t/key','git rm -r cur//../t']) assert.match(await run(command) ?? '', /user:r/, command);
+});
+test('** may stand for folders at any depth', async t => {
+  await denied(t, 'src/deep/b.js', [['rm **/b.js','ask'],['mv **/b.js x','ask'],['sed -i s/a/b/ **/b.js','ask'],['rm docs/**/b.js','allow']], ['src/deep/b.js','docs/r.md','docs/x/b.js']);
+});
+test('an archive opened into a protected folder asks', async t => {
+  await denied(t, 'secrets/**', [['unzip a.zip -d secrets','ask'],['unzip a.zip -d dist','allow'],['unzip -l a.zip','allow']], ['secrets/key','dist/x']);
+});
+test('a push rule for a branch covers a push that does not name it', async t => {
+  const {w, ctx} = await custom(t, []);
+  await saveProjectSettings(w.$, ctx, {rules:[{id:'user:main',action:'git.push',target:'main',effect:'deny'}]});
+  await w.$.fs.write(w.root + '/.git/refs/heads/main', 'a'.repeat(40));
+  let asked = 0; w.$.ui.ask = async (_, options) => { asked++; return options[0]; };
+  const verdict = async command => { const before = asked, r = await enforceTool(w.$, ctx, {tool:'Bash',command}, {}, 'req'); return r?.deny ? 'deny' : asked > before ? 'ask' : 'allow'; };
+  const on = branch => w.$.fs.write(w.root + '/.git/HEAD', 'ref: refs/heads/' + branch + '\n');
+  await on('main');
+  for (const command of ['git push','git push origin','git push origin HEAD','git push -u origin @','git push origin refs/heads/main','git push origin HEAD:refs/heads/main','git add . && git commit -m x && git push']) assert.equal(await verdict(command), 'deny', command);
+  assert.equal(await verdict('git push --tags'), 'allow');
+  for (const command of ['git push origin dev','git push origin v1.0','git switch -c dev && git push -u origin HEAD','git checkout -b dev && git push']) assert.equal(await verdict(command), 'ask', command);
+  await on('dev');
+  for (const command of ['git push','git push origin HEAD']) assert.equal(await verdict(command), 'ask', command);
+  assert.equal(await verdict('git push --tags'), 'allow');
+  for (const command of ['git push --all','git push origin :','git push origin "$BRANCH"',"git push origin 'refs/heads/*'",'git checkout main || git push','git checkout - && git push','gh pr checkout 3 && git push']) assert.equal(await verdict(command), 'ask', command);
+  assert.equal(await verdict('git checkout main && git push'), 'deny');
+  await w.$.fs.write(w.root + '/.git/HEAD', 'a'.repeat(40));
+  assert.equal(await verdict('git push origin HEAD'), 'ask');
+});
+test('a push with a configuration-dependent destination needs approval', async t => {
+  const {w, ctx, run} = await custom(t, [{id:'user:main',action:'git.push',target:'main',effect:'deny'}]);
+  await w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/dev\n');
+  await w.$.fs.write(w.root+'/.git/config','[push]\n default = upstream\n[branch "dev"]\n remote = origin\n merge = refs/heads/main\n[remote "origin"]\n push = refs/heads/dev:refs/heads/main\n');
+  const questions=[];
+  w.$.ui.ask = async (question, options) => { questions.push([question,options]); return options.at(-1); };
+  for (const command of ['git push','git push origin HEAD','git push origin dev']) {
+    assert.match(await run(command) ?? '', /approval declined/,command);
+    const [question, options]=questions.pop();
+    assert.match(question,/main/);
+    assert.ok(!options.includes('Allow for this session'));
+  }
+  assert.match(await run('git push origin HEAD:refs/heads/main') ?? '', /blocked by rule/);
+  assert.equal(await run('git push origin HEAD:refs/heads/dev'),null);
+  assert.deepEqual(questions,[]);
+  const fallback = {...ctx,preferences:await loadProjectSettings(w.$,ctx)};
+  assert.match((await fallbackTool({tool:'Bash',command:'git push'},fallback))?.deny ?? '', /could not be checked/);
+  assert.equal(await fallbackTool({tool:'Bash',command:'git push origin HEAD:refs/heads/dev'},fallback),null);
+});
+
+test('a search by a name no Arbiter file has does not count as deleting its data', async t => {
+  const {w, ctx} = await custom(t, [], undefined, true);
+  await saveProjectSettings(w.$, ctx, {});
+  let question = ''; w.$.ui.ask = async (text, options) => { question = text; return options[0]; };
+  const home = ctx.configRoot, run = command => enforceTool(w.$, ctx, {tool:'Bash',command}, {}, 'req');
+  for (const command of [`find ${home} -name .DS_Store -delete`,`find ${home} -name '*.pyc' -delete`]) assert.equal((await run(command))?.deny, undefined, command);
+  for (const command of [`find ${home} -name '*.json' -delete`,`find ${home} -name '*' -delete`,`find ${home} -name '*.js*' -delete`,`find ${home} -name '*.pyc' -o -name '*.json' -delete`,`find ${home} -type f -delete`,`find ${ctx.archiveRoot} -name .DS_Store -delete`]) assert.match((await run(command))?.deny ?? '', /blocked by rule/, command);
+});
+test('a long approval question says how much it leaves out and shows what lies outside the project first', async t => {
+  const {w, ctx} = await custom(t, []);
+  await saveProjectSettings(w.$, ctx, {});
+  let question = ''; w.$.ui.ask = async (text, options) => { question = text; return options[0]; };
+  const many = Array.from({length: 40}, (_, i) => 'a-rather-long-folder-name-' + i).join(' ');
+  await enforceTool(w.$, ctx, {tool:'Bash',command:`rm -rf ${many} /srv/Documents`}, {}, 'req');
+  assert.match(question, /wants to: [^;]*\/srv\/Documents/);
+  assert.match(question, /\+\d+ more/);
+});
+
+test('a push is judged by the branch the commands before it leave checked out', async t => {
+  const {w, ctx} = await custom(t, [{id:'user:main',action:'git.push',target:'main',effect:'deny'}], ['src/a.js'], true);
+  for (const branch of ['main','dev']) await w.$.fs.write(w.root + '/.git/refs/heads/' + branch, 'a'.repeat(40));
+  await w.$.fs.write(w.root + '/.git/HEAD', 'ref: refs/heads/main\n');
+  await w.$.fs.write(w.root + '/other/.git/HEAD', 'ref: refs/heads/topic\n');
+  let asked = 0; w.$.ui.ask = async (_, options) => { asked++; return options[0]; };
+  const verdict = async command => { const before = asked, r = await enforceTool(w.$, ctx, {tool:'Bash',command}, {}, 'req'); return r?.deny ? 'deny' : asked > before ? 'ask' : 'allow'; };
+  for (const [command, expected] of [
+    ['git -C other checkout -b x && git push','deny'],['git -C other push','ask'],['cd src && git push','deny'],['git checkout -b x && cd src && git push','ask'],
+    ['git checkout -b x || git push','ask'],['git checkout -b x || git checkout x; git push','ask'],
+    ['git checkout dev && git push','ask'],['git checkout src/a.js && git push','deny'],['git switch dev && git push','ask'],
+    ['git push origin $(git branch --show-current)','deny'],['git push origin "$(git rev-parse --abbrev-ref HEAD)"','deny'],['git push origin $(cat name)','ask'],
+    ['git push origin tag "v$V"','allow'],['git push origin "refs/tags/$V"','ask'],['git rebase origin/main && git push','deny'],['git rebase main dev && git push','ask'],
+  ]) assert.equal(await verdict(command), expected, command);
+});
+test('what a placeholder stands beside is judged as it is written, whatever xargs reads', async t => {
+  await denied(t, 'secrets/**', [['ls src | xargs -I{} touch secrets/{}','deny'],['ls src | xargs -I{} cp src/{} secrets/{}','deny'],['cat l | xargs -I{} rm -rf secrets/{}','deny'],['ls secrets | xargs -I% rm secrets/%','deny'],
+    ['ls src | xargs -I{} touch dist/{}','allow'],['ls src | xargs -I{} rm dist/{}','allow'],['ls | xargs touch','ask'],['ls src | xargs -I{} cp src/{} dist/{}','allow'],['find src -type f -exec cp {} dist/{} \\;','allow']], ['secrets/key','src/a.js','dist/x']);
+  const {w, ctx} = await custom(t, [], undefined, true);
+  await saveProjectSettings(w.$, ctx, {});
+  w.$.ui.ask = async (_, options) => options[0];
+  for (const command of ['ls $ARB | xargs -I{} rm -rf $ARB/{}','cat l | xargs -I{} rm -rf $ARB/{}','cd $ARB && ls | xargs -I{} rm -rf {}','cd $ARB && ls | xargs rm -rf','cat l | xargs -I{} sh -c "rm -rf $ARB/{}"'])
+    assert.match((await enforceTool(w.$, ctx, {tool:'Bash',command:command.replaceAll('$ARB', ctx.archiveRoot)}, {}, 'req'))?.deny ?? '', /blocked by rule/, command);
+});
+test('a rule for some files of the folder a placeholder stands beside still leads to a question', async t => {
+  await denied(t, 'dist/*.pem', [['ls src | xargs -I{} touch dist/{}','ask'],['find src -type f -exec cp {} dist/{} \\;','ask'],['ls src | xargs -I{} touch src/{}','allow']], ['dist/k.pem','src/a.js']);
+});
+test('one file put into a folder brings no other file with it; a folder may', async t => {
+  await denied(t, '**/.env', [['mv src/a.js dist/','allow'],['cp -a src/a.js dist/','allow'],['rsync -av src/a.js dist/','allow'],['ln -s ../src/a.js dist/','allow'],['scp h:/x/a.js src/','allow'],['tar -xzf a.tgz src/a.js','allow'],['unzip a.zip a.js -d dist','allow'],
+    ['mv src dist/','deny'],['mv lib dist/','ask'],['cp -a src dist/','ask'],['rsync -av h:/x/src dist/','ask'],['scp -r h:/x/src dist/','ask'],['tar -xzf a.tgz','ask'],['tar -xzf a.tgz src','ask'],['tar -xzf a.tgz config/.env','ask'],['tar -xzf a.tgz config/x.env.js','allow'],['cp src/.env dist/','deny']], ['src/a.js','src/.env','lib/b.js','dist/x']);
+  const {w, ctx} = await custom(t, [{id:'user:r',action:'file.write',target:'**/.env',effect:'deny'}], ['src/a.js','dist/x'], true);
+  let question = ''; w.$.ui.ask = async (text, options) => { question = text; return options[0]; };
+  await enforceTool(w.$, ctx, {tool:'Bash',command:'cp -a src dist/'}, {}, 'req');
+  assert.match(question, /may bring/);assert.doesNotMatch(question, /delete files/);
+});
+test('a command rule reads the commands of a call, not its comments or the text it hands on', async t => {
+  const {run} = await custom(t, [{id:'user:r',action:'bash.command',target:'*git push --force*',effect:'deny'}], undefined, true);
+  for (const command of ['cat > n.md <<EOF\ngit push --force\nEOF','ls # git push --force',"git commit -F - <<'EOF'\nnot git push --force\nEOF"]) assert.doesNotMatch(await run(command) ?? '', /user:r/, command);
+  for (const command of ['git push --force','ls && git push --force # now','bash <<EOF\ngit push --force\nEOF']) assert.match(await run(command) ?? '', /user:r/, command);
+});
+test('git paths counted from the top of the repository reach a rule', async t => {
+  const {w, ctx} = await custom(t, [{id:'user:r',action:'file.write',target:'docs/**',effect:'deny'}], ['docs/r.md','src/a.js'], true);
+  await w.$.fs.write(w.root + '/.git/HEAD', 'ref: refs/heads/main\n');
+  let asked = 0; w.$.ui.ask = async (_, options) => { asked++; return options[0]; };
+  for (const [command, expected] of [["git rm ':/docs/r.md'",'deny'],["git rm ':(top)docs/r.md'",'deny'],["cd src && git rm ':/docs/r.md'",'deny'],["git rm ':(top,glob)docs/*.md'",'ask'],["git rm ':!src'",'ask'],["git rm ':/src/a.js'",'allow']]) {
+    const before = asked, result = await enforceTool(w.$, ctx, {tool:'Bash',command}, {}, 'req');
+    assert.equal(result?.deny ? 'deny' : asked > before ? 'ask' : 'allow', expected, command);
+  }
+});
+test('a wildcard at any depth asks only about files its last part can name', async t => {
+  await denied(t, 'secrets/**', [['sed -i s/a/b/ **/*.js','allow'],['rm -f **/*.log','allow'],['rm -f **/ke*','ask'],['rm -rf **/deep','ask'],['touch **/key','ask']], ['secrets/key','secrets/deep/x','src/a.js']);
+});
+test('xargs behind a list of project files needs no question, and a list from elsewhere does', async t => {
+  await denied(t, 'none/**', [['grep -l foo src/*.js | xargs sed -i s/a/b/','allow'],['git grep -lz foo | xargs -0 sed -i s/a/b/','allow'],['fd -e js | xargs sed -i s/a/b/','allow'],['git show --name-only --format= HEAD | xargs touch','allow'],['git checkout-index -f -a --prefix=out/','allow']]);
+  const {w, ctx} = await custom(t, [], undefined, true);
+  await saveProjectSettings(w.$, ctx, {});
+  let count = 0; w.$.ui.ask = async (_, options) => { count++; return options[0]; };
+  const asked = () => count, run = command => enforceTool(w.$, ctx, {tool:'Bash',command}, {}, 'req');
+  for (const command of ['find -s /srv -type f | xargs rm','find -E /srv -type f | xargs rm','find -D tree /srv -type f | xargs rm','find -O3 /srv -type f | xargs rm','ls | xargs -0a l rm','ls | xargs -ra l rm','grep -l foo /srv/*.js | xargs sed -i s/a/b/','fd foo /srv | xargs rm','git show --name-only HEAD | xargs touch']) {
+    const before = asked(); await run(command); assert.ok(asked() > before, command);
+  }
+});
+test('a long folder rule that was saved is still read', async t => {
+  const {w, ctx} = await custom(t, []);
+  const target = 'a'.repeat(511) + '/';
+  await saveProjectSettings(w.$, ctx, {rules:[{id:'user:r',action:'file.write',target,effect:'deny'}]});
+  assert.equal((await loadProjectSettings(w.$, ctx)).rules[0].target, target + '**');
+});
+
+test('a wildcard folder that names too many is asked about, and files it names cost no look each',async t=>{
+ const {w,run,asked}=await custom(t,[{id:'user:x',action:'file.write',target:'packages/**/key',effect:'deny'}],['packages/p0/a.txt']),list=w.$.fs.list;let lists=0;
+ w.$.fs.list=async path=>{if(path.endsWith('/packages')){lists+=1;return Array.from({length:6000},(_,i)=>({name:'p'+i,kind:'dir',isLink:false}));}lists+=1;return list(path);};
+ assert.equal(await run('rm packages/*/key'),null);assert.equal(asked(),1);assert.ok(lists<20,lists+' folders read');
+ const files=Array.from({length:8},(_,p)=>Array.from({length:40},(_,n)=>`packages/p${p}/f${n}.ts`)).flat(),many=await custom(t,[{id:'user:s',action:'file.write',target:'secrets/**',effect:'deny'}],files);
+ let calls=0;for(const key of ['stat','list','exists']){const real=many.w.$.fs[key];many.w.$.fs[key]=(...args)=>{calls+=1;return real(...args);};}
+ assert.equal(await many.run('rm -f packages/*/*.ts'),null);assert.equal(many.asked(),0);assert.ok(calls<60,calls+' looks at the disk for 320 files');
 });

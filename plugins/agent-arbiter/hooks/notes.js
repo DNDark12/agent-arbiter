@@ -35,7 +35,7 @@ export function redrawActivity($) {
 // Bash may return a job ID before its process ends. Keep completion IDs too: a quick
 // job can notify the session before the tool hook receives its result.
 const background = new Map();
-const taskId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+export const taskId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
 
 function recordBackground($, sessionId, id, running) {
   const key = JSON.stringify([sessionId, id]), prior = background.get(key);
@@ -56,8 +56,8 @@ export function startBackgroundCommand($, sessionId, id) {
 export function endedTask(text) {
   if (typeof text !== 'string') return null;
   const id = /^<task-notification>\s*<task-id>([a-zA-Z0-9_-]{1,128})<\/task-id>/.exec(text)?.[1];
-  const status = /^<status>(completed|failed|stopped)<\/status>\s*$/m.exec(text)?.[1];
-  return id && status ? { task: id, status } : null;
+  const status = /^<status>(completed|failed|stopped|killed)<\/status>\s*$/m.exec(text)?.[1];
+  return id && status ? { task: id, status: status === 'killed' ? 'stopped' : status } : null;
 }
 // The task a call left running, be it a command, an agent or a workflow: its result comes later.
 export function startedTask(result) {
@@ -65,9 +65,8 @@ export function startedTask(result) {
   return taskId(id) ? id : null;
 }
 
-export function endBackgroundCommand($, sessionId, text) {
-  const ended = endedTask(text);
-  if (ended) recordBackground($, sessionId, ended.task, false);
+export function endBackgroundCommand($, sessionId, id) {
+  if (taskId(id)) recordBackground($, sessionId, id, false);
 }
 
 export function backgroundCommandCount(ctx) {

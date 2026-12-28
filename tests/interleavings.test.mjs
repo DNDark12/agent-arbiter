@@ -238,9 +238,9 @@ test('what a session noted before another one deleted the data is not used after
   const { purgeData: purgeElsewhere } = await (await anotherSession(t))('panel-actions.js'), w = await session();
   for (const name of ['session.start', 'agent.spawn', 'tool.call']) await w.run(name);
   await quietDisk(w.disk); assert.equal((await purgeElsewhere(w.$, w.ctx)).deleted, true);
-  // The agent goes on, and its turn ends after the deletion: what it did since is new, the rest is gone.
+  // The agent goes on, and its turn ends after the deletion: what it did since is new, the turn itself is not.
   HOOKS['tool.call'].tool_use_id = 'call-2'; await w.run('tool.call'); await w.run('turn.complete'); await quietDisk(w.disk);
-  assert.deepEqual((await recorded(w)).map(event => event.kind).sort(), ['progress.check', 'tool.request', 'tool.result', 'turn.complete']); assert.equal(w.asked.size, 0);
+  assert.deepEqual((await recorded(w)).map(event => event.kind).sort(), ['progress.check', 'tool.request', 'tool.result']); assert.equal(w.asked.size, 0);
   HOOKS['tool.call'].tool_use_id = 'call-1';
 });
 

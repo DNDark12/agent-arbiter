@@ -2,7 +2,7 @@ import { test, expect } from 'claude-code/testing'
 import { world } from './testing/world'
 import { digest } from './hooks/ledger.js'
 const pref=async()=>'/fixture-home/.claude/plugins/data/agent-arbiter/v1/projects/'+await digest('/fixture')+'/preferences.json'
-const mount=($:any,surface:string)=>$.ui.mount({plugin:'agent-arbiter',surface,component:'Pane',requestId:'arbiter-rules',props:{title:'Agent Arbiter',isFocused:true,bodyColumns:64,placement:'inline'}})
+const mount=($:any,surface:string,bodyColumns=64)=>$.ui.mount({plugin:'agent-arbiter',surface,component:'Pane',requestId:'arbiter-rules',props:{title:'Agent Arbiter',isFocused:true,bodyColumns,placement:'inline'}})
 
 for(const surface of ['terminal','desktop'] as const){
  test(`compact pane offers builtin switches and custom CRUD on ${surface}`,async($,on)=>{
@@ -15,8 +15,9 @@ for(const surface of ['terminal','desktop'] as const){
    expect(icons.map(({props})=>[props.width,props.height])).toEqual(Array(5).fill([14,14]))
    expect((await ui.find({key:'tab-rules'}))?.props).toMatchObject({label:'Safety rules',variant:'primary'})
   }else{
-   expect((await ui.find({key:'tab-rules'}))?.text).toContain('⚖')
-   expect((await ui.find({key:'tab-rules'}))?.props.label).toContain('⚖')
+   // A narrow terminal keeps the menu on one row by its names alone; a wide one also shows each tab's key.
+   expect((await ui.find({key:'tab-rules'}))?.props).toMatchObject({label:'Safety rules',variant:'primary'})
+   expect((await ui.find({key:'tab-inbox'}))?.props.hotkey).toBeUndefined()
   }
   expect((await ui.find({key:'refresh-rules'}))?.text).toBe('↻')
   expect((await ui.find({key:'refresh-rules'}))?.props.label).toBe('↻')
@@ -81,4 +82,31 @@ test('the Rules tab lists trusted folders and removing one makes the gate ask ag
  expect(JSON.parse(w.files.get(path)!).trustedFolders).toBeUndefined()
  expect(await ui.find({key:'untrust:/work/notes'})).toBeUndefined()
  await ui.unmount()
+})
+
+test('a command answered to an editor keeps its line breaks in markdown, and a terminal gets plain text',async($,on)=>{
+  world(on)
+  let surfaces:string[]=[]
+  on('session.surfaces' as any,()=>({value:surfaces}))
+  const editor=(await $.command.run({command:'arbiter',args:'help commands'})).text
+  expect(editor).toContain('- `/arbiter rules`')
+  expect((await $.command.run({command:'arbiter',args:'status'})).text).toMatch(/ {2}\n/)
+  surfaces=['terminal']
+  expect((await $.command.run({command:'arbiter',args:'status'})).text).not.toMatch(/ {2}\n/)
+})
+
+test('a wide terminal pane shows the key of each tab, and VS Code draws every tab',async($,on)=>{
+  world(on);on('ui.open',()=>({value:{isPlaced:true}}))
+  await $.command.run({command:'arbiter',args:'rules'})
+  const wide=await mount($,'terminal',80)
+  expect((await wide.findAll({type:'Button'})).filter(({props})=>/^[1-5]$/.test(String(props.hotkey))).map(({props})=>props.hotkey+' '+props.label))
+    .toEqual(['1 Inbox','2 Agents','3 Violations','4 Safety rules','5 Settings'])
+  await wide.unmount()
+  const code=await mount($,'vscode',64)
+  for(const tab of ['agents','violations','rules','settings','inbox'].map(name=>name==='agents'?'citizens':name)){
+    await code.press({key:'tab-'+tab})
+    expect((await code.find({key:'tab-'+tab}))?.props.variant).toBe('primary')
+    expect(await code.find({type:'Text',text:/Operation failed|unavailable/i})).toBeUndefined()
+  }
+  await code.unmount()
 })

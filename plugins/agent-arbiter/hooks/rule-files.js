@@ -13,6 +13,10 @@ const scopePath = (ctx, scope) => scope === 'global'
   ? `${ctx.archiveRoot}/global-rules.json` : `${ctx.archiveRoot}/projects/${ctx.projectId}/rules.json`;
 const repoFile = ctx => `${ctx.projectRoot}/${RULE_FILE}`;
 const memoryIndex = ctx => `${ctx.archiveRoot}/rule-memory.json`;
+// Claude opened in its own settings folder: the file there is the Global one, so the project has none.
+async function inspectRepo($, ctx) {
+  return repoFile(ctx) === globalFile(ctx) ? { path: repoFile(ctx), text: '', version: 0, exists: false } : inspectFile($, repoFile(ctx));
+}
 const globalFile = ctx => `${ctx.configRoot}/${RULE_FILE}`;
 // references tells a new catalog from one that version 1.7.13 or earlier saved without it.
 const emptyCatalog = () => ({ rules: [], references: {} });
@@ -245,12 +249,20 @@ async function resolveMemory($, ctx) {
 
 export async function ruleLocations($, ctx) {
   const memory = await declaredMemory($, ctx);
-  return { memory, repo: await $.fs.exists(repoFile(ctx)), global: globalFile(ctx) };
+  return { memory, repo: repoFile(ctx) !== globalFile(ctx) && await $.fs.exists(repoFile(ctx)), global: globalFile(ctx) };
 }
 
-export function safeRuleText(value, scope) {
-  if (typeof value !== 'string' || value.trim() !== value || value.length < 12 || size(value) > 320 ||
-      /[\x00-\x1f\x7f\u2028\u2029<>@\x60]/.test(value) || redact(value) !== value ||
+// Code in a rule, such as Promise<void> or @types/node, stands in backticks: there it is no tag, and Claude
+// imports no file for the @. Backticks that do not pair up are left out.
+function quoteCode(value) {
+  const parts = ((value.match(/`/g) ?? []).length % 2 || /``/.test(value) ? value.replaceAll('`', '') : value).split('`');
+  return parts.map((part, index) => index % 2 ? '`' + part + '`' : part.replace(/[\w.$]+<(?:[^<>`]|<(?:[^<>`]|<[^<>`]*>)*>)*>[\w[\]?]*|(?<=^|[\s("'])(?!\()[^\s"'`]*(?:@|<\S)[^\s"'`]*?(?=[.,;:)]*(?:[\s"']|$))/g, '`$&`')).join('');
+}
+// The text a rule gets in a file, or '' when it cannot stand there.
+export function safeRuleText(given, scope) {
+  if (typeof given !== 'string' || given.trim() !== given) return '';
+  const value = quoteCode(given);
+  if (value.length < 12 || size(value) > 320 || /[\x00-\x1f\x7f\u2028\u2029]|<!--|-->|<\/?(?:system|antml|function|assistant|human|user)\b/i.test(value) || redact(value) !== value ||
       /^[#>*!]|\]\(|\[REDACTED/i.test(value)) return '';
   // Global guidance must be generic. The reviewer still sees and approves the text.
   if (scope === 'global' && /[/\\]|\b(?:https?|localhost)\b|\b[A-Fa-f0-9]{12,}\b|\w+\.(?:js|ts|php|md|json|yml|yaml)\b/i.test(value)) return '';
@@ -264,7 +276,7 @@ const sameText = (a, b) => a.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' 
 const plainLine = rule => '- ' + rule.text;
 const ruleLine = rule => plainLine(rule) + (rule.marked ? ` <!-- arbiter:${rule.id} -->` : '');
 const MARKER = / <!-- arbiter:[a-z0-9-]+ -->(?=\r?$)/gm;
-const withoutMarker = text => text.replace(MARKER, '');
+export const withoutMarker = text => text.replace(MARKER, '');
 const carriesMarker = line => withoutMarker(line) !== line;
 // The lines that stand for a rule. The person approved the words of one that was not added
 // automatically, so these count without the marker too.
@@ -478,7 +490,7 @@ async function prepareScope($, ctx, scope, additions, catalog) {
     updates = [local, index];
     // Only manual approval can update the repository, even if a copy appears during preparation.
     if (additions.every(rule => !rule.auto)) {
-      const repo = await inspectFile($, repoFile(ctx));
+      const repo = await inspectRepo($, ctx);
       if (repo.exists) updates.push(prepare(repo, publish(repo.text)));
     }
   }
@@ -560,7 +572,8 @@ export async function exportRulesPreview($, ctx) {
   const [catalog, memory] = await Promise.all([getCatalog($, ctx, 'project'), declaredMemory($, ctx)]);
   if (!memory || !catalog.rules.length) throw new Error('Save a project rule before exporting.');
   const [source, repo, entry] = await Promise.all([inspectFile($, `${memory}/${RULE_FILE}`),
-    inspectFile($, repoFile(ctx)), projectInstructionFile($, ctx)]);
+    inspectRepo($, ctx), projectInstructionFile($, ctx)]);
+  if (repo.path === globalFile(ctx)) throw new Error('This folder holds the Global rules. Export from a project folder.');
   if (!source.exists || !source.text.trim()) throw new Error('The project memory rule file is empty.');
   return { source, repo, entry: entry.target, instruction: await inspectFile($, entry.target) };
 }
@@ -630,7 +643,7 @@ export function removeAutoRule($, ctx, id) {
   return withRuleLock($, ctx, async ctx => {
     const catalog = await getCatalog($, ctx, 'project'), rule = catalog.rules.find(item => item.id === id && item.auto);
     if (!rule) return false;
-    const files = [await inspectFile($, repoFile(ctx)), ...await memoryRuleFile($, ctx)];
+    const files = [await inspectRepo($, ctx), ...await memoryRuleFile($, ctx)];
     await takeBackRule($, ctx, catalog, rule, files, true);
     return true;
   });
@@ -775,11 +788,12 @@ export async function purgeManagedRuleFiles($, ctx, all) {
       if (!firstRead.has(filePath)) firstRead.set(filePath, [...standing]);
       const lines = firstRead.get(filePath), taken = written.filter(line => carriesMarker(line) || ours(line)), left = loose.filter(line => !taken.includes(line));
       const next = await takeOut(file, taken, catalog);
-      if (left.length) unsureRules.push(filePath);
       // None of the lines that carry a marker is there: the file was replaced, or the person took them out.
       const expected = earlier ? [] : withMark(catalog);
       const gone = expected.length > 0 && !expected.some(rule => bearsMark(rule, lines));
       if (gone || strayedOf(catalog).some(item => !cameBack(catalog, lines)(item))) movedRules.push(filePath);
+      // A copy in a code block, a comment or a quote, or an indented one, is left as it is, and told.
+      if (left.length || !gone && marked.some(line => next.includes(line))) unsureRules.push(filePath);
       // Only what this purge read is noted: another session may have saved a rule since.
       if (written.length) await note(projectId, global ? 'global' : 'project', now => ({ ...now,
         writing: writingOf(now).filter(line => !written.includes(line)),
@@ -975,12 +989,12 @@ export async function purgeManagedRuleFiles($, ctx, all) {
 
 async function ruleDocuments($, ctx, readGlobal = true) {
   const warnings = [];
-  async function readRuleFile(path) {
-    const file = await inspectFile($, path);
+  async function readRuleFile(path, read = inspectFile($, path)) {
+    const file = await read;
     return { ...file, lines: markdownLines(file.text) };
   }
   let project, global;
-  try { project = await readRuleFile(repoFile(ctx)); }
+  try { project = await readRuleFile(repoFile(ctx), inspectRepo($, ctx)); }
   catch { warnings.push('Repository ARBITER.md could not be read. Using project memory if available.'); }
   if (!project?.exists) {
     try {
@@ -1063,6 +1077,23 @@ export function reportRuleWarnings($, { warnings, unapproved, held }) {
 
 // catalogs and withheld: what rulesToSupply (rule-batches.js) read, and the project rules in it
 // that no agent gets. Both come from one reading, so no rule appears that was not checked.
+function withinBudget(lines) {
+  const chosen = new Set();
+  let bytes = 0;
+  for (const text of lines.map(withoutMarker).reverse()) {
+    const cost = size(text) + 1;
+    if (chosen.has(text) || bytes + cost > CONTEXT_LIMIT) continue;
+    bytes += cost;
+    chosen.add(text);
+  }
+  return chosen;
+}
+// How many of these rules an agent they all concern is not sent, as they do not fit together.
+export function rulesLeftOut(rules) {
+  const lines = [...new Set(rules.map(plainLine))];
+  return lines.length - withinBudget(lines).size;
+}
+
 export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false, { catalogs, withheld = new Set() } = {}) {
   const { project, global, unreadable } = catalogs ?? await promptCatalogs($, ctx);
   const lines = [], receipts = [];
@@ -1089,13 +1120,12 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     const managedCopy = file.text === fullDocument(project.rules);
     if (managedCopy) managedRules = kept.filter(rule => !overrides.has(rule.id))
       .map(rule => ({ line: ruleLine(rule), receipt: { id: rule.id, revision: rule.revision } }));
-    let bytes = 0;
+    // Where not all of them fit, the newest go: a rule is added at the end.
+    const chosen = withinBudget(relevant);
     for (const line of relevant) {
       const rule = managed.get(line);
       const text = withoutMarker(line);
-      const cost = size(text) + 1;
-      if (supplied.has(text) || bytes + cost > CONTEXT_LIMIT) continue;
-      bytes += cost;
+      if (supplied.has(text) || !chosen.has(text)) continue;
       supplied.add(text);
       lines.push(line);
       if (rule && managedCopy) {

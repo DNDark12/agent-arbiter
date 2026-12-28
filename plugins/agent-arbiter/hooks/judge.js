@@ -169,6 +169,14 @@ export function rememberBrief(ctx, agentId, input, identity) {
   if (!briefs.has(runKey(ctx, agentId))) briefs.set(runKey(ctx, agentId), { prompt: input.prompt, citizen: summary });
 }
 
+// An agent that is given more work is judged by that request and by what it does for it.
+export function rememberResumed(ctx, input) {
+  const key = runKey(ctx, input?.resume?.agentId), brief = briefs.get(key);
+  if (!brief || typeof input.prompt !== 'string' || !input.prompt.trim()) return;
+  briefs.set(key, { ...brief, prompt: input.prompt });
+  activity.delete(key);
+}
+
 export function rememberMainTurn(ctx, turn) {
   const key = runKey(ctx, null);
   activity.delete(key);
@@ -447,6 +455,8 @@ async function readFiles($, ctx, paths, writes) {
 // may change its files, and a resumed run adds calls to its record. A file is evidence on an
 // agent only while that agent is the last one known to have written it. Null when there is
 // nothing to judge; never throws.
+// How the host says a turn ended without an answer.
+const FAILED_TURNS = new Set(['aborted', 'refusal', 'error']);
 export async function takeEvidence($, ctx, turn) {
   try {
     const agentId = turn?.agentId ?? null;
@@ -459,8 +469,8 @@ export async function takeEvidence($, ctx, turn) {
       activity.delete(key);
     }
     const main = agentId === null;
-    // An ended main turn that did not answer (cancelled, failed) has nothing to judge.
-    if (!brief?.prompt.trim() || turn.isAborted || (main && turn.reason && turn.reason !== 'answer') ||
+    // A turn that did not answer (cancelled, refused, failed) has nothing to judge.
+    if (!brief?.prompt.trim() || turn.isAborted || (main ? turn.reason && turn.reason !== 'answer' : FAILED_TURNS.has(turn.reason)) ||
         typeof turn.answer !== 'string' || !turn.answer.trim()) return null;
     const evidenceTools = main ? MAIN_EVIDENCE_TOOLS : WORK_TOOLS;
     if (!list.some(entry => evidenceTools.has(entry.tool) && entry.status === 'completed')) return null;

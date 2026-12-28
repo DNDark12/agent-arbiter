@@ -130,7 +130,8 @@ export function bandDetailModel(snapshot, kind, now = Date.now()) {
 export function bandDetail(h, kind, model, room, actions) {
   const button = (key, label, onPress, color) => h.Button({ key, label, plain: true, ...(color ? { color } : { dimColor: true }), onPress });
   const settledRow = model.settled.length || model.figure ? 1 : 0;
-  const fit = Math.max(0, room - settledRow), shown = model.waiting.slice(0, fit), hidden = model.waiting.length - shown.length;
+  // The button for what is left takes a row of its own where no other row has a place for it.
+  const fit = Math.max(0, room - settledRow - (!settledRow && model.waiting.length > room ? 1 : 0)), shown = model.waiting.slice(0, fit), hidden = model.waiting.length - shown.length;
   const more = hidden > 0 ? button('band-more', t('band.moreWaiting', { count: hidden }), actions.more) : null;
   const rows = shown.map(item => {
     const busy = actions.busy.has(item.ref);

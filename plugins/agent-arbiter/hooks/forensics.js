@@ -110,6 +110,21 @@ export async function namesCommit($,folder,name){
     return remotes.size===1;
   }catch{return true;}
 }
+// The branch checked out in the repository a folder lies in; null when that cannot be read, or there is none.
+// The top folder of the repository this folder is in; null when there is none.
+export async function repositoryRoot($,folder){
+  let root=folder;
+  while(!await $.fs.exists(root+'/.git')){if(!root)return null;root=root.slice(0,root.lastIndexOf('/'));}
+  return root;
+}
+export async function currentBranch($,folder){
+  try{
+    const root=await repositoryRoot($,folder);
+    if(root===null)return null;
+    const directory=await gitDirectory($,root);
+    return directory && /^ref: refs\/heads\/(\S+)\s*$/.exec(await $.fs.read(directory+'/HEAD'))?.[1] || null;
+  }catch{return null;}
+}
 async function isRefFile($,path){
   try{if(!await $.fs.exists(path))return false;}
   catch(error){

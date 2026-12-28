@@ -1,6 +1,6 @@
 // Scorecards combine recorded activity, rule violations, and advisory reviews.
 import { t } from './i18n.js';
-import { citizenSummary, reduceDiscipline } from './discipline.js';
+import { citizenSummary, reduceDiscipline, lineage } from './discipline.js';
 import { mainCitizen, unboundCitizen } from './citizens.js';
 import { roleOf } from './roles.js';
 import { readProject } from './events.js';
@@ -54,7 +54,8 @@ function finishRow({ groups, ...row }) {
 // repeating a rule wait while a damaged record may have withdrawn the finding behind them.
 export function reduceScores(events, projectId, discipline, overrides = {}, reviews = [], losses = []) {
   const rows = new Map(), runs = new Map(), mainTurns = new Map(), requests = new Map(), sessionMain = new Map();
-  const rowFor = summary => {
+  const rowFor = given => {
+    const summary = lineage(given);
     const kind = summary.kind === 'main' ? 'main' : 'subagent';
     const key = `${kind}\u0000${summary.definition}\u0000${summary.model ?? ''}`;
     if (!rows.has(key)) rows.set(key, { kind, name: summary.name, model: summary.model, role: roleOf(summary.name, overrides),

@@ -347,7 +347,9 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
   const agents = [...spawns].map(([agentId, { first, latest }]) => {
     const own = byAgent.get(agentId) ?? [], request = requests.get(first.data.spawnAttemptId);
     const lastStart = requests.get(latest.data.spawnAttemptId)?.occurredAt ?? latest.occurredAt;
-    const end = own.findLast(event => event.kind === 'turn.complete' && event.occurredAt >= lastStart);
+    const last = own.findLast(event => event.kind === 'turn.complete' && event.occurredAt >= lastStart);
+    // An agent of a team goes on in another turn when it gets a message: one that works again is not done.
+    const end = last && own.some(event => event.kind === 'tool.request' && event.occurredAt > last.occurredAt) ? null : last;
     const calls = own.filter(event => event.kind === 'tool.request');
     const name = first.data.citizen?.name ?? request?.data.agentType ?? 'agent';
     const violations = (discipline?.violations ?? []).filter(record => record.sessionId === sessionId && record.agentId === agentId);
@@ -420,10 +422,14 @@ export function agentTreeRows(agents, periods = []) {
 
 // The project's sessions, newest first, with how many agents each sent.
 export function recentSessions(events, projectId, limit = 20) {
+  // What Arbiter or the person settles about a session later is no activity in it.
+  const later = kind => /^(?:rule|judge|discipline\.released|lessons)(?:\.|$)/.test(kind);
   const sessions = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.projectId !== projectId || typeof event.sessionId !== 'string') continue;
-    const entry = sessions.get(event.sessionId) ?? { sessionId: event.sessionId, startedAt: event.occurredAt, endedAt: event.occurredAt, agentIds: new Set(), calls: 0 };
+    const entry = sessions.get(event.sessionId) ?? { sessionId: event.sessionId, startedAt: event.occurredAt, endedAt: event.occurredAt, agentIds: new Set(), calls: 0, settled: true };
+    if (later(event.kind) && !entry.settled) continue;
+    if (!later(event.kind) && entry.settled) Object.assign(entry, { settled: false, startedAt: event.occurredAt, endedAt: event.occurredAt });
     entry.startedAt = Math.min(entry.startedAt, event.occurredAt);
     entry.endedAt = Math.max(entry.endedAt, event.occurredAt);
     if (event.kind === 'spawn.result' && event.data?.status === 'started' && typeof event.data.childAgentId === 'string') entry.agentIds.add(event.data.childAgentId);
@@ -431,7 +437,7 @@ export function recentSessions(events, projectId, limit = 20) {
     sessions.set(event.sessionId, entry);
   }
   return [...sessions.values()].sort((left, right) => right.endedAt - left.endedAt).slice(0, limit)
-    .map(({ agentIds, ...session }) => ({ ...session, agents: agentIds.size }));
+    .map(({ agentIds, settled: _, ...session }) => ({ ...session, agents: agentIds.size }));
 }
 
 const SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;

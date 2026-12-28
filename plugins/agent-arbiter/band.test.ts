@@ -218,3 +218,26 @@ test('the time beside a working agent counts in the band without a hook running'
   expect(opened).toEqual(['arbiter-rules'])
   await band.unmount()
 })
+
+test('VS Code and the terminal open the agents under the band by a press', async ($, on) => {
+  world(on)
+  on('agent.spawn', () => ({ agentId: 'code-child', model: 'sonnet' }))
+  await $.agent.spawn({ tool_use_id: 'code-spawn', prompt: 'Read the fixture.', description: 'Read the fixture.',
+    subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false })
+  for (const surface of ['vscode', 'terminal'] as const) {
+    await (await $.ui.mount({ ...BAND, surface })).unmount()
+    for (let n = 0; n < 20; n++) await new Promise(resolve => setTimeout(resolve, 2))
+    const band = await $.ui.mount({ ...BAND, surface })
+    expect(await band.find({ key: 'strip:code-child' })).toBeUndefined()
+    await band.press({ key: 'band-toggle-agents' })
+    expect(await band.find({ key: 'strip:code-child' })).toBeDefined()
+    await band.press({ key: 'band-toggle-agents' })
+    await band.unmount()
+  }
+  // Holding the keyboard, the terminal's actions answer to their letters.
+  const held = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, isFocused: true } })
+  expect((await held.find({ key: 'band-hide' }))?.props).toMatchObject({ label: 'Hide', hotkey: 'h' })
+  await held.press({ key: 'band-hide' })
+  expect(await held.find({ key: 'band-hide' })).toBeUndefined()
+  await held.unmount()
+})

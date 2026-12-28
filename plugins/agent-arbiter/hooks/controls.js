@@ -1,5 +1,5 @@
-import {t} from './i18n.js';
-import {INVALID_PREFERENCES,gateSettings,loadProjectSettings,updateProjectSettings} from './project-rules.js';
+import {ruleLabel,t} from './i18n.js';
+import {INVALID_PREFERENCES,gateSettings,listRules,loadProjectSettings,updateProjectSettings} from './project-rules.js';
 import {openRulesPane} from './rules-pane.js';
 import { profileRuntime, bootstrapRuntime, probeRuntime, runtimeReady, hardLawBackup, inspectRuntime } from './runtime.js';
 import { handleCaseCommand } from './court.js';
@@ -14,13 +14,15 @@ import {changeProjectMode,purgeData} from './panel-actions.js';
 import {modes,enforcedSessions,courtDisabled,setEmergencyOff,emergencyStopped} from './control-state.js';
 export {setMasterEnabled,courtDisabled,enforcementArmed} from './control-state.js';
 import { refreshStatus } from './status.js';
+import { waitingLines } from './band.js';
 import { reduceScores, scoreTable } from './scoring.js';
-import { projectLessons, lessonEffects, lessonTable, shareLessons, unshareLessons, openLibrary, experimentResults, LIBRARY_REFUSED } from './lessons.js';
+import { projectLessons, lessonEffects, lessonTable, shareLessons, unshareLessons, withdrawShared, openLibrary, experimentResults, LIBRARY_REFUSED } from './lessons.js';
 import { allProjectScores } from './scoring.js';
 import { lostOrUnread } from './retention.js';
 import { ROLES, roleOf } from './roles.js';
 import { reduceReviews, judgeUsage, reviewTable, decideFinding, decideExemplar } from './judge.js';
 import { updatePlugin } from './update.js';
+import { redact } from './privacy.js';
 
 const staleSources = new Set();
 const HUMAN = new Set(['composer', 'bridge']);
@@ -30,6 +32,41 @@ const usage = () => t('cmd.usage');
 function reply(value) { return { text: typeof value === 'string' ? value : canonical(value) }; }
 function key(ctx) { return `${ctx.projectId}:${ctx.sessionId}`; }
 function trusted(e) { return HUMAN.has(e.origin?.kind); }
+// The panel in words, for a host that draws none: what waits and how the session goes, then the
+// commands that say more. Written as markdown, which an editor renders and a console still reads.
+async function textPanel($, ctx, rulesPage = null, failure = null) {
+  const mode = (await currentEnforcement($,ctx)).mode;
+  const title = 'Agent Arbiter · '+t('pane.modeLabel.'+mode);
+  if (rulesPage === null) {
+    const lines = await waitingLines($,ctx);
+    return [title,'',...(lines.some(line=>line.waiting)?[]:['- '+t('overview.calm')]),
+      ...lines.map(({text,command})=>'- '+text+(command?' · `/arbiter '+command+'`':'')),'',
+      ...['rules','status','docket','findings','citizens','help commands'].map(command=>`- \`/arbiter ${command}\` ${t('cmd.editor.'+command)}`),'',
+      failure?t('pane.failed',{error:failure.message ?? String(failure)}):t('cmd.editorOverview')].join('\n');
+  }
+  const size = 12;
+  const rules = listRules(ctx.preferences);
+  const rows = [...rules.filter(rule=>rule.source==='user'),...rules.filter(rule=>rule.source==='builtin')];
+  const pages = Math.max(1,Math.ceil(rows.length/size)), page = Math.min(rulesPage,pages);
+  const items = rows.slice((page-1)*size,page*size).map(rule=>{
+    const effect = rule.enabled ? t('effect.'+rule.effect) : t('cmd.off');
+    const label = redact(ruleLabel(rule));
+    return `- ${effect} · \`${rule.id}\` · ${rule.source==='user'?'`'+label+'`':label}`;
+  });
+  return [title,t('cmd.editorRules',{page,pages}),'',...items,
+    ...(page<pages?['',t('cmd.editorRulesNext',{page:page+1})]:[])].join('\n');
+}
+// Markdown joins lines that follow each other, and reads <id> as a tag. Where no pane can be drawn
+// the reader is an editor, so each such line ends in a hard break and usage lists its commands as code.
+export function asMarkdown(text) {
+  const lines = text.split('\n');
+  return lines.map((line,index)=>line && lines[index+1] && !/^\s*- /.test(lines[index+1])?line+'  ':line).join('\n');
+}
+export async function editorOnly($) {
+  try { const surfaces = await $.session.surfaces(); return Array.isArray(surfaces) && !surfaces.length; }
+  catch { return false; }
+}
+const commandList = text => t('cmd.editor.help commands')+'\n\n'+text.slice(text.indexOf('/arbiter ')+9).split(' | ').map(command=>`- \`/arbiter ${command}\``).join('\n');
 function sorted(events) { return [...events].sort((a,b)=>a.occurredAt-b.occurredAt || a.id.localeCompare(b.id)); }
 function modeFrom(events, ctx) {
   const entries = sorted(events).filter(e=>e.kind==='court.mode' && e.sessionId===ctx.sessionId && HUMAN.has(e.data.source?.origin));
@@ -146,13 +183,20 @@ export async function handleCourt($, e) {
     ctx = await observationContext($,{authentication:command==='runtime' || command==='mode' && (body.startsWith('hardened') || body.startsWith('enforce '))});
     const source = {kind:'command',origin:e.origin?.kind || 'unclassified',id:crypto.randomUUID()};
     if(command==='' || command==='rules'){
-      try{const opened=await openRulesPane($,ctx,command===''?'inbox':'rules');return reply(opened.isPlaced?t('pane.opened'):t('pane.waiting',{reason:opened.reason || ''}));}
-      catch(error){return reply(t('cmd.panelUnavailable',{error:String(error?.message || error).slice(0,400)}));}
+      const page = /^text(?:\s+([1-9]\d{0,2}))?$/.exec(body);
+      if (command==='rules' && body && !page) return reply(t('cmd.editorRulesUsage'));
+      let failure = null;
+      if (!page && !await editorOnly($)) {
+        const opened = await openRulesPane($,ctx,command===''?'inbox':'rules').catch(error=>{failure=error;return null;});
+        if (opened?.isPlaced) return reply(t('pane.opened'));
+      }
+      return reply(await textPanel($,ctx,command==='rules'?Number(page?.[1] ?? 1):null,failure));
     }
     if(command==='quarantine'){
       const {paths,conflicts}=await quarantineProject($,ctx);
       return reply([t('settings.quarantined',{count:paths.length,conflicts:conflicts.length}),...new Set(paths.map(path=>path.slice(0,path.lastIndexOf('/'))))].join('\n'));
     }
+    if(command==='help' && body==='commands' && await editorOnly($))return reply(commandList(usage().split('\n')[0]));
     if(command==='help')return reply(body==='advanced'?usage().split('\n')[1]:body==='commands'?usage().split('\n')[0]:t('settings.help'));
     if(command==='purge'){
       if(!['','all'].includes(body))return reply(usage());
@@ -178,6 +222,7 @@ export async function handleCourt($, e) {
         const decision={confirm:'confirmed',dismiss:'dismissed',approve:'approved',reject:'rejected'}[verb];
         const evidenceId=command==='finding'?await decideFinding($,ctx,reviews,ref,decision,source):await decideExemplar($,ctx,reviews,ref,decision,source);
         if(!evidenceId)return reply(t(command==='finding'?'cmd.findingUsage':'cmd.exemplarUsage'));
+        if(['dismissed','rejected'].includes(decision))await withdrawShared($,ctx);
         await refreshStatus($,ctx);
         return reply(t('cmd.decided',{ref,decision}));
       }

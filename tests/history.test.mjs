@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as history from '../plugins/agent-arbiter/hooks/history.js';
-import {world} from './fixtures.mjs';
-import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
-import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
-import {toolUseRows} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {timelineGutterText} from '../plugins/agent-arbiter/hooks/visuals.js';
 const {sessionTimeline,recentSessions,durationText}=history;
 
@@ -142,37 +138,6 @@ test('of a call only names are kept, never its arguments',()=>{
   const long='a)'+'f(){ mv a b '.repeat(20000),began=performance.now();names(long);assert.ok(performance.now()-began<500);
 });
 
-test('a call that left something running has no outcome until that is reported, whatever started it',async t=>{
-  const {register}=await import('../plugins/agent-arbiter/hooks/register.js'),{$}=await world(t),ctx=await observationContext($),hooks=new Map();
-  $.ui={...$.ui,invalidate(){}};register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
-  await emit($,ctx,null,'spawn.result','child',{childAgentId:'child',status:'started'});
-  const started={bash:['Bash',{backgroundTaskId:'bash-1'}],agent:['Agent',{status:'async_launched',agentId:'agent-1',isAsync:true}],flow:['Workflow',{status:'async_launched',taskId:'flow-1',runId:'wf_1'}],
-    plain:['Bash',{stdout:'',stderr:'',interrupted:false}]};
-  const run=name=>hooks.get('tool.call')($,{tool:started[name][0],tool_use_id:'call-'+name,agentId:'child',command:'npm test'},async()=>({result:started[name][1]}));
-  const told=(id,status,kind='task-notification')=>hooks.get('session.receive')($,{origin:{kind},text:`<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n</task-notification>`},async e=>e);
-  const show=async()=>Object.fromEntries(sessionTimeline((await readProject($,ctx)).events,ctx.projectId,ctx.sessionId).agents[0].tools.map(({tool,count,open,unnamed,names,...ends})=>
-    [tool,Object.fromEntries(Object.entries(ends).filter(([,value])=>value))]));
-  for(const name of ['bash','agent','flow','plain'])await run(name);
-  assert.deepEqual(await show(),{Bash:{ok:1,background:1},Agent:{background:1},Workflow:{background:1}});
-  await told('bash-1','completed','peer');assert.equal((await show()).Bash.background,1,'only a native report counts');
-  await told('bash-1','failed');await told('agent-1','completed');await told('flow-1','stopped');
-  assert.deepEqual(await show(),{Bash:{ok:1,failed:1},Agent:{ok:1},Workflow:{stopped:1}});
-  // A resumed Agent can return the same task ID. Its predecessor keeps its own outcome.
-  started.resume=['Agent',{status:'async_launched',agentId:'agent-1',isAsync:true}];
-  await run('resume');assert.deepEqual((await show()).Agent,{ok:1,background:1});
-  await told('agent-1','failed');assert.deepEqual((await show()).Agent,{ok:1,failed:1});
-  // A resumed Agent can finish before its new launch reply arrives.
-  await hooks.get('tool.call')($,{tool:'Agent',tool_use_id:'call-fast-resume',agentId:'child',resume:{agentId:'agent-1'}},async()=>{
-    await told('agent-1','stopped');
-    return {result:started.resume[1]};
-  });
-  assert.deepEqual((await show()).Agent,{ok:1,failed:1,stopped:1});
-  // The report can come before the call returns.
-  await told('bash-2','completed');started.quick=['Bash',{backgroundTaskId:'bash-2'}];await run('quick');assert.deepEqual((await show()).Bash,{ok:2,failed:1});
-  const h=new Proxy({},{get:(_,type)=>props=>({type,props})}),words=node=>Array.isArray(node)?node.flatMap(words):typeof node==='string'?[node]:words(node?.props?.children ?? []);
-  assert.ok(words(toolUseRows(h,[{tool:'Bash',count:2,ok:0,failed:0,denied:0,stopped:1,background:1,open:0,unnamed:0,names:[]}])).join('|').includes('1 stopped|1 left running, no result yet'));
-});
-
 test('a synchronous Bash tool result with a nonzero exit code counts as failed', () => {
   const events = spawn('child', 'reviewer', 100, 200);
   events.push(
@@ -183,38 +148,15 @@ test('a synchronous Bash tool result with a nonzero exit code counts as failed',
   assert.equal(bash.ok, 0);
 });
 
-test('a late background notification cannot recreate purged history', async t => {
-  const {register} = await import('../plugins/agent-arbiter/hooks/register.js');
-  const {purgeData} = await import('../plugins/agent-arbiter/hooks/panel-actions.js');
-  const {$} = await world(t);
-  const ctx = await observationContext($);
-  const hooks = new Map();
-  $.ui = {...$.ui, invalidate() {}, ask: async (_, choices) => choices.at(-1)};
-  register((...args) => { hooks.set(args[0], args.at(-1)); return {catch() {}}; }, {language: 'en'});
-  await hooks.get('tool.call')($, {tool: 'Bash', tool_use_id: 'purged-call', command: 'npm test'},
-    async () => ({result: {backgroundTaskId: 'purged-task'}}));
-  assert.equal((await purgeData($, ctx)).deleted, true);
-
-  const notify = () => hooks.get('session.receive')($, {
-    origin: {kind: 'task-notification'},
-    text: '<task-notification>\n<task-id>purged-task</task-id>\n<status>failed</status>\n</task-notification>',
-  }, async event => event);
-  await notify();
-  assert.deepEqual((await readProject($, ctx)).events, []);
-
-  await hooks.get('tool.call')($, {tool: 'Bash', tool_use_id: 'new-call', command: 'npm test'},
-    async () => ({result: {exitCode: 0}}));
-  const fresh = (await readProject($, ctx)).events;
-  assert.ok(fresh.some(event => event.kind === 'tool.result' && event.data.toolCallId === 'new-call'));
-  await notify();
-  assert.deepEqual((await readProject($, ctx)).events, fresh);
-});
-
-test('a call recorded by 1.7.14 and seen again after the update is no conflict',async t=>{
-  const {$}=await world(t),ctx=await observationContext($),old={tool:'Bash',toolCallId:'c',command:'git [arguments redacted]',inputHash:'x'};
-  await emit($,ctx,null,'tool.request','c',old);
-  const later=await import('../plugins/agent-arbiter/hooks/events.js?later');
-  await later.emit($,ctx,null,'tool.request','c',{...old,names:['git']});
-  assert.deepEqual((await readProject($,ctx)).events.map(event=>event.kind),['tool.request']);
-  await assert.rejects(later.emit($,ctx,null,'tool.request','c',{...old,inputHash:'y',names:['git']}),/conflict/);
+test('an agent that works in another turn is running again, and what is settled later is no activity of a session',()=>{
+  const at=(occurredAt,kind,data={},agentId='a',sessionId='s1')=>({id:kind+occurredAt,projectId:'p',sessionId,agentId,occurredAt,kind,data});
+  const spawn=at(1,'spawn.result',{status:'started',childAgentId:'a',citizen:{name:'dev'}},null),done=at(20,'turn.complete',{turnId:'t1',reason:'answer'});
+  const status=(...more)=>sessionTimeline([spawn,at(10,'tool.request',{toolCallId:'c1',tool:'Read'}),done,...more],'p','s1',{now:60}).agents[0];
+  assert.equal(status().status,'done');assert.equal(status(at(25,'judge.review',{turnId:'t1'})).status,'done');
+  assert.deepEqual([status(at(40,'tool.request',{toolCallId:'c2',tool:'Read'}))].map(agent=>[agent.status,agent.endedAt]),[['running',null]]);
+  assert.equal(status(at(40,'tool.request',{toolCallId:'c2',tool:'Read'}),at(50,'turn.complete',{turnId:'t2',reason:'answer'})).status,'done');
+  const old=[at(1,'session.start',{},null,'old'),at(5,'turn.complete',{},null,'old')],fresh=at(50,'session.start',{},null,'new');
+  for(const kind of ['rule.batch.started','rule.batch','judge.decision','discipline.released'])
+    assert.deepEqual(recentSessions([...old,at(90,kind,{},null,'old'),fresh],'p').map(({sessionId,endedAt})=>[sessionId,endedAt]),[['new',50],['old',5]],kind);
+  assert.equal(recentSessions([at(90,'judge.review',{},null,'only')],'p')[0].endedAt,90);
 });

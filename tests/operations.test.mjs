@@ -196,12 +196,13 @@ test('purge deletes nothing when the hardened store cannot be listed',async t=>{
 
 test('purge never deletes through a link, wherever one stands in for a folder of Arbiter',async t=>{
  const anchor='1'.repeat(64),exists=p=>fs.access(p).then(()=>true,()=>false);
- const places=id=>['','v1','v1/events','v1/quarantine','v1/reservations','v1/projects','v1/events/'+id,'v1/projects/'+id,'v2','v2/'+anchor,'v2/'+anchor+'/events','v2/'+anchor+'/quarantine','v2/'+anchor+'/quarantine/'+id];
- for(const all of [false,true])for(const [index,place] of places('x').entries()){
+ const places=(id,all)=>[...(all?['v1/library','v1/events/'+'2'.repeat(64)+'/2026-11']:[]),'v1/events/'+id+'/2026-12','v2/'+anchor+'/quarantine/'+id+'/2026-12','','v1','v1/events','v1/quarantine','v1/reservations','v1/projects','v1/events/'+id,'v1/projects/'+id,'v2','v2/'+anchor,'v2/'+anchor+'/events','v2/'+anchor+'/quarantine','v2/'+anchor+'/quarantine/'+id];
+ for(const all of [false,true])for(const [index,place] of places('x',all).entries()){
   const {w,ctx}=await fresh(t),root=ctx.configRoot+'/plugins/data/agent-arbiter',id=ctx.projectId;await emit(w.$,ctx,null,'session.start','one',{});
   for(const store of ['v1','v2/'+anchor])for(const kind of ['events','quarantine','reservations']){await fs.mkdir(`${root}/${store}/${kind}/${id}/2026-12`,{recursive:true});await fs.writeFile(`${root}/${store}/${kind}/${id}/2026-12/x.json`,'{}');}
+  for(const more of ['v1/library','v1/events/'+'2'.repeat(64)+'/2026-11']){await fs.mkdir(`${root}/${more}`,{recursive:true});await fs.writeFile(`${root}/${more}/x.json`,'[]');}
   // The folder and what it holds now lie elsewhere, with a file beside them that Arbiter never made.
-  const path=[root,places(id)[index]].filter(Boolean).join('/'),outside=w.root+'/outside';await fs.rename(path,outside);await fs.symlink(outside,path);
+  const path=[root,places(id,all)[index]].filter(Boolean).join('/'),outside=w.root+'/outside';await fs.rename(path,outside);await fs.symlink(outside,path);
   await fs.writeFile(outside+'/mine.txt','keep');const before=(await fs.readdir(outside,{recursive:true})).sort();
   w.$.ui.ask=async(_question,options)=>options[1];
   const said=(await w.command(all?'purge all':'purge')).text;

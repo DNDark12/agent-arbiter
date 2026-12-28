@@ -14,6 +14,7 @@ import { checklistTaskRows, runState } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
 import { readProjectShared } from './events.js';
 import { releaseViolations } from './discipline.js';
+import { withdrawShared } from './lessons.js';
 import { checklistSummary } from './checklist.js';
 
 // Session id -> the context it was last drawn with, for a menu that cannot wait for a full one.
@@ -53,6 +54,7 @@ function decideInBand($, ctx, ref, decision) {
     const reviews = reduceReviews((await readProjectShared($, ctx)).events, ctx.projectId);
     if (!reviews.some(review => review.findings.some(finding => finding.ref === ref && (finding.state === 'open' || finding.automatic)))) throw new Error(t('pane.decideGone'));
     if (!await decideFinding($, ctx, reviews, ref, decision, uiSource())) throw new Error(t('pane.decideGone'));
+    if (decision === 'dismissed') await withdrawShared($, ctx);
   });
 }
 
@@ -125,60 +127,77 @@ function bandLabel(row, free, small) {
   return free - columnsOf(folded) >= 8 ? folded : row.pill;
 }
 
+// A terminal row: mark, name, count and a short track, each in its own column, so the
+// rows line up and nothing moves as work is done. What still waits stands after the track.
+const TERMINAL_TRACK = 24, MIN_TERMINAL_TRACK = 4, GLYPH_ACTIONS = 5;
+const lengthOf = text => [...text].length;
+const countText = row => row.max ? `${row.value}/${row.max}` : '';
+// A used-up daily limit is full, not done.
+const terminalMark = row => row.detained ? '⛓' : row.running ? '◉' : row.max && row.value >= row.max && row.key !== 'judge' ? '✓' : '●';
+function terminalLayout(rows) {
+  const meters = rows.filter(row => row.max);
+  const title = Math.max(0, ...meters.map(row => lengthOf(progressTitle(row.key)))), count = Math.max(0, ...meters.map(row => lengthOf(countText(row))));
+  return { title, count, used: Math.max(meters.length ? title + count + 3 : 0, ...rows.filter(row => !row.max).map(row => lengthOf(row.pill) + 2)) };
+}
+function terminalRow(h, row, columns, onPress, layout, actions) {
+  const { title, count } = layout, free = columns - actions - (actions ? 1 : 0) - (title + count + 5);
+  const cells = row.max && free >= MIN_TERMINAL_TRACK ? Math.min(TERMINAL_TRACK, free) : 0, share = fraction({ value: row.value, max: row.max });
+  // One decided item must show: never round a started bar back to empty, nor a part-done one to full.
+  const done = share > 0 && cells ? Math.min(share < 1 ? cells - 1 : cells, Math.max(1, Math.round(share * cells))) : 0;
+  const note = row.max && row.waiting && free - cells >= lengthOf(row.pill) + 2 ? row.pill : '';
+  const words = [h.Text({ color: row.color, children: terminalMark(row) }), ' ',
+    h.Text({ bold: true, ...(!row.max && row.waiting ? { color: row.color } : {}), maxLines: 1, wrap: 'truncate', children: row.max ? progressTitle(row.key).padEnd(title) : row.pill }),
+    ...(row.max ? [' ', h.Text({ children: countText(row).padStart(count) })] : []),
+    ...(cells ? ['  ', ...(done ? [h.Text({ color: row.color, children: '━'.repeat(done) })] : []),
+      ...(cells - done ? [h.Text({ dimColor: true, children: '─'.repeat(cells - done) })] : [])] : []),
+    ...(note ? ['  ', h.Text({ color: row.color, children: note })] : [])];
+  return onPress ? h.Button({ key: 'band-toggle-' + row.key, label: row.alt, plain: true, onPress, children: words })
+    : h.Box({ flexDirection: 'row', flexShrink: 1, children: words.map(word => typeof word === 'string' ? h.Text({ children: word }) : word) });
+}
+
 // One bar as drawn. columns is the row's width in cells and the track fills
 // what the pill leaves; the figure goes first when room runs short, then the
 // track, never the pill. small: the one-bar band, with no figure.
 export function drawRow(h, surface, row, columns, tail, small = false, onPress = null, layout = null, effects = true) {
-  const Svg = svgOf(h, surface), free = columns - 4 - (tail || layout ? BUTTON_COLUMNS : 0);
+  const Svg = svgOf(h, surface);
+  if (!Svg) return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
+    terminalRow(h, row, columns, onPress, layout ?? terminalLayout([row]), layout?.actions ?? (tail ? GLYPH_ACTIONS : 0)), ...(tail ? [tail] : [])] });
+  const free = columns - 4 - (tail || layout ? BUTTON_COLUMNS : 0);
   const labelColumns = layout?.labelColumns;
   const spaceForTrack = label => row.max ? layout?.trackColumns ?? Math.min(MAX_TRACK_COLUMNS, free - columnsOf(label) - 1) : 0;
   const meterLabel = progressTitle(row.key);
   const ratio = onPress && row.max ? `${row.value}/${row.max}` : '';
-  const badge = Svg && ratio && trackPixels(surface, spaceForTrack(meterLabel)) >= pillWidth(ratio) + 24 ? ratio : '';
+  const badge = ratio && trackPixels(surface, spaceForTrack(meterLabel)) >= pillWidth(ratio) + 24 ? ratio : '';
   const label = ratio ? (badge ? meterLabel : `${meterLabel} · ${ratio}`) : bandLabel(row, free, small);
   const trackColumns = spaceForTrack(label);
   const lead = roleIcon(h, surface, row.role, BAND_ICON_PX, row.detained ? { detained: true, pulse: effects && row.pulse } : { animate: effects && row.waiting }, row.alt);
-  const inlineRatio = Svg && ratio && !badge;
+  const inlineRatio = ratio && !badge;
   const labelText = h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: ` ${inlineRatio ? meterLabel : label} ` });
   let content = [lead];
-  if (Svg) {
-    if (inlineRatio) content.push(h.Box({ flexShrink: 1, minWidth: 0, children: [labelText] }),
-      h.Box({ flexShrink: 0, children: [h.Text({ bold: true, children: `· ${ratio}` })] }));
-    else if (onPress) content.push(ratio && labelColumns ? h.Box({ key: 'label-' + row.key, width: labelColumns, flexShrink: 0, children: [labelText] }) : labelText);
-    if (!onPress || trackColumns >= 4) {
-      const trackLabel = onPress ? badge : label;
-      const width = onPress ? trackPixels(surface, trackColumns) : Math.max(pillWidth(label) + 24, trackPixels(surface, trackColumns));
-      const left = layout?.agentTrackLeft ?? 0;
-      const drawn = pillTrackSvg({ label: trackLabel, color: row.color, value: row.value, max: row.max, width, left, moving: effects });
-      const graphic = Svg({ source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height,
-        ...(row.value > 0 && row.max > 0 ? { isInteractive: true } : {}) });
-      if (left) {
-        // Both the summary and strip graphics start at the same x-coordinate.
-        const heading = h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0,
-          flexDirection: 'row', alignItems: 'center', gap: 1, children: content });
-        content = [graphic, heading];
-      } else content.push(graphic);
-    }
-    // Desktop keeps native buttons at their content width. A Client covers
-    // the artwork without drawing another label or covering the action buttons.
-    if (onPress) content.push(h.Box({ key: 'band-hit-' + row.key, position: 'absolute', top: 0, right: 0, bottom: 0, left: 0,
-      flexDirection: 'column', alignItems: 'stretch', justifyContent: 'center',
-      children: [surface === 'desktop' && h.Client
-        ? h.Client({ key: 'band-toggle-' + row.key, module: './band-hit.js', width: '100%', height: '100%' })
-        : h.Button({ key: 'band-toggle-' + row.key, label: '⠀', plain: true, onPress })] }));
-  } else {
-    const cells = trackColumns >= 4 ? trackColumns : 0, share = fraction({ value: row.value, max: row.max });
-    // One decided item must show: never round a started bar back to empty, nor a part-done one to full.
-    const done = share > 0 && cells ? Math.min(share < 1 ? cells - 1 : cells, Math.max(1, Math.round(share * cells))) : 0;
-    const meter = [
-      ...(done ? [h.Text({ color: row.color, dimColor: true, children: '█'.repeat(done) })] : []),
-      labelText,
-      ...(cells - done ? [h.Text({ dimColor: true, children: '░'.repeat(cells - done) })] : []),
-    ];
-    if (onPress) content[0] = h.Button({ key: 'band-toggle-' + row.key, label: row.alt, plain: true, onPress,
-      children: [lead, ' ', ...meter] });
-    else content.push(h.Box({ flexDirection: 'row', flexShrink: 0, children: meter }));
+  if (inlineRatio) content.push(h.Box({ flexShrink: 1, minWidth: 0, children: [labelText] }),
+    h.Box({ flexShrink: 0, children: [h.Text({ bold: true, children: `· ${ratio}` })] }));
+  else if (onPress) content.push(ratio && labelColumns ? h.Box({ key: 'label-' + row.key, width: labelColumns, flexShrink: 0, children: [labelText] }) : labelText);
+  if (!onPress || trackColumns >= 4) {
+    const trackLabel = onPress ? badge : label;
+    const width = onPress ? trackPixels(surface, trackColumns) : Math.max(pillWidth(label) + 24, trackPixels(surface, trackColumns));
+    const left = layout?.agentTrackLeft ?? 0;
+    const drawn = pillTrackSvg({ label: trackLabel, color: row.color, value: row.value, max: row.max, width, left, moving: effects });
+    const graphic = Svg({ source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height,
+      ...(row.value > 0 && row.max > 0 ? { isInteractive: true } : {}) });
+    if (left) {
+      // Both the summary and strip graphics start at the same x-coordinate.
+      const heading = h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0,
+        flexDirection: 'row', alignItems: 'center', gap: 1, children: content });
+      content = [graphic, heading];
+    } else content.push(graphic);
   }
+  // Desktop keeps native buttons at their content width. A Client covers
+  // the artwork without drawing another label or covering the action buttons.
+  if (onPress) content.push(h.Box({ key: 'band-hit-' + row.key, position: 'absolute', top: 0, right: 0, bottom: 0, left: 0,
+    flexDirection: 'column', alignItems: 'stretch', justifyContent: 'center',
+    children: [surface === 'desktop' && h.Client
+      ? h.Client({ key: 'band-toggle-' + row.key, module: './band-hit.js', width: '100%', height: '100%' })
+      : h.Button({ key: 'band-toggle-' + row.key, label: '⠀', plain: true, onPress })] }));
   const bar = h.Box({ position: 'relative', flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, children: content });
   return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
     bar,
@@ -261,15 +280,18 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
   // Rows left over give the other crowded strips their whole name.
   for (const words of shown) if (words.crowded && words.lines === 1 && used < limit) { words.lines = 2; used++; }
   const hidden = agents.length - shown.length;
+  // In a terminal the names share one column, so what each agent does starts at the same place.
+  const nameColumns = Svg ? 0 : Math.min(Math.max(...shown.map(({ name }) => lengthOf(name))), Math.max(12, Math.floor(width / trackPixels(surface, 1) * .45)));
+  const inColumn = name => lengthOf(name) > nameColumns ? [...name].slice(0, nameColumns - 1).join('') + '…' : name.padEnd(nameColumns);
   const rows = shown.map(({ agent, name, separator, countInside, figures, crowded, lines, calls, activity, startedAt, time, after }) => {
     const state = runState(agent);
     const onPress = () => onOpen(agent), key = 'strip:' + agent.agentId;
     const caption = { size: 'caption', maxLines: 1, wrap: 'truncate' };
     if (!Svg) {
       const before = (activity || calls) + separator, words = before + time + after, text = { dimColor: true };
-      return h.Box({ key: 'strip-row:' + agent.agentId, flexDirection: 'row', gap: 1, children: [
+      return h.Box({ key: 'strip-row:' + agent.agentId, flexDirection: 'row', gap: 2, children: [
         h.Button({ key, plain: true, label: `${name} · ${words}`, onPress, children: [
-          h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: state === 'running' ? '◉ ' : '● ' }), h.Text({ children: name })] }),
+          h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: state === 'running' ? '◉ ' : '● ' }), h.Text({ children: inColumn(name) })] }),
         runningTime(h, 'strip-time:' + agent.agentId, { startedAt, before, after, text })
           ?? h.Text({ ...text, tabular: true, maxLines: 1, wrap: 'truncate', children: words }),
       ] });
@@ -346,6 +368,13 @@ function sessionRows(snapshot, ctx, now) {
   return rows;
 }
 
+// The band in words, for a host that draws none. command: what lists the row's items.
+export async function waitingLines($, ctx) {
+  await refreshStatus($, ctx);
+  const snapshot = bandSnapshot(ctx), commands = { jail: 'docket', reviews: 'findings', judge: 'findings' };
+  return !snapshot ? [] : sessionRows(snapshot, ctx, Date.now()).map(row => ({ text: row.alt, waiting: row.waiting === true, command: commands[row.key] ?? null }));
+}
+
 export function registerBand(on) {
   on('ui.message', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.element.startsWith('strip:') && e.data === 'toggle') {
@@ -374,7 +403,7 @@ export function registerBand(on) {
     const openRun = agent => void openAgentRun($, ctx, agent?.agentId ?? null);
     const openChecklist = () => void openRulesPane($, ctx, 'citizens', { kind: 'checklist', sessionId: ctx.sessionId }).catch(() => {});
     // Waiting items lead, then unfinished work, then recent completions.
-    const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running) ?? rows.find(row => row.live);
+    const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && row.key !== 'background') ?? rows.find(row => row.running) ?? rows.find(row => row.live);
     if (!compact) { tick($, false); return next(e); }
     const h = $.ui.resolve(e);
     tick($, !h.Client && agents.some(agent => agent.status === 'running'));
@@ -382,22 +411,35 @@ export function registerBand(on) {
     redrawAt($, ended === null ? null : ended + CHECKLIST_CLOSE_MS);
     const expanded = Boolean(snapshot.expanded);
     const selected = rows.find(row => row.key === snapshot.selected);
-    const icon = (key, label, onPress) => h.Button({ key, label, plain: true, dimColor: true, onPress });
+    const Svg = svgOf(h, e.surface);
+    // In a terminal the actions are words where the widest row leaves room, and each has a key
+    // while the band has the keyboard. Letters only: a bare digit would be taken from an empty prompt.
+    const lines = Svg ? null : terminalLayout(selected ? [selected] : expanded ? rows : [compact]);
+    const names = { 'band-list': [expanded && !selected ? 'band.fold' : 'band.list', 'l'], 'band-open': ['band.details', 'd'], 'band-hide': ['band.hide', 'h'] };
+    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key === 'band-list' ? rows.length > 1 : key === 'band-hide' || compact.key !== 'background' || selected);
+    const keys = lines && e.props.isFocused === true ? 3 : 0;
+    const columnsFor = (labelOf, key, gap) => shownActions.reduce((sum, name) => sum + labelOf(name) + key + gap, -gap);
+    const fits = actions => lines.used + 2 + MIN_TERMINAL_TRACK + 1 + actions <= (bodyColumns ?? 80);
+    const wordColumns = columnsFor(name => lengthOf(t(names[name][0])), keys, 2), glyphColumns = columnsFor(() => 1, keys, 1);
+    const worded = Boolean(lines) && fits(wordColumns), keyed = keys > 0 && (worded || fits(glyphColumns));
+    if (lines) lines.actions = worded ? wordColumns : keyed ? glyphColumns : columnsFor(() => 1, 0, 1);
+    const icon = (key, label, onPress) => h.Button({ key, label: worded && names[key] ? t(names[key][0]) : label,
+      ...(keyed && names[key] ? { hotkey: names[key][1] } : {}), plain: true, dimColor: true, onPress });
     const showDetails = () => {
       if (selected.key === 'waits') return void openAtWaiting($);
       if (selected.key === 'checklist') return openChecklist();
       if (selected.key === 'agents') return openRun(null);
       void openRulesPane($, ctx, 'progress', { kind: 'progress', key: selected.key });
     };
-    const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: 1, flexShrink: 0,
+    const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
       ...(selected?.key === 'agents' && e.surface === 'desktop' ? { width: BUTTON_COLUMNS, justifyContent: 'flex-end' } : {}), children: [
-      ...(rows.length > 1 ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
-      ...(compact.key === 'background' && !selected ? [] : [
+      ...(shownActions.includes('band-list') ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
+      ...(!shownActions.includes('band-open') ? [] : [
         icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
       ]),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
-    const Svg = svgOf(h, e.surface), fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
+    const fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
     // The last line that fits counts the rows left out and opens them. They then stand without
     // gaps, and the surface scrolls what is still too tall, as it does when no line is free to count.
     const every = snapshot.expanded === 'all' || fit < 2, cut = expanded && !every && rows.length > fit;
@@ -412,7 +454,7 @@ export function registerBand(on) {
       .filter(row => row.max).map(row => pillWidth(`${row.value}/${row.max}`)));
     const trackColumns = Math.min(MAX_TRACK_COLUMNS, free - widestLabel - 1);
     const layout = Svg ? (trackColumns >= 4 && trackPixels(e.surface, trackColumns) >= widestBadge + 24
-      ? { labelColumns: widestLabel, trackColumns } : { trackColumns: 0 }) : null;
+      ? { labelColumns: widestLabel, trackColumns } : { trackColumns: 0 }) : lines;
     // A bar shown by itself lines up with no other: its dots run up to its own title, and it still
     // ends at the same place. Desktop cells are wide enough to spare one.
     if (layout?.trackColumns && visible.length === 1 && visible[0].max) {

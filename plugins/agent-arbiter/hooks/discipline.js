@@ -47,10 +47,17 @@ export function resetDiscipline() {
   for (const store of [snapshots, readings, doubts, localViolations, localRefusals, localReleases, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements]) store.clear();
 }
 
-// The same agent type and definition is one lineage whatever model it runs on.
+// The same agent type and definition is one lineage whatever model it runs on. A built-in type is
+// itself in every version of Claude Code: an update of it lifts no lock.
 export function definitionKey(identity) {
-  return canonical([identity.name, identity.source ?? 'unknown', identity.provider ?? null,
-    identity.definitionHash || (identity.source === 'built-in' ? identity.engineVersion : null) || null]);
+  return canonical([identity.name, identity.source ?? 'unknown', identity.provider ?? null, identity.definitionHash || null]);
+}
+// Up to version 1.7.14 a record of a built-in type named the version of Claude Code as well.
+export function lineage(citizen) {
+  let parts;
+  try { parts = JSON.parse(citizen.definition); } catch { return citizen; }
+  return Array.isArray(parts) && parts.length === 4 && parts[1] === 'built-in' && parts[3] !== null && !/^[a-f0-9]{64}$/.test(parts[3])
+    ? { ...citizen, definition: canonical([...parts.slice(0, 3), null]) } : citizen;
 }
 
 export function citizenSummary(identity) {
@@ -66,7 +73,7 @@ function violationRecord(id, at, sessionId, agentId, data, released, now) {
   return { id, at, sessionId, agentId, sanction: data.sanction, reason: data.reason,
     ruleIds: Array.isArray(data.ruleIds) ? data.ruleIds.filter(rule => typeof rule === 'string') : [],
     detail: typeof data.detail === 'string' ? data.detail : '', toolCallId: data.toolCallId ?? null, requestId: data.requestId ?? null,
-    citizen: data.citizen && typeof data.citizen === 'object' ? data.citizen : null,
+    citizen: data.citizen && typeof data.citizen === 'object' ? lineage(data.citizen) : null,
     points: POINTS[data.sanction], status, releaseReason: released instanceof Map ? released.get(id) ?? null : null };
 }
 

@@ -25,11 +25,12 @@ const isMain = lesson => MAIN_NAMES.has(lesson.agentName);
 const agentNameOf = record => record.citizen?.name ?? (record.agentId ? 'agent' : 'main');
 const sortedRules = record => [...new Set(record.ruleIds)].sort();
 
-// labels: rule id -> readable name. overrides: roles the person set.
-export function reduceLessons(discipline, labels = new Map(), overrides = {}) {
+// labels: rule id -> readable name. overrides: roles the person set. gone: whether the person deleted a
+// rule or switched it off since. What only such rules forbade is allowed now, so nobody is told to avoid it.
+export function reduceLessons(discipline, labels = new Map(), overrides = {}, gone = () => false) {
   const groups = new Map();
   for (const record of discipline?.violations ?? []) {
-    if (record.status === 'released' || !record.ruleIds.length) continue;
+    if (record.status === 'released' || !record.ruleIds.length || record.ruleIds.every(gone)) continue;
     const agentName = agentNameOf(record), ruleIds = sortedRules(record), key = groupKey(agentName, ruleIds);
     const lesson = groups.get(key) ?? { agentName, role: agentName === 'main' ? 'orchestrate' : roleOf(agentName, overrides),
       ruleIds, count: 0, lastAt: 0, detail: '' };
@@ -38,7 +39,7 @@ export function reduceLessons(discipline, labels = new Map(), overrides = {}) {
     groups.set(key, lesson);
   }
   return [...groups.values()].map(lesson => {
-    const names = lesson.ruleIds.map(id => labels.get(id) ?? id).join('; ');
+    const names = lesson.ruleIds.filter(id => !gone(id)).map(id => labels.get(id) ?? id).join('; ');
     return { ...lesson, kind: 'rule', text: `${names}${lesson.detail ? ` — stopped for: ${lesson.detail}` : ''}`.slice(0, MAX_TEXT) };
   }).sort((left, right) => right.count - left.count || right.lastAt - left.lastAt);
 }
@@ -170,8 +171,9 @@ export function lessonTable(lessons, effects, enabled, experiment = null) {
 // not get for now is marked held: a damaged record may have withdrawn it.
 export async function projectLessons($, ctx, settings, adviceOnly = false, snapshot) {
   const preferences = settings ?? await loadProjectSettings($, ctx);
+  const rules = new Map(listRules(preferences).map(rule => [rule.id, rule.enabled])), gone = id => id.startsWith('user:') ? !rules.has(id) : rules.get(id) === false;
   const labels = new Map(listRules(preferences).map(rule => [rule.id, rule.source === 'builtin' ? rule.label : `${rule.action} ${rule.target}`]));
-  const lessons = reduceLessons(snapshot?.discipline ?? await disciplineState($, ctx), labels, preferences.roles);
+  const lessons = reduceLessons(snapshot?.discipline ?? await disciplineState($, ctx), labels, preferences.roles, gone);
   for (const lesson of lessons) lesson.id = (await digest(`${ctx.projectId}\u0000${groupKey(lesson.agentName, lesson.ruleIds)}`)).slice(0, 12);
   let fromReviews = [];
   try {
@@ -282,6 +284,8 @@ function editLibrary($, ctx, edit) {
 // Returns the ids newly added. The caller has already checked a person asked.
 export async function shareLessons($, ctx, lessons) {
   let added = [];
+  // One on hold may have been withdrawn: other projects do not get it either.
+  if (lessons.some(lesson => lesson.held)) throw libraryRefusal(heldNotice(lessons));
   await editLibrary($, ctx, library => {
     const known = new Set(library.map(entry => entry?.id)), fresh = lessons.filter(lesson => !known.has(lesson.id));
     if (!fresh.length) return null;
@@ -291,6 +295,25 @@ export async function shareLessons($, ctx, lessons) {
       text: lesson.text, sourceProjectId: ctx.projectId, sharedAt: Date.now() }))];
   });
   return added;
+}
+
+// Takes back the shared lessons of this project that came from a review the person has marked wrong
+// since. A cleared penalty takes nothing back: it pardons the agent, and the rule still holds. What the
+// record no longer shows stays, as nothing tells about it. It never fails the answer it follows.
+export async function withdrawShared($, ctx) {
+  try {
+    const own = (await loadLibrary($, ctx)).filter(entry => entry.sourceProjectId === ctx.projectId && entry.kind !== 'rule');
+    if (!own.length) return [];
+    const standing = new Set(), withdrawn = new Set();
+    for (const review of reduceReviews((await readProject($, ctx)).events, ctx.projectId)) {
+      const agentName = reviewed(review), note = (kind, text, holds, gone) => { if (holds || gone) (holds ? standing : withdrawn).add(nameOf({ agentName, kind, text })); };
+      for (const finding of review.findings) note('finding', findingText(finding), finding.state === 'confirmed', finding.state === 'dismissed');
+      note('exemplar', review.exemplar.why.slice(0, MAX_TEXT), review.exemplar.state === 'approved', review.exemplar.state === 'rejected');
+    }
+    const ids = new Set(own.filter(entry => withdrawn.has(nameOf(entry)) && !standing.has(nameOf(entry))).map(entry => entry.id));
+    if (ids.size) await editLibrary($, ctx, library => library.filter(entry => !(ids.has(entry?.id) && entry.sourceProjectId === ctx.projectId)));
+    return [...ids];
+  } catch { return []; }
 }
 
 export async function unshareLessons($, ctx, prefix) {

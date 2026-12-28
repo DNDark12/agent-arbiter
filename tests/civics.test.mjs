@@ -218,7 +218,7 @@ test('commands: citizens, role, lessons and sharing a lesson with another projec
  assert.match((await w.command('lessons unshare all')).text,/No shared lesson/);
 });
 
-test('the ledger keeps a command only for a violation or a refusal, never for an allowed call',async t=>{
+test('command decisions do not retain the raw command',async t=>{
  const {w,ctx}=await fresh(t,[{id:'user:deploy',action:'bash.command',target:'*deploy*',effect:'ask'}]);
  const decisions=async()=>(await readProject(w.$,ctx)).events.filter(event=>event.kind==='rule.decision').map(event=>[event.data.outcome,event.data.detail]);
  w.$.ui.ask=async()=> 'Allow once';
@@ -226,6 +226,7 @@ test('the ledger keeps a command only for a violation or a refusal, never for an
  w.$.ui.ask=async()=>{throw Error('dismissed')};
  await enforceTool(w.$,ctx,{tool:'Bash',command:'npm run deploy:two',tool_use_id:'t2'},{},'r2');
  w.$.ui.ask=async()=> 'Deny';
- await enforceTool(w.$,ctx,{tool:'Bash',command:'npm run deploy:three',tool_use_id:'t3'},{},'r3');
- assert.deepEqual((await decisions()).sort(),[['approved','run a command matching the rule'],['refused','run npm run deploy:three'],['unanswered','run a command matching the rule']]);
+ await enforceTool(w.$,ctx,{tool:'Bash',command:'npm run deploy:three -- -pFIXTURESECRET',tool_use_id:'t3'},{},'r3');
+ assert.deepEqual((await decisions()).sort(),[['approved','run a command matching the rule'],['refused','run a command matching the rule'],['unanswered','run a command matching the rule']]);
+ assert.doesNotMatch(JSON.stringify((await readProject(w.$,ctx)).events), /FIXTURESECRET/);
 });

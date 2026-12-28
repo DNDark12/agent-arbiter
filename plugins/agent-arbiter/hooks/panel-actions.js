@@ -4,7 +4,7 @@ import {updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUS
 import {forgetCaches} from './events.js';
 import {resetDiscipline} from './discipline.js';
 import {resetJudge} from './judge.js';
-import {resetEnforcement,setMasterEnabled} from './control-state.js';
+import {resetEnforcement,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
 import {forgetSnapshots,refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
 import {purgeManagedRuleFiles,withRuleLock} from './rule-files.js';
@@ -20,6 +20,7 @@ export async function changeProjectMode($,ctx,mode) {
 
 export async function resetRules($,ctx) {
   const saved = await resetProjectRules($,ctx);
+  sessionAllows.delete(consentScope(ctx));
   await refreshStatus($,ctx);
   return saved;
 }
@@ -34,7 +35,7 @@ export async function changeGlobalConfig($,key,value) {
   if (row.isLocked) throw new Error(t('settings.locked'));
   const result = await $.config.set({key,value});
   if (result.deny) throw new Error(result.deny);
-  if (key==='agent-arbiter.enabled') setMasterEnabled(result.value);
+  if (key==='agent-arbiter.enabled') { setMasterEnabled(result.value); sessionAllows.clear(); }
   else if (key==='agent-arbiter.sounds') setSounds(result.value);
   else setLanguage(result.value,await $.env.get('LC_ALL') || await $.env.get('LANG') || '');
   return result.value;
@@ -68,6 +69,15 @@ async function namedFolders($,path) {
   if (link) throw linkFound(`${path}/${link.name}`);
   return named.filter(entry=>entry.kind==='dir').map(entry=>entry.name);
 }
+// A link further down would go by itself, and what it leads to would be left untold.
+async function noLinks($,paths) {
+  for (const path of paths) {
+    if (!await present($,path)) continue;
+    const entries=await $.fs.list(path),link=entries.find(entry=>entry.isLink);
+    if (link) throw linkFound(`${path}/${link.name}`);
+    await noLinks($,entries.filter(entry=>entry.kind==='dir').map(entry=>`${path}/${entry.name}`));
+  }
+}
 function withProjectLocks($,ctx,ids,work) {
   return ids.length ? withProjectLock($,{...ctx,projectId:ids[0]},({held})=>withProjectLocks($,{...ctx,held},ids.slice(1),work)) : work(ctx);
 }
@@ -81,8 +91,10 @@ async function purgePlan($,ctx,root,all) {
   // is on now. quarantine: damaged records set aside. reservations: slots held for replacements.
   const stores=['v1',...(await namedFolders($,`${root}/v2`)).map(anchor=>`v2/${anchor}`)],ids=new Set([id]);
   await present($,`${root}/v1`);
+  await noLinks($,all?[root]:[`${root}/v1/projects/${id}`]);
   for (const store of stores) for (const kind of kinds) for (const name of await namedFolders($,`${root}/${store}/${kind}`)) if (all) ids.add(name);
   for (const name of await namedFolders($,`${root}/v1/projects`)) if (all) ids.add(name);
+  if (!all) await noLinks($,stores.flatMap(store=>kinds.map(kind=>`${root}/${store}/${kind}/${id}`)));
   return {ids:[...ids].sort(),ledgers:all?stores.map(store=>[store,kinds]):stores.flatMap(store=>kinds.map(kind=>[`${store}/${kind}`,[id]]))};
 }
 

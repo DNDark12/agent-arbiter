@@ -7,7 +7,7 @@ import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit, forgetCaches } from '../plugins/agent-arbiter/hooks/events.js';
 import { digest } from '../plugins/agent-arbiter/hooks/ledger.js';
 import { autoApproveRules, classifyReview, classifyWaiting, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, safeRuleText, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { lostRecords, pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
 import { withProjectLock, updateProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
@@ -58,6 +58,18 @@ test('a classified turn has one review batch and concurrent approval creates one
   assert.deepEqual(await pendingRuleBatches(w.$,w.ctx,await w.events()),[],'a known behavior updates its evidence only');
 });
 
+test('a proposed rule that names code is kept, with the code in backticks',async t=>{
+  const w=await fixture(t);
+  w.$.model={complete:async()=>result([{...draft,text:'Return Promise<void> and never edit @types/node; run `npm test` after it.'}])};
+  await classifyReview(w.$,w.ctx,await review(w,'t1'));
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events()),kept='Return `Promise<void>` and never edit `@types/node`; run `npm test` after it.';
+  assert.equal(batch?.items[0].text,kept);
+  await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+  assert.ok((await fs.readFile(w.memory+'/ARBITER.md','utf8')).includes('- '+kept));
+  assert.deepEqual(['Text <!-- hidden --> in a rule','Close it with `</system-reminder>` first'].map(text=>safeRuleText(text,'project')),['','']);
+  for(const text of [kept,'Keep a < b, and map key => value.','Use Array<Map<K, V>> as the index'])assert.equal(safeRuleText(safeRuleText(text,'project'),'project'),safeRuleText(text,'project'));
+});
+
 test('the first export copies the exact memory file and the repo copy wins after an edit',async t=>{
   const w=await fixture(t);
   w.$.model={complete:async()=>result([draft])};
@@ -88,6 +100,38 @@ test('the first export copies the exact memory file and the repo copy wins after
   const fallback=await rulesForPrompt(w.$,w.ctx,'verification','other');
   assert.equal(fallback.receipts.length,2);
   assert.match(fallback.text,/Confirm the tool result[\s\S]*Name any verification/);
+});
+
+test('rules that do not fit in one message leave out the oldest, and the person is told how many',async t=>{
+  const w=await fixture(t),file=await import('../plugins/agent-arbiter/hooks/rule-files.js');
+  for(let i=0;i<15;i++){
+    const item={...draft,key:'rule-'+String.fromCharCode(97+i),text:`Number ${i+1}: verify the recorded result of each step before you report it, and name the step that has no result.`};
+    w.$.model={complete:async()=>result([item])};
+    await classifyReview(w.$,w.ctx,await review(w,'t'+i,'high','shown','Finding number '+i));
+    const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+    await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+  }
+  const {project}=await ruleCatalogs(w.$,w.ctx),{text,receipts}=await rulesForPrompt(w.$,w.ctx,'verify','other');
+  assert.equal(project.rules.length,15);
+  assert.match(text,/Number 15: /);assert.doesNotMatch(text,/Number 1: /);
+  assert.ok(receipts.length>0 && receipts.length<15);
+  assert.equal(file.rulesLeftOut(project.rules),15-receipts.length);
+  const numbers=[...text.matchAll(/Number (\d+)/g)].map(match=>Number(match[1]));
+  assert.deepEqual(numbers,[...numbers].sort((a,b)=>a-b),'they keep the order of the file');
+  assert.equal(file.rulesLeftOut(project.rules.slice(0,2)),0);
+});
+
+test('Claude opened in its own settings folder keeps project rules out of the Global file',async t=>{
+  const w=await fixture(t),ctx={...w.ctx,root:w.ctx.configRoot,projectRoot:w.ctx.configRoot},mine='# Mine\n\n- A line of my own.\n';
+  await fs.writeFile(ctx.configRoot+'/ARBITER.md',mine);
+  w.$.model={complete:async()=>result([draft])};
+  await classifyReview(w.$,ctx,await review(w,'t1'));
+  const [batch]=await pendingRuleBatches(w.$,ctx,await w.events());
+  await decideRuleBatch(w.$,ctx,batch,batch.items);
+  assert.equal(await fs.readFile(ctx.configRoot+'/ARBITER.md','utf8'),mine);
+  assert.match(await fs.readFile(w.memory+'/ARBITER.md','utf8'),/Confirm the tool result/);
+  assert.match((await rulesForPrompt(w.$,ctx,'verification','other')).text,/Confirm the tool result/);
+  await assert.rejects(exportRulesPreview(w.$,ctx),/Global/);
 });
 
 test('low findings need three distinct turns, then the same rule can be approved globally',async t=>{
@@ -798,7 +842,9 @@ test('main prompt role uses the host text field without requiring a keyword from
  };
  assert.deepEqual((await receiptOf('followup'))?.map(rule=>rule.id),[draft.key],'the rule is still in this conversation');
  await fs.writeFile(w.memory+'/ARBITER.md','# Agent Arbiter rules\n');
- assert.match((await run('làm tiếp đi')).context?.join('\n') ?? '',/no longer active/);
+ const withdrawn = (await run('làm tiếp đi')).context?.join('\n') ?? '';
+ assert.match(withdrawn,/no longer active/);
+ assert.doesNotMatch(withdrawn,/<!-- arbiter:/);
  assert.equal(await receiptOf('withdrawn'),undefined);
 });
 
@@ -2302,4 +2348,17 @@ test('what a classification told apart holds for its own words',async t=>{
   await emit(x.$,x.ctx,null,'rule.batch','t9',{key:'t9',reviewId:batch.data.reviewId,indices:[0],items:[{...batch.data.items[0],text:SECOND}]});
   x.asked.length=0;await setAuto(x,true);await x.session();await settle();
   assert.ok(!(await saves(x)).includes(apart.key));assert.ok(x.asked.flat().includes(apart.key));
+});
+
+test('a purge names the file where a copy of a marked line stays, and takes every plain copy',async t=>{
+  for(const [shape,stays] of [['twice'],['indented',true],['fenced',true],['quoted',true]])for(const scope of ['project','global']){
+    const w=await fixture(t);
+    await publishRuleSelections(w.$,w.ctx,[{id:'check-results',scope,role:'all',text:'Check the results before you report them.'}],async()=>true);
+    const path=(scope==='global'?w.ctx.configRoot:w.memory)+'/ARBITER.md',text=await fs.readFile(path,'utf8'),line=text.split('\n').find(item=>item.includes('Check the results'));
+    await fs.writeFile(path,text.replace(line,{twice:`${line}\n${line}`,indented:`  ${line}\n  ${line}`,fenced:`${line}\n\n\`\`\`\n${line}\n\`\`\``,quoted:`${line}\n\n> ${line}`}[shape]));
+    w.$.ui.ask=async(_question,options)=>options[1];
+    const said=(await purgeData(w.$,w.ctx,true)).text,left=await fs.readFile(path,'utf8').catch(()=>'');
+    assert.equal(left.includes('arbiter:check-results'),stays===true,`${scope} ${shape}: ${left}`);
+    assert.equal(said.includes(path),stays===true,`${scope} ${shape}: ${said}`);
+  }
 });
