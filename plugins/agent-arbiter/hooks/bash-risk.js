@@ -1661,8 +1661,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       // Behind -- only paths stand; before it a word may be a revision or what grep looks for.
       const split = rest.indexOf('--'), paths = split >= 0 ? rest.slice(split + 1) : first === 'ls-files' ? texts(getopt(args.slice(1), 'xX', 'exclude exclude-from exclude-per-directory with-tree').paths) : [];
       if (!lists) return null;
-      const grep = first === 'grep' && getopt(args.slice(1), 'eABCfmO', 'max-depth threads open-files-in-pager');
-      const more = { ...(grep && clear('max-depth threads') && holding(grep.value('e').length ? grep.value('e').length === 1 ? grep.value('e')[0] : null : grep.paths[0], grep.has('vL', 'invert-match', 'files-without-match', 'not', 'and'))),
+      const grep = first === 'grep' && getopt(args.slice(1), 'eABCfmO', 'file max-depth threads open-files-in-pager');
+      const more = { ...(grep && clear('max-depth threads') && !grep.value('f file').length && holding(grep.value('e').length ? grep.value('e').length === 1 ? grep.value('e')[0] : null : grep.paths[0], grep.has('vL', 'invert-match', 'files-without-match', 'not', 'and'))),
         ...(quiet && !budget.staged && ['ls-files', 'diff', 'grep'].includes(first) && !some(/^(?:-[a-z]*o|--(?:others|untracked|no-index|recurse-submodules|with-tree))/) &&
           // Compared with a commit it names what was there at that time.
           !(first === 'diff' && (split < 0 ? rest : rest.slice(0, split)).some(value => !value.startsWith('-'))) && { tracked: true }) };

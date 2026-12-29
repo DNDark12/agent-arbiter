@@ -419,3 +419,23 @@ test('a search over the main checkout from a worktree still knows what it remove
   assert.ok(asked || answer?.deny,name);
  }
 });
+
+test('a set of letters is read whole, however it is written',async t=>{
+ const {run,w}=await project(t,{rules:[deny('app/auth.ts')],files:['ARBITER.md','.claude/settings.json','app/auth.ts','app/[[...slug]].tsx','app/[id]-[x].tsx'],folders:['out']});
+ await all(run,'asks',['mv [[=A=]]RBITER.md out/','mv [[.A.]]RBITER.md out/','mv [A"]"]RBITER.md out/','mv [A"]"x[b]RBITER.md out/','mv []A]RBITER.md out/','mv ["]A"]RBITER.md out/','mv .claude/[[=s=]]ettings.json out/','rm [[=A=]]RBITER.md','mv {x,[A]}RBITER[.]md out/']);
+ await all(run,'blocked',['rm app/[[=a=]]uth.ts','rm app/[a"]"]uth.ts','rm app/[a]ut[h].ts','rm app/{x,[a]}ut[h].ts']);
+ // A quoted name with brackets of its own is one file.
+ await all(run,'runs',['rm "app/[[...slug]].tsx"','rm "app/[id]-[x].tsx"','echo x > "app/[[...slug]].tsx"']);
+});
+
+test('a copy that is given the name of a settings file is asked about before that file is there',async t=>{
+ const {run}=await project(t,{files:['docs/a.md','.claude/settings','ARBITER','src/a.js'],folders:['out']});
+ await all(run,'asks',['find . -name ARBITER -exec cp {} {}.md \\;','find .claude -name settings -exec cp {} {}.json \\;','find . -name settings -exec cp {} {}.json \\;','find . -name ARBITER | xargs -I{} cp {} {}.md']);
+ await all(run,'runs',['find . -name ARBITER -exec cp {} {}.bak \\;','find . -name a.md -exec cp {} {}.bak \\;','find src -name settings -exec cp {} {}.json \\;']);
+});
+
+test('git grep that reads what it looks for from a file is not known by its first word',async t=>{
+ const {w,run}=await project(t,{files:['src/a.js','.claude/agents/one.md']});await w.$.fs.write(w.root+'/.claude/agents/one.md','has foo here');
+ await all(run,'asks*',['git grep -l -f pats zzz | xargs sed -i s/foo/b/','git grep -lf pats zzz | xargs sed -i s/foo/b/','git grep -l --file=pats zzz | xargs sed -i s/foo/b/','git grep -l --file pats zzz | xargs sed -i s/foo/b/','git grep -l -f pats -e zzz | xargs sed -i s/foo/b/']);
+ await all(run,'runs',['git grep -l zzz | xargs sed -i s/foo/b/','git grep -l -e zzz | xargs sed -i s/foo/b/']);
+});

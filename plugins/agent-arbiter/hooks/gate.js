@@ -235,7 +235,14 @@ function globbed(pattern,name,anyCase){
 function nameMatches(pattern,name){
   if(!PATTERN.test(pattern))return fold(pattern)===fold(name);
   // A set of letters stands for one of them: [id].tsx, as a quoted name can be, is not every name.
-  pattern=pattern.replace(/\[[!^]?\]?(?:\[:\w+:\]|[^\]])*\]/g,'?');
+  // With more brackets, as in [[=a=]] or where one was quoted, where a set ends is not known here:
+  // from the first to the last of them it is any text.
+  const from=pattern.indexOf('['),to=pattern.lastIndexOf(']');
+  if(from>=0 && to>from){
+    const set=pattern.slice(from+1,to),one=/^[^[\]]+$/.test(set);
+    if(!one && pattern.includes('{') && /[{},]/.test(set))return true;
+    pattern=pattern.slice(0,from)+(one?'?':'*')+pattern.slice(to+1);
+  }
   // A set that is not closed, or braces that hold a range or more braces: any name.
   if(/\[|\{[^}]*(?:\{|\.\.)/.test(pattern))return true;
   // Each of {a,b} in turn; past this many, any name.
@@ -345,7 +352,8 @@ async function listsFile($,lists,folder,path){
   }catch{return true;}
 }
 // The protected file, of those that are there, that is among what a search below this folder hands on.
-async function protectedFound($,ctx,folder,only,folders=false){
+// source: the name of what is copied to a file of the name looked for, which need not be there yet.
+async function protectedFound($,ctx,folder,only,folders=false,source=null){
   const {below=0,above=Infinity,files,lists}=only,seen=new Set();
   const takes=async(path,dir)=>{
     const depth=path.split('/').length-folder.split('/').length;
@@ -362,7 +370,7 @@ async function protectedFound($,ctx,folder,only,folders=false){
   const memory=ctx.configRoot && near(ctx.configRoot+'/projects')?(await $.fs.list(ctx.configRoot+'/projects').catch(()=>[])).map(entry=>`${ctx.configRoot}/projects/${entry.name}/memory/ARBITER.md`):[];
   const single=[...checkouts].map(root=>root+'/ARBITER.md').concat(memory,ctx.home?ctx.home+'/.claude.json':[],
     ctx.configRoot?['ARBITER.md','CLAUDE.md','.claude.json'].map(name=>ctx.configRoot+'/'+name):[],roots.flatMap(root=>settings.map(name=>root+'/'+name)));
-  for(const path of single)if(within(path,folder) && await mayExist($,path) && await takes(path,false))return path;
+  for(const path of single)if(within(path,folder) && await takes(path,false) && (await mayExist($,path) || source && await mayExist($,path.slice(0,path.lastIndexOf('/')+1)+source)))return path;
   for(const root of roots)if(within(root,folder) || within(folder,root)){
     if(await takes(root,true) && await mayExist($,root))return root;
     // Below them everything counts: agents, skills with their files, and the like.
@@ -620,7 +628,8 @@ async function defaultActions($,ctx,event,settings){
       if(only && item.target!=='*')for(const {path} of wild?await spreadAll($,[start],spreadBudget):[{path:start}]){
         const {resolved,base}=await placeOf($,ctx,path,{trees});
         const hit=resolved && (wild || !protectedKind(resolved,ctx)) && await protectedFound($,base?{...ctx,root:base}:ctx,resolved,
-          item.written?{...only,name:{pattern:item.written,fold:false},lists:undefined}:only,Boolean(item.recursiveFind));
+          item.written?{...only,name:{pattern:item.written,fold:false},lists:undefined}:only,Boolean(item.recursiveFind),
+          item.written && !PATTERN.test(item.written+(only.name?.pattern ?? '*'))?only.name.pattern:null);
         if(hit)result.push({action:'file.protected',target:hit});
       }
       if(!customPaths && !(customRemovals && item.removal))continue;
@@ -713,8 +722,10 @@ async function defaultActions($,ctx,event,settings){
     // What a search hands on is looked for below its folder, by its conditions.
     if(kind==='claude' && resolved && (handed || removal && only)){
       const place=base?{...ctx,root:base}:ctx,folder=handed?resolved.slice(0,resolved.lastIndexOf('/')) || '/':resolved;
-      // A folder written with a wildcard was not looked through.
-      if(!PATTERN.test(folder) && !protectedKind(folder+'/any-other-file',place) && (handed || !await protectedFound($,place,resolved,only,!only.files)))kind=null;
+      // A folder written with a wildcard was not looked through. A copy that is given a protected name need
+      // not be there yet.
+      const name=resolved.slice(resolved.lastIndexOf('/')+1),named=handed && names.length>0 && !PATTERN.test(name) && !names.includes(name);
+      if(!named && !PATTERN.test(folder) && !protectedKind(folder+'/any-other-file',place) && (handed || !await protectedFound($,place,resolved,only,!only.files)))kind=null;
     }
     // find -name: Arbiter's files below this folder stay when none can have that name.
     if(kind==='court' && removal && only && foreignName(only) && resolved && protectedKind(resolved,ctx)!=='court')kind=null;
