@@ -250,3 +250,24 @@ test('three turns whose ends are all handled late are each judged by their own r
  await h.start('a1','3','THIRD');await h.call('a1','id');await h.call('a1','date');
  assert.deepEqual([await h.done('a1','1'),await h.done('a1','2'),await h.done('a1','3')],[{brief:'FIRST',calls:1},{brief:'SECOND',calls:1},{brief:'THIRD',calls:2}]);
 });
+
+test('the judge of a woken turn sees the earlier calls on the same request, apart from its own',async t=>{
+ const notice='<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>';
+ for(const agentId of ['a1',null]){
+  const h=await fresh(t),earlier=()=>/ALREADY JUDGED\n[^\n]*\n\n([\s\S]*?)\n\nEVIDENCE:/.exec(h.asked.at(-1))?.[1] ?? '';
+  if(agentId)await h.spawn('Fix it and run the tests',{id:agentId});
+  await h.start(agentId,'1','Fix it and run the tests');await h.call(agentId,'npm test');
+  await h.done(agentId,'1');assert.equal(earlier(),'');
+  await h.start(agentId,'2',notice);await h.call(agentId,'pwd');
+  assert.deepEqual(await h.done(agentId,'2'),{brief:'Fix it and run the tests',calls:1});
+  assert.match(earlier(),/^1\. Bash npm .* — check: test passed$/);
+  // The end of this one is not heard before the next begins.
+  await h.start(agentId,'3',notice);await h.call(agentId,'ls');
+  await h.start(agentId,'4',notice);await h.call(agentId,'date');
+  await h.done(agentId,'4');
+  assert.deepEqual(earlier().split('\n').map(line=>line.split(' ')[2]),['npm','pwd','ls']);
+  // A new request has nothing before it.
+  await h.start(agentId,'5','Something else');await h.call(agentId,'pwd');
+  await h.done(agentId,'5');assert.equal(earlier(),'');
+ }
+});

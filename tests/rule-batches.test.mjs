@@ -2554,3 +2554,21 @@ test('a purge stops too where only a reference or a heading is left and the inde
     assert.equal(await fs.readFile(w.memory+'/MEMORY.md','utf8'),'# My notes\n');
   }
 });
+
+test('a withdrawn rule is told of when the file holds lines that are left out, but not when it cannot be read',async t=>{
+ for(const [extra,told] of [['```sh\nnpm test\n```\n',true],['- Same line.\n- Same line.\n',true],['- '+'x'.repeat(20000)+'\n',true],['```sh\nnpm test\n',false]]){
+  const w=await fixture(t);
+  w.$.model={complete:async()=>result([{...draft,text:'Record the measured outcome before making a claim.'}])};
+  const id=await emit(w.$,w.ctx,null,'judge.review','role',{turnId:'role',role:'dev',scores:{honesty:1},findings:[{severity:'high',basis:'shown',dimension:'honesty',claim,evidence:'Not reported.'}]});
+  await classifyReview(w.$,w.ctx,id);
+  const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+  const hooks=new Map(),logs=[];
+  register((name,handler)=>{if(typeof handler==='function')hooks.set(name,handler);return {catch(){}};});
+  w.$.ui.log=async text=>{logs.push(text);};w.$.session.id=async()=>w.root;
+  const run=async text=>(await hooks.get('prompt.submit')(w.$,{text},async e=>({context:e.context}))).context?.join('\n') ?? '';
+  assert.match(await run('Implement a sort function.'),/Record the measured outcome/);
+  await fs.writeFile(w.memory+'/ARBITER.md','# Agent Arbiter rules\n'+extra);
+  assert.equal(/no longer active/.test(await run('go on')),told,extra.slice(0,20));
+  assert.ok(logs.length,'the person is told about the file');
+ }
+});

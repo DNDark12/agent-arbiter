@@ -157,6 +157,8 @@ async function dueUpkeep($, ctx, marker, now) {
 const OTHERS_A_DAY = 3;
 const OTHERS_DELAY_MS = 1500;
 const BETWEEN_PROJECTS_MS = 250;
+// Not every host has a clock: the work goes on without the wait.
+async function pause($, ms) { try { await $.clock.sleep(ms); } catch { /* No wait. */ } }
 async function maintainOthers($, ctx, now) {
   try {
     if (ctx.signer || ctx.authConfigured || ctx.authError) return;
@@ -169,7 +171,7 @@ async function maintainOthers($, ctx, now) {
       // The mark as it is now: a deletion that comes while others are pruned takes or changes it.
       if (now - last >= DAY_MS) waiting.push({ projectId: entry.name, last, mark: await storeMark($, { ...ctx, projectId: entry.name }).catch(() => undefined) });
     }
-    if (waiting.length) await $.clock.sleep(OTHERS_DELAY_MS);
+    if (waiting.length) await pause($, OTHERS_DELAY_MS);
     let pruned = 0;
     for (const { projectId, mark } of waiting.sort((left, right) => left.last - right.last)) {
       if (pruned === OTHERS_A_DAY) return;
@@ -184,7 +186,7 @@ async function maintainOthers($, ctx, now) {
         if (!await noteUpkeep($, other, `${folder}/${projectId}/.maintained`, String(now))) continue;
         pruned += 1;
         await pruneProject($, other, now);
-        if (pruned < OTHERS_A_DAY && waiting.at(-1)?.projectId !== projectId) await $.clock.sleep(BETWEEN_PROJECTS_MS);
+        if (pruned < OTHERS_A_DAY && waiting.at(-1)?.projectId !== projectId) await pause($, BETWEEN_PROJECTS_MS);
       } catch { /* The others are still pruned. */ }
     }
   } catch { /* As for the opened project. */ }

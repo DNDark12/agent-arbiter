@@ -2010,3 +2010,14 @@ test('the Run reviews list shows a withdrawn review without its score',async t=>
  await p.command(`finding ${id.slice(0,12)}-0 dismiss`);await p.press('refresh-rules');
  assert.match(row(),/score withdrawn/);assert.doesNotMatch(row(),/20\/100/);
 });
+
+test('every command keeps /arbiter when it is typed after the pick, and an ordinary request does not',async t=>{
+ const sent=async typed=>{const b=await messageBox(t);await b.type('/arb');b.tab('/arbiter ');await b.until(()=>b.opened.length);await b.type(typed);return b.send();};
+ for(const language of ['en','vi']){
+  setLanguage(language);
+  for(const typed of ['runtime status','runtime profile {"a":1}','grant {"a":1}','request {"a":1}','grants','revoke 12ab','laws','laws approve {"a":1}','check {}','record 12ab','verdict {}','appeal 12ab','pardon 12ab a reason','mode hardened {}','off'])
+   assert.equal(await sent(typed),'/arbiter '+typed,typed);
+  for(const typed of ['check the tests','request a review','runtime errors in the log','grant access to the bucket','laws of motion','grants for the new role'])assert.equal(await sent(typed),typed,typed);
+ }
+ setLanguage('en');
+});

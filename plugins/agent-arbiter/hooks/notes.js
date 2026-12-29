@@ -39,9 +39,10 @@ const BACKGROUND_STALE_MS=30*60*1000;
 const BACKGROUND_DISPLAY_MS=24*60*60*1000;
 export const taskId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
 
+// Where a command was started. A session keeps its commands when it moves to another folder.
 const backgroundScope=ctx=>JSON.stringify([ctx.archiveRoot,ctx.projectId,ctx.checkoutId]);
 function recordBackground($, ctx, id, running, shown = {}) {
-  const scope=backgroundScope(ctx),key=JSON.stringify([scope,ctx.sessionId,id]),prior=background.get(key);
+  const scope=backgroundScope(ctx),key=JSON.stringify([ctx.archiveRoot,ctx.sessionId,id]),prior=background.get(key);
   if (prior && (!prior.running || running)) return;
   background.set(key, {ctx,scope,id,running,...shown});
   if (background.size > 512) {
@@ -78,8 +79,10 @@ export function endBackgroundCommand($, ctx, id) {
   if (taskId(id)) recordBackground($, ctx, id, false);
 }
 
-const visibleBackground=(item,ctx)=>item.scope===backgroundScope(ctx) &&
-  (item.ctx.sessionId===ctx.sessionId || item.continuedIn===ctx.sessionId) && (!ctx.mark || item.ctx.mark===ctx.mark);
+// The mark is that of one project's records.
+const visibleBackground=(item,ctx)=>item.ctx.archiveRoot===ctx.archiveRoot &&
+  (item.ctx.sessionId===ctx.sessionId || item.continuedIn===ctx.sessionId) &&
+  (!ctx.mark || item.ctx.projectId!==ctx.projectId || item.ctx.mark===ctx.mark);
 export function backgroundOwner(ctx,id){
   return [...background.values()].find(item=>item.id===id && item.running && visibleBackground(item,ctx))?.ctx ?? ctx;
 }

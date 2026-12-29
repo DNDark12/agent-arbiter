@@ -715,6 +715,15 @@ function shellCode(name, args) {
   }
   return { code: -1, script: quoted };
 }
+// Whether claude plugin takes Arbiter away: by its name, with every other plugin, or with its marketplace.
+function turnsOffArbiter(args) {
+  const at = args.findIndex(word => /^plugins?$/.test(word.value));
+  if (at < 0 || !args.slice(0, at).every((word, index) => word.value.startsWith('-') || args[index - 1]?.value.startsWith('-'))) return false;
+  const { paths, has } = getopt(args.slice(at + 1), 's', 'scope'), [verb, ...rest] = paths.map(word => word.value);
+  const named = words => words.some(word => /^agent-arbiter(?:@.+)?$/.test(word));
+  if (verb === 'marketplace') return ['remove', 'rm'].includes(rest[0]) && named(rest.slice(1));
+  return verb === 'disable' && has('a', 'all') || ['disable', 'uninstall', 'remove'].includes(verb) && named(rest);
+}
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const DOCKER_GLOBAL_VALUE = new Set(['-H', '--host', '-c', '--context', '--config', '-l', '--log-level']);
 const COMPOSE_GLOBAL_VALUE = new Set(['-f', '--file', '-p', '--project-name', '--profile', '--env-file',
@@ -749,10 +758,17 @@ const OUTPUTS = {
   shred: args => getopt(args, 'ns', 'iterations size random-source').paths,
   sponge: args => getopt(args, '').paths,
   openssl: args => args.filter((_, at) => /^--?(?:out|keyout|CAkeyout|writerand)$/.test(args[at - 1]?.value ?? '')),
-  patch: args => { const { paths, value, has } = getopt(args, 'BdDFgiIorpVYz', 'output directory input strip fuzz prefix suffix reject-file'); return has('C', 'dry-run', 'check') ? [] : [...paths.slice(0, 1), ...value('o output')]; },
   split: args => getopt(args, 'abCnltp', 'suffix-length bytes line-bytes number lines separator filter additional-suffix').paths.slice(1, 2).map(word => ({ ...word, value: word.value + 'aa' })),
   yq: args => { const { paths, has } = getopt(args.filter((word, at) => at || !/^(?:e|ea|eval|eval-all)$/.test(word.value)), 'opI', 'output-format input-format indent expression from-file split-exp'); return has('i', 'inplace') ? args.some(word => /^(?:ea|eval-all)$/.test(word.value)) ? paths.slice(1, 2) : paths.slice(1) : []; },
 };
+// The files a formatter rewrites where it is given a folder: it passes over kinds it does not know.
+const CODE_FILES = 'js jsx cjs mjs ts tsx cts mts vue svelte astro';
+const FORMATS = {
+  __proto__: null,
+  eslint: kinds(CODE_FILES),
+  prettier: kinds(CODE_FILES + ' es6 json jsonc json5 css scss less pcss postcss html htm hbs handlebars md markdown mdx yaml yml graphql gql graphqls php twig xml toml sql prisma java rb sh'),
+};
+function kinds(endings) { return endings.split(' ').map(ending => ({ pattern: '*.' + ending, fold: true })); }
 const PACKERS = /^(?:p?g(?:un)?zip|gunzip|(?:lb|pb|b)(?:un)?zip2|(?:un)?(?:xz|lzma|zstd|lz4))$/;
 // The options of these prefixes that take the next word, and those that take one word before the command: a duration,
 // a lock file, a priority or a set of processors.
@@ -1418,6 +1434,13 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     add('file.write', word, true, base);
     if (fills) for (const item of result.actions.slice(written)) if (/\/\.claude$/i.test(item.target)) Object.assign(item, { into: ['*'], tree: true });
   };
+  // What goes through a folder it is given writes the files below it. only: which of them, and unread where
+  // it may leave some out. A pattern the tool itself reads is judged as it is written.
+  const saveBelow = (word, base, only = {}) => {
+    save(word, base);
+    if (word.found || word.value.includes('**') || !word.glob && /[*?[{]/.test(word.value)) return;
+    loses(locate(word, base).filter(place => place.target !== '*'), true, { only: { files: true, ...only } });
+  };
   const saveDownload = (word, base) => {
     const start = result.actions.length;
     save(word, base);
@@ -1852,8 +1875,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     // cargo +nightly add: the toolchain is no word of cargo's.
     if (name === 'cargo' && args[0]?.value.startsWith('+')) args.shift();
     const values = args.map(word => word.value);
-    if (name === 'claude' && values[0] === 'plugin' && ['disable','uninstall','remove'].includes(values[1]) &&
-        operands(args.slice(2)).some(word => /^agent-arbiter(?:@agent-arbiter)?$/.test(word.value))) add('file.arbiter', literalWord('agent-arbiter'));
+    if (name === 'claude' && turnsOffArbiter(args)) add('file.arbiter', literalWord('agent-arbiter'));
     // git and the shells are told apart further down; sort -o and find -fprint write.
     if (name !== 'git' && !SHELLS.has(name) && !KEEPS.has(name) || name === 'sort' && values.some(value => /^(?:--output|-[^-]*o)/.test(value)) ||
         name === 'find' && values.some(value => /^-f(?:print|ls)/.test(value))) budget.stirred = true;
@@ -1989,14 +2011,15 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
         const head = () => ({ head: budget.branch === null || budget.branch && before === '||' ? null : childDirectory || null, ...(budget.branch && { switched: budget.branch }) });
         const wide = ['--all', '--branches', '--mirror'].some(gives) || rest.some(many) || flags.some(flag => /^--recurse-submodules=(?!check$|no$)/.test(flag));
         if (force) {
-          const implicit = () => result.actions.push({ action: 'git.force-push', target: '*', ...(wide ? { head: null } : head()), ...((told || budget.moved) && { told: true }) });
-          if (!branches.length || wide) implicit();
-          else for (const word of branches) {
+          const unnamed = how => result.actions.push({ action: 'git.force-push', target: '*', ...how, ...(how && (told || budget.moved) && { told: true }) });
+          if (wide) unnamed({ head: null });
+          // --tags alone sends the tags and no branch.
+          else if (!branches.length) unnamed(rest.some(word => word.value === '--tags') ? null : head());
+          for (const word of branches) {
             const to = named(word);
-            if (['HEAD', '@'].includes(to.value) || CURRENT_BRANCH.test(to.value) || !to.literal || /[*?[]/.test(to.value)) {
-              if (to.literal && !/[*?[]/.test(to.value)) implicit();
-              else result.actions.push({ action: 'git.force-push', target: '*', head: null });
-            } else add('git.force-push', to);
+            if (!to.literal && !CURRENT_BRANCH.test(to.value) || /[*?[]/.test(to.value)) unnamed({ head: null });
+            else if (['HEAD', '@'].includes(to.value) || CURRENT_BRANCH.test(to.value)) unnamed(head());
+            else add('git.force-push', to);
           }
         }
         const push = (word, how) => result.optional.push({ action: 'git.push', target: word ? target({ ...word, value: word.value.replace(/^(?:refs\/)?heads\//, '') }, false, null) : '*', ...how,
@@ -2129,23 +2152,35 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       return;
     }
     if (name === 'chmod' || name === 'chown') {
-      const options = getopt(args, '', 'recursive reference');
-      for (const word of options.paths.slice(options.value('reference').length ? 0 : 1))
-        save(word, childDirectory, options.has('R', 'recursive'));
-      return;
-    }
-    if (name === 'patch') {
-      const { paths, has } = getopt(args, 'dFiorVpBzYglD', 'directory fuzz input output reject-file strip prefix suffix get define');
-      if (!has('', 'dry-run')) {
-        if (paths[0]) save(paths[0], childDirectory);
-        else loses(locate(here(childDirectory), childDirectory), true, { only: { files: true, unread: true } });
+      // A mode such as -w reads like an option.
+      const end = args.findIndex(word => word.value === '--');
+      const mode = name === 'chmod' ? args.findIndex((word, at) => (end < 0 || at < end) && /^-(?:[rwxXst]+|[ugo]|[0-7]+)(?:[-+=,].*)?$/.test(word.value)) : -1;
+      const { paths, has, value } = getopt(args.filter((_, at) => at !== mode), '', 'reference from');
+      // With --reference, or what macOS does to access lists by an option alone, no mode comes first.
+      const given = mode >= 0 || value('reference').length || name === 'chmod' && has('CEINi');
+      for (const word of paths.slice(given ? 0 : 1)) {
+        if (has('R', 'recursive')) saveBelow(word, childDirectory);
+        else save(word, childDirectory);
       }
       return;
     }
+    if (name === 'patch') {
+      const { paths, value, has } = getopt(args, 'BdDFgiIorpVYz', 'output directory input strip fuzz prefix suffix reject-file get define');
+      if (has('C', 'dry-run', 'check')) return;
+      const folder = value('d directory').at(-1), output = value('o output');
+      const written = output.length ? output : paths.slice(0, 1);
+      for (const word of written) save(folder && word.value !== '-' && !isAbsolute(word.value) ? below(folder, word) : word, childDirectory);
+      // The patch itself names the files.
+      if (!written.length) loses(locate(folder ?? here(childDirectory), childDirectory), true, { only: { files: true, unread: true } });
+      return;
+    }
     if (name === 'prettier' || name === 'eslint') {
-      const { paths, has } = getopt(args, 'cofr', 'config ignore-path plugin parser format rulesdir rule cache-location resolve-plugins-relative-to output-file ext');
-      if (name === 'prettier' ? has('', 'write') : has('', 'fix') && !has('', 'fix-dry-run'))
-        for (const word of paths) save(word, childDirectory);
+      const { paths, has, value } = getopt(args, name === 'eslint' ? 'cof' : '', 'config ignore-path plugin parser format rulesdir rule cache-location resolve-plugins-relative-to output-file ext');
+      if (name === 'eslint') for (const word of value('o output-file')) save(word, childDirectory);
+      if (name === 'prettier' ? !has('w', 'write') : !has('', 'fix') || has('', 'fix-dry-run')) return;
+      // eslint goes over the current folder when it is given none.
+      const over = paths.length || name === 'prettier' ? paths : [here(childDirectory)];
+      for (const word of over) if (word) saveBelow(word, childDirectory, { names: FORMATS[name], unread: true });
       return;
     }
     if (name === 'rm' || name === 'unlink') {
@@ -2249,7 +2284,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       const text = script ? scriptOf(script) : code < 0 && runsInput([first, ...args]) ? reading.text : null;
       if (text === null || script && !script.literal) result.unknown = budget.stirred = true;
       if (text !== null) {
-        const values = new Map();
+        const values = new Map(), temporary = possible({ name: 'TMPDIR' });
+        // The script gets the temporary folder this shell has.
+        if (temporary) values.set('TMPDIR', temporary);
         // Where the script leaves its positional arguments alone, bind the supplied words.
         if (script?.literal && !/(?:^|[^\w.-])(?:set|shift|eval|source|function|shopt)(?![\w.-])|[()]/.test(text))
           for (const [index, word] of args.slice(code + 1).entries()) {
@@ -2455,7 +2492,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       if (name === 'rsync' && has('n', 'dry-run', 'list-only') && !has('', 'no-dry-run', 'no-n') || name === 'install' && has('d', 'directory')) return;
       const all = [...paths, ...name === 'install' ? value('t target-directory') : []], destination = all.at(-1);
       if (all.length < 2 || name !== 'install' && elsewhere(destination)) return;
-      if (name === 'rsync' && has('', 'delete', 'delete-before', 'delete-during', 'delete-delay', 'delete-after', 'delete-excluded')) remove(destination, childDirectory);
+      if (name === 'rsync' && has('', 'del', 'delete', 'delete-before', 'delete-during', 'delete-delay', 'delete-after', 'delete-excluded', 'delete-missing-args')) remove(destination, childDirectory);
       const sources = all.slice(0, -1).map(word => name !== 'install' && elsewhere(word) ? { ...word, value: word.value.replace(/^[^/]*:/, '') } : word);
       // The files it sends from this machine are then only there.
       const moves = name === 'rsync' && has('', 'remove-source-files', 'remove-sent-files') && !all.some(elsewhere);

@@ -1035,7 +1035,8 @@ export async function purgeManagedRuleFiles($, ctx, all) {
 }
 
 async function ruleDocuments($, ctx, readGlobal = true) {
-  const warnings = [];
+  // notes: what is left out of a file that was read. warnings: what could not be read, so that nothing is known of it.
+  const warnings = [], notes = [];
   async function readRuleFile(path, read = inspectFile($, path)) {
     const file = await read;
     const lines=[];
@@ -1059,7 +1060,7 @@ async function ruleDocuments($, ctx, readGlobal = true) {
       if (hasGlobalImport(entry.text, ctx)) global = await readRuleFile(globalFile(ctx));
     } catch(error) { problem(error,globalFile(ctx),'Global Arbiter rule files could not be read.'); }
   }
-  return { project, global, warnings, hasRepo };
+  return { project, global, warnings, notes, hasRepo };
 }
 
 export async function activeRuleCatalogs($, ctx, catalogs) {
@@ -1118,10 +1119,10 @@ export function sayOnce($, key, text) {
   announced.add(canonical(key));
   try { void Promise.resolve($.ui.log('Agent Arbiter: ' + text)).catch(() => {}); } catch { /* Best effort. */ }
 }
-export function reportRuleWarnings($, { warnings, unapproved, held }) {
+export function reportRuleWarnings($, { warnings, notes = [], unapproved, held }) {
   if (held?.length) sayOnce($, ['held', held], t('pane.autoRulesHeld', { count: held.length }));
   if (unapproved) sayOnce($, [unapproved.path, unapproved.lines], t('pane.ruleLinesNotice', { count: unapproved.lines.length, path: unapproved.path }));
-  for (const text of warnings) {
+  for (const text of [...warnings, ...notes]) {
     if (Date.now() - (warnedRules.get(text) ?? 0) < 60000) continue;
     warnedRules.set(text, Date.now());
     try { void Promise.resolve($.ui.log('Agent Arbiter: ' + text)).catch(() => {}); } catch { /* Best effort. */ }
@@ -1166,8 +1167,8 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     const managed = new Map(kept.flatMap(rule => linesOf(rule).map(line => [line, rule])));
     const manual=file.lines.filter(line=>line.trim() && line!==HEADING && !managed.has(line) && !leaving.has(line));
     const tooLong=manual.filter(line=>size(line)+1>CONTEXT_LIMIT).length, duplicates=manual.length-new Set(manual).size;
-    if(tooLong)docs.warnings.push(t('pane.ruleLongLines',{count:tooLong}));
-    if(duplicates || file.codeLines)docs.warnings.push(t('pane.ruleSkippedLines',{duplicates,code:file.codeLines}));
+    if(tooLong)docs.notes.push(t('pane.ruleLongLines',{count:tooLong}));
+    if(duplicates || file.codeLines)docs.notes.push(t('pane.ruleSkippedLines',{duplicates,code:file.codeLines}));
     const reviewed = await reviewedLines(file.lines, { ...project, rules: kept }, file.written), pending = reviewed.pending.filter(line => !leaving.has(line));
     available = reviewed.approved;
     if (pending.length && !unreadable) unapproved = { path: file.path, lines: pending };
@@ -1211,5 +1212,5 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
   ]);
   return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.map(withoutMarker).join('\n') : '',
-    lines, available, managedRules, receipts, unapproved, leftOut, warnings: docs.warnings, repoRules:docs.hasRepo };
+    lines, available, managedRules, receipts, unapproved, leftOut, warnings: docs.warnings, notes: docs.notes, repoRules:docs.hasRepo };
 }

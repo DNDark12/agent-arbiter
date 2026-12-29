@@ -220,3 +220,26 @@ test('a turn that was running when the data was deleted is not saved, whatever i
   await start('late'); await call('call-late', 'late'); await complete('late-agent', 'late');
   assert.deepEqual(await turns(), ['late-agent'], 'an agent that starts after it');
 });
+
+test('a background command stays with its session when the session moves to another folder',async t=>{
+  const {register}=await import('../plugins/agent-arbiter/hooks/register.js');
+  for(const nested of [true,false]){
+    const {$,root}=await world(t),hooks=new Map();
+    const at=root+'/packages/web';await $.fs.write(at+'/a.txt','x');
+    $.session.id=async()=>root;$.session.version=async()=>({version:'2.1.358'});$.session.model=async()=>null;
+    // nested: another folder of the same repository. Otherwise another project.
+    if(nested)$.session.repo=async()=>({root});
+    $.ui={...$.ui,invalidate(){}};
+    register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
+    const first=await observationContext($);
+    await hooks.get('tool.call')($,{tool:'Bash',tool_use_id:'job',command:'npm run dev',run_in_background:true},async()=>({result:{backgroundTaskId:'moved-job'}}));
+    $.session.root=async()=>at;
+    const second=await observationContext($);
+    assert.notEqual(second.checkoutId,first.checkoutId);
+    assert.deepEqual(backgroundCommands(second).map(job=>job.id),['moved-job']);
+    await hooks.get('prompt.submit')($,{origin:{kind:'task-notification'},text:'<task-notification>\n<task-id>moved-job</task-id>\n<status>completed</status>\n</task-notification>'},async event=>event);
+    for(const ctx of [first,second])assert.equal(backgroundCommands(ctx).length,0);
+    // Its end is recorded where it was started.
+    await eventually(async()=>(await readProject($,first)).events.filter(event=>event.kind==='tool.background').map(event=>[event.data.toolCallId,event.data.status]),[['job','completed']]);
+  }
+});

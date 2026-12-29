@@ -261,3 +261,17 @@ test('data kept behind a link the person made above the Arbiter folder is still 
  await fs.rename(ctx.configRoot+'/plugins',w.root+'/elsewhere');await fs.symlink(w.root+'/elsewhere',ctx.configRoot+'/plugins');w.$.ui.ask=async(_question,options)=>options[1];
  assert.match((await w.command('purge')).text,/^Deleted/);assert.deepEqual(await fs.readdir(w.root+'/elsewhere/data/agent-arbiter/v1/events').catch(()=>[]),[]);
 });
+
+test('/arbiter off holds for this project only once it is saved',async t=>{
+ const {w,ctx}=await fresh(t);
+ t.after(()=>w.command('mode observe'));
+ const other={...ctx,projectId:'a'.repeat(64)};await saveProjectSettings(w.$,other,{mode:'enforce'});
+ for(const command of ['off','mode off']){
+  await w.command('mode enforce');await w.command(command);
+  assert.equal((await currentEnforcement(w.$,ctx)).mode,'off');
+  assert.equal((await currentEnforcement(w.$,other)).mode,'enforce');
+  // Another session turns this project on again: only the file tells.
+  await saveProjectSettings(w.$,ctx,{mode:'enforce'});
+  assert.equal((await currentEnforcement(w.$,ctx)).mode,'enforce');
+ }
+});

@@ -653,3 +653,60 @@ test('outside-write rules apply to the names copied or extracted into a director
   'tar xf fixture.tar -C '+destination+' src/a.js','tar xf fixture.tar -C '+destination,
  ]);
 });
+
+test('patch writes the file it names or its output, and only looks with a trial option',async t=>{
+ const files=['src/a.js','lib/keep.txt','.claude/settings.json'],of=rules=>project(t,{files,rules});
+ await all((await of([])).run,'asks*',['patch -o .claude/settings.json src/a.js a.diff','patch --output=.claude/settings.json src/a.js a.diff','patch -d .claude settings.json a.diff','patch -p1 -d .claude < a.diff']);
+ const {run}=await of([deny('lib/**')]);
+ await all(run,'blocked',['patch -o lib/keep.txt src/a.js a.diff','patch -l lib/keep.txt < a.diff','patch -d lib keep.txt a.diff','patch -d lib -o keep.txt ../src/a.js a.diff']);
+ await all(run,'runs',['patch -C lib/keep.txt a.diff','patch --check lib/keep.txt a.diff','patch --dry-run -p1 < a.diff','patch -o src/b.js lib/keep.txt a.diff','patch -d src a.js a.diff','patch -o - lib/keep.txt a.diff']);
+});
+
+test('a forced push is judged by every branch it names, and by none when it sends only tags',async t=>{
+ const {w,run}=await project(t,{rules:[deny('main','git.force-push')]});
+ await w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');await w.$.fs.write(w.root+'/.git/refs/heads/main','a'.repeat(40));
+ await w.$.fs.write(w.root+'/.git/config','[remote "origin"]\n\turl = x\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n');
+ await all(run,'blocked',['git push --force origin main','git push --force --recurse-submodules=on-demand origin main','git push --force origin main "$@"','git push --force origin "$@" main',
+  'git push --force --recurse-submodules=on-demand origin HEAD','git push --force origin','git push --force --tags origin main']);
+ await all(run,'asks*',['git push --force --tags origin','git push --force --tags','git push --force --all origin','git push --force --recurse-submodules=on-demand origin feature','git push --force origin feature']);
+});
+
+test('no spelling of claude plugin takes Arbiter away',async t=>{
+ const {run}=await project(t);
+ await all(run,'blocked',['claude plugin disable agent-arbiter','claude plugins disable agent-arbiter','claude plugins uninstall agent-arbiter@other','claude plugin remove -s user agent-arbiter','claude plugin disable --all','claude plugins disable -a',
+  'claude plugin disable -s user --all','claude --debug plugin disable agent-arbiter','claude plugin marketplace remove agent-arbiter','claude plugins marketplace rm agent-arbiter']);
+ await all(run,'runs',['claude plugins list','claude plugins disable another-plugin','claude plugin disable -s user another-plugin','claude plugin enable --all','claude plugin enable agent-arbiter','claude plugin update agent-arbiter',
+  'claude plugin marketplace remove another','claude plugin marketplace update agent-arbiter','claude -p "disable plugins"']);
+});
+
+test('chmod and chown are judged by the paths they change, however the mode is written',async t=>{
+ const files=['src/a.js','lib/keep.txt','.claude/settings.json'],built=await project(t,{files});
+ await all(built.run,'asks*',['chmod 600 .claude/settings.json','chmod -w .claude/settings.json','chmod -rwx,u+r .claude/settings.json','chmod -v -- -w .claude/settings.json','chmod -N .claude/settings.json','chmod --reference=src/a.js .claude/settings.json',
+  'chmod --recursive 755 .claude','chmod -R -w .claude','chown --recursive me .claude','chmod -R 755 .']);
+ const {run}=await project(t,{files,rules:[deny('lib/**')]});
+ await all(run,'blocked',['chmod 600 lib/keep.txt','chmod -w lib/keep.txt','chmod -x src/a.js lib/keep.txt','chmod -R 600 lib','chmod -R -w lib','chmod --recursive 600 .','chmod -R 600 *','chown -R me lib','chown me lib/keep.txt']);
+ await all(run,'runs',['chmod -w src/a.js','chmod -R 600 src','chmod --recursive -x src','chmod 755 .','chown -R me src']);
+});
+
+test('a formatter given a folder is asked about when a rule covers a file it would rewrite there',async t=>{
+ const files=['src/a.js','lib/a.js','.claude/settings.json','.env','docs/a.md'],built=await project(t,{files});
+ await all(built.run,'asks*',['prettier --write .','prettier -w .claude','npx prettier -w .claude/settings.json','eslint src -o .claude/settings.json']);
+ // eslint rewrites code only.
+ await all(built.run,'runs',['eslint --fix .','eslint --fix','prettier -w src docs','prettier --check .','prettier .']);
+ const {run}=await project(t,{files:files.filter(name=>!name.startsWith('.claude')),rules:[deny('lib/**'),deny('**/.env')]});
+ await all(run,'blocked',['prettier --write lib/a.js','prettier -w lib/a.js','eslint --fix lib/a.js','prettier --write "lib/**/*.js"']);
+ await all(run,'asks each time',['prettier --write .','prettier --write lib','prettier -w src lib','eslint --fix lib','eslint . --fix','eslint --fix','cd lib && npx eslint --fix .']);
+ await all(run,'runs',['prettier --write src','prettier -w docs','eslint --fix src','eslint --fix-dry-run lib','eslint lib','prettier -l lib']);
+});
+
+test('rsync is a removal under each of its delete options',async t=>{
+ const {run}=await project(t);
+ await all(run,'asks*',['rsync -a --delete src/ docs/','rsync -a --del src/ docs/','rsync -a --delete-missing-args src/ docs/']);
+ await all(run,'runs',['rsync -a src/ docs/','rsync -an --del src/ docs/']);
+});
+
+test('a script given to a shell has the temporary folder of the shell around it',async t=>{
+ const {run}=await project(t);
+ await all(run,'runs',[`bash -c 'npm test > $TMPDIR/out.txt 2>&1'`,`sh -c 'cp src/a.js "$TMPDIR/b"'`,`bash -c 'echo "$1" > "$TMPDIR/b"' _ text`,`bash -c "sh -c 'echo x > \\$TMPDIR/b'"`]);
+ await all(run,'asks*',[`export TMPDIR=.claude; bash -c 'echo x > $TMPDIR/settings.json'`,`TMPDIR=.claude bash -c 'echo x > $TMPDIR/settings.json'`]);
+});

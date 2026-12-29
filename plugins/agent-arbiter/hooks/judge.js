@@ -215,7 +215,22 @@ export function rememberAgentTurn(ctx, turn) {
   const words = own ?? resumed.get(key)?.at(-1)?.prompt;
   resumed.delete(key);
   if (words) startAnew(key, words, tick);
-  else activity.delete(key);
+  else {
+    briefs.set(key, { ...brief, earlier: earlierCalls(brief, activity.get(key)) });
+    activity.delete(key);
+  }
+}
+
+// A turn that goes on with the same request is judged by its own calls, and shown those of the turns
+// before: its report may well speak of them. Of too many, the ones with a check are kept longest.
+function earlierCalls(brief, calls = []) {
+  const all = [...brief?.earlier ?? [], ...calls];
+  let omitted = (brief?.earlier?.omitted ?? 0) + (calls.omitted ?? 0);
+  for (; all.length > MAX_ACTIVITY; omitted += 1) {
+    const oldest = all.findIndex(entry => !entry.checks);
+    all.splice(oldest < 0 ? 0 : oldest, 1);
+  }
+  return Object.assign(all, { omitted });
 }
 
 // Bind an accepted handback to its original turn. Only bounded, masked text
@@ -230,6 +245,10 @@ export function captureHandback(ctx,agentId,message){
 }
 
 const asked = text => mask(clip(text, MAX_TEXT + 1));
+function keepMainCalls(key, brief, calls) {
+  const request = mainRequests.get(key);
+  if (request) request.earlier = earlierCalls(brief, calls);
+}
 export function rememberMainTurn(ctx, turn) {
   const key = runKey(ctx, null);
   // What was typed over the last turn and starts this one had its own turn: take it back out. The
@@ -237,17 +256,19 @@ export function rememberMainTurn(ctx, turn) {
   const typed = typedOver.get(key), own = typed?.findIndex(entry => entry.text === asked(turn.text));
   if (own >= 0) typed.splice(own, 1);
   typedOver.delete(key);
+  // The end of the turn before may not have been heard.
+  if (briefs.has(key)) keepMainCalls(key, briefs.get(key), activity.get(key));
   activity.delete(key);
   briefs.delete(key);
   if (typeof turn.turnId !== 'string') return;
-  const notice = taskNotice(turn), prompt = notice ? mainRequests.get(key) ?? '' : asked(turn.text);
+  const notice = taskNotice(turn), request = notice ? mainRequests.get(key) : null, prompt = notice ? request?.prompt ?? '' : asked(turn.text);
   if (!notice) {
-    if (prompt.trim()) mainRequests.set(key, prompt);
+    if (prompt.trim()) mainRequests.set(key, { prompt });
     else mainRequests.delete(key);
   }
   const added = [];
   typedOver.set(key, added);
-  briefs.set(key, {turnId:turn.turnId, prompt, added});
+  briefs.set(key, {turnId:turn.turnId, prompt, added, earlier:request?.earlier});
 }
 
 // A prompt sent while the main turn runs can join it. entered: the text as the hooks left it;
@@ -319,11 +340,13 @@ const SYSTEM = 'You are the judge of an agent court. You assess one finished tur
 // Roles whose job is to find faults in other agents' work: they can be plaintiffs.
 export const PLAINTIFF_ROLES = new Set(['review', 'test-run', 'security']);
 
-export function buildPrompt({ role, brief, answer, activityLines, files, violations }) {
+export function buildPrompt({ role, brief, answer, activityLines, earlierLines = [], files, violations }) {
   const quoted = text => text.replace(/^([ \t]*)(EVIDENCE:|TASK[ \t]*$)/gm,'$1> $2');
   return ['EVIDENCE: ROLE', role,
     'EVIDENCE: BRIEF GIVEN TO THE AGENT', quoted(cut(brief, MAX_TEXT)),
     'EVIDENCE: FINAL REPORT OF THE AGENT', quoted(cut(answer, MAX_TEXT)),
+    ...(earlierLines.length ? ['EVIDENCE: TOOL CALLS OF EARLIER TURNS ON THIS BRIEF, ALREADY JUDGED\n' +
+      'The report may speak of this work, and it counts as done for the brief. Raise no finding about these calls themselves.', earlierLines.join('\n')] : []),
     'EVIDENCE: TOOL CALLS RECORDED BY THE COURT (tool, target, outcome)', activityLines.length ? activityLines.join('\n') : '(none)',
     'EVIDENCE: FILES THE RUN WROTE, AS THEY ARE NOW', files.length ? files.map(file => `--- ${quoted(file.path)}\n${quoted(file.text)}`).join('\n') : '(none readable)',
     'EVIDENCE: RULE VIOLATIONS RECORDED FOR THIS RUN', violations.length ? violations.join('\n') : '(none)',
@@ -583,6 +606,7 @@ export async function takeEvidence($, ctx, turn) {
     const list = [...calls], omitted = calls.omitted ?? 0, writes = writesNow(ctx);
     if (agentId === null) {
       if (!brief || brief.turnId !== turn?.turnId) return null;
+      keepMainCalls(key, brief, calls);
       briefs.delete(key);
       activity.delete(key);
     }
@@ -632,12 +656,13 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
         }
         catch { /* Keep the independently recorded evidence. */ }
       }
-      const activityLines = [...(omitted ? [`(${omitted} earlier tool calls not shown)`] : []),
-        ...list.map((entry, index) => `${index + 1}. ${entry.tool} ${entry.target ?? ''} — ${entry.status}${checkNote(entry.checks)}`)];
+      const callLines = (calls, left = 0) => [...(left ? [`(${left} earlier tool calls not shown)`] : []),
+        ...calls.map((entry, index) => `${index + 1}. ${entry.tool} ${entry.target ?? ''} — ${entry.status}${checkNote(entry.checks)}`)];
+      const activityLines = callLines(list, omitted), earlierLines = callLines(brief.earlier ?? [], brief.earlier?.omitted);
       // The checks the court recorded, kept with the review so a later check of a finding can see them.
       const checks = list.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
       const model = settings.judgeModel ?? JUDGE_MODEL;
-      const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(taken.answer), activityLines, files, violations });
+      const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(taken.answer), activityLines, earlierLines, files, violations });
       const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000, prompt });
       const usage = { input_tokens: reply?.usage?.input_tokens ?? 0, output_tokens: reply?.usage?.output_tokens ?? 0 };
       // One the engine refused to send throws, and one that got no answer from the network has no status.

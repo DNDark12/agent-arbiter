@@ -149,3 +149,13 @@ test('a project deleted while another is pruned gets nothing written back',async
   await assert.rejects(fs.stat(`${ctx.dataRoot}/events/${project(2).projectId}`),{code:'ENOENT'},`marked ${marked}, all ${all}`);
  }
 });
+
+test('projects nobody opens are pruned on a host without a clock as well',async t=>{
+ for(const clock of [undefined,{sleep:async()=>{throw new Error('No clock');}}]){
+  const {w,ctx}=await fresh(t),others=['1','2'].map(n=>({...ctx,projectId:n.repeat(64),mark:undefined}));
+  for(const other of others){await put(w,other,'tool.request',60,{},'old');await put(w,other,'judge.review',60,{},'kept');}
+  w.$.clock=clock;
+  await maintain(w.$,ctx);
+  for(const other of others)assert.deepEqual((await readProject(w.$,other)).events.map(event=>event.kind),['judge.review']);
+ }
+});

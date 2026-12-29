@@ -76,12 +76,16 @@ const COMMAND='/arbiter';
 function isCommandContinuation(text){
   const [verb='',...args]=text.trimStart().split(/\s+/);
   if(!verb)return true;
-  const primary=t('cmd.usage').split('\n')[0].split(COMMAND+' ')[1] ?? '';
-  const names=primary.split(' | ').map(part=>part.split(/\s+/,1)[0]);
+  // The second line lists the commands of the hardened runtime.
+  const names=t('cmd.usage').split('\n').flatMap(line=>(line.split(COMMAND+' ')[1] ?? '').split(' | ')).map(part=>part.split(/\s+/,1)[0]);
   if(!args.length)return names.some(name=>name.startsWith(verb));
   if(!names.includes(verb))return false;
   if(verb==='help')return args.length===1 && ['commands','advanced'].some(name=>name.startsWith(args[0]));
-  return !['off','update','quarantine','reconsider','status','verify','cleanup','docket'].includes(verb);
+  if(verb==='runtime')return ['profile','inspect','probe','bootstrap','status'].some(name=>name.startsWith(args[0]));
+  if(verb==='laws')return 'approve'.startsWith(args[0]);
+  // These take JSON: anything else after them is an ordinary message.
+  if(['grant','request','check','verdict'].includes(verb))return !args[0] || args[0].startsWith('{');
+  return !['off','update','quarantine','reconsider','status','verify','cleanup','docket','grants'].includes(verb);
 }
 // How long after the command was taken out of the message box a word counts as typed on: by hand, or
 // after it came whole from the list of commands, or once a space was heard. How long and how often the box is read for one.
@@ -602,7 +606,7 @@ async function lessonsView($,h,ctx,state,settings,data){
   ]});
 }
 async function ruleBatchesView($,h,ctx,state,data,settings){
-  const [batches,locations,catalogs,unapproved,{leftOut,warnings,repoRules}]=await Promise.all([
+  const [batches,locations,catalogs,unapproved,{leftOut,warnings,notes,repoRules}]=await Promise.all([
     pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),pendingRuleLines($,ctx),
     // What an agent every rule concerns would not get, of the very lines agents are sent.
     rulesToSupply($,ctx,'',null,false),
@@ -641,7 +645,7 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
     ...(leftOut?[h.Text({children:t('pane.rulesLeftOut',{count:leftOut})})]:[]),
     ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[]),
     ...(repoRules?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
-    ...warnings.map(text=>h.Text({children:text})),
+    ...[...warnings,...notes].map(text=>h.Text({children:text})),
     ...(catalogs.project.rules.length?[h.Button({key:'export-arbiter',label:t('pane.ruleExport'),onPress:async()=>{
       try{askConfirmation($,state,'export-arbiter',{preview:await exportRulesPreview($,ctx)});}
       catch(error){change($,state,{message:errorText(error)});}

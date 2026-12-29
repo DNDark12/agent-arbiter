@@ -1,10 +1,10 @@
 // Domain operations shared by commands and the native pane. Callers enforce
 // provenance: this module never manufactures a human command origin.
-import {updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUSY} from './project-rules.js';
+import {gateSettings,updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUSY} from './project-rules.js';
 import {forgetCaches} from './events.js';
 import {resetDiscipline} from './discipline.js';
 import {resetJudge} from './judge.js';
-import {resetEnforcement,setEmergencyOff,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
+import {emergencyStopped,resetEnforcement,setEmergencyOff,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
 import {forgetSnapshots,refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
 import {checkRuleIndex,purgeManagedRuleFiles,withRuleLock} from './rule-files.js';
@@ -14,7 +14,8 @@ export async function changeProjectMode($,ctx,mode) {
   if (!['enforce','observe','off'].includes(mode)) throw new Error('Invalid project mode');
   const saved = await updateProjectSettings($,ctx,latest=>({...latest,mode,hardened:false}));
   resetEnforcement(ctx);
-  if (mode!=='off') setEmergencyOff(false);
+  // Once saved, off holds for this project by its settings, and for no other.
+  setEmergencyOff(false);
   await refreshStatus($,ctx);
   return saved;
 }
@@ -138,6 +139,7 @@ export async function purgeData($,ctx,all=false) {
     if (!all) await held();
   };
   const joined=(before,after)=>[...new Set([...before,...after])];
+  const isOff=async()=>(await gateSettings($,ctx)).settings.mode==='off',stopped=emergencyStopped() || await isOff();
   let left=null;
   try {
     // Whoever took a lock over may have written since: once it is done, all of it is deleted again.
@@ -150,7 +152,10 @@ export async function purgeData($,ctx,all=false) {
         throw left?new Error([error.message,...leftLines(left)].join('\n')):error;
       }
     }
-  } finally { forgetCaches();resetDiscipline();resetJudge();forgetSnapshots(); }
+  } finally { forgetCaches();resetDiscipline();resetJudge();forgetSnapshots();
+    // The settings that said off may be gone: Arbiter stays off here until the person turns it on.
+    if (stopped && !await isOff()) setEmergencyOff(true);
+  }
   if (!all) await $.process.run(['/bin/rmdir',`${root}/${own}`]); // Fails when another session wrote there since.
   forgetActivity(ctx,all);
   resetEnforcement(all?null:ctx);
