@@ -256,12 +256,29 @@ export async function ruleLocations($, ctx) {
 // imports no file for the @. Backticks that do not pair up are left out.
 function quoteCode(value) {
   const parts = ((value.match(/`/g) ?? []).length % 2 || /``/.test(value) ? value.replaceAll('`', '') : value).split('`');
-  return parts.map((part, index) => index % 2 ? '`' + part + '`' : part.replace(/[\w.$]+<(?:[^<>`]|<(?:[^<>`]|<[^<>`]*>)*>)*>[\w[\]?]*|(?<=^|[\s("'])(?!\()[^\s"'`]*(?:@|<\S)[^\s"'`]*?(?=[.,;:)]*(?:[\s"']|$))/g, '`$&`')).join('');
+  return parts.map((part, index) => index % 2 ? '`' + part + '`' : part.replace(CODE, '`$&`')).join('');
 }
+// A call that follows stays with its name, empty or with arguments: @Injectable(), @Get(":id").
+const CALL = String.raw`(?:\((?:[^()\x60]|\((?:[^()\x60]|\([^()\x60]*\))*\))*\))?`;
+const CODE = new RegExp(String.raw`[\w.$]+<(?:[^<>\x60]|<(?:[^<>\x60]|<[^<>\x60]*>)*>)*>[\w[\]?]*${CALL}|(?<=^|[\s("'])(?!\()[^\s"'\x60]*(?:@|<\S)[^\s"'\x60]*?${CALL}(?=[.,;:)]*(?:[\s"']|$))`, 'g');
+// The word after an option of a secret's name reads as its value. These words are no one's password,
+// so the option before them is named, not given: it stands in backticks.
+const NAMING = new Set('on in as to the a an or and of for with from is are when at by if it this that option flag argument but because instead unless'.split(' '));
+// After one of these the secret itself may follow, unless a word of the sentence does.
+const GIVING = new Set('as to of with from is are'.split(' ')), PLAIN = new Set([...NAMING, 'not', 'never', 'only', 'avoid', 'required', 'optional']);
+// Letters with a digit, or a sign no sentence has, as in hunter2 and a&b.
+const LIKE_SECRET = /\p{L}\S*\d|\d\S*\p{L}|[&$#%^*!?=+@~|\\]/u;
+const names = rest => {
+  const words = rest.slice(0, 200).trim().split(/\s+/, 5), ends = words.map(word => /[.,;)]$/.test(word)), bare = words.map(word => word.replace(/[.,;:)]+$/, ''));
+  return NAMING.has(bare[0]) && !words.slice(1).some(word => LIKE_SECRET.test(word)) &&
+    (words.length === 1 || ends[0] || !words[0].endsWith(':') && (!GIVING.has(bare[0]) || PLAIN.has(bare[1])));
+};
+const namedOptions = value => value.split('`').map((part, index) => index % 2 ? part :
+  part.replace(/(?<![\w-])--[\w-]+(?=\s)/g, (option, at) => names(part.slice(at + option.length, at + option.length + 201)) && redact(option + ' on') !== option + ' on' ? '`' + option + '`' : option)).join('`');
 // The text a rule gets in a file, or '' when it cannot stand there.
 export function safeRuleText(given, scope) {
   if (typeof given !== 'string' || given.trim() !== given) return '';
-  const value = quoteCode(given);
+  const value = namedOptions(quoteCode(given));
   if (value.length < 12 || size(value) > 320 || /[\x00-\x1f\x7f\u2028\u2029]|<!--|-->|<\/?(?:system|antml|function|assistant|human|user)\b/i.test(value) || redact(value) !== value ||
       /^[#>*!]|\]\(|\[REDACTED/i.test(value)) return '';
   // Global guidance must be generic. The reviewer still sees and approves the text.
@@ -275,7 +292,14 @@ const sameText = (a, b) => a.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' 
 // only the lines added without a press did. Agents are not sent the marker.
 const plainLine = rule => '- ' + rule.text;
 const ruleLine = rule => plainLine(rule) + (rule.marked ? ` <!-- arbiter:${rule.id} -->` : '');
-const MARKER = / <!-- arbiter:[a-z0-9-]+ -->(?=\r?$)/gm;
+// A run of markers is read only from where it starts, so a long line takes time by its length.
+const RUN = String.raw`(?<!<!-- arbiter:[a-z0-9-]+ -->)(?: <!-- arbiter:[a-z0-9-]+ -->)+`;
+const MARKER = new RegExp(RUN + String.raw`(?=\r?$)`, 'gm'), LAST_RUN = new RegExp(RUN + '$');
+// A line that carries the same marker twice or more is read as carrying it once.
+const oneMarker = line => {
+  const text = line.trimEnd();
+  return text.replace(LAST_RUN, run => run.match(/ <!-- arbiter:[a-z0-9-]+ -->/g).filter((marker, at, all) => marker !== all[at - 1]).join('')) + line.slice(text.length);
+};
 export const withoutMarker = text => text.replace(MARKER, '');
 const carriesMarker = line => withoutMarker(line) !== line;
 // The lines that stand for a rule. The person approved the words of one that was not added
@@ -323,7 +347,7 @@ function markdownLines(text, select = line => line) {
       if (boundary && boundary[1].startsWith(fence) && !boundary[2].trim()) fence = '';
     } else if (comment || /^ {0,3}<!--/.test(line)) comment = !line.includes('-->');
     else if (boundary) fence = boundary[1];
-    else ordinary.push(select(line, index));
+    else ordinary.push(select(oneMarker(line), index, line));
   }
   if (fence || comment) throw new Error('Close the unclosed Markdown block before adding rules.');
   return ordinary;
@@ -687,6 +711,26 @@ async function takeBackRule($, ctx, catalog, rule, files, declined) {
   return next;
 }
 
+// Whether Arbiter may still have lines in a file. A reference it wrote can outlive the rules and the
+// traces, so it alone is reason to look.
+const leftSomething = (catalog, path) => Boolean(catalog.rules.length || writingOf(catalog).length || tracesOf(catalog, path).length || movedOf(catalog).length || Object.values(catalog.references ?? {}).some(Boolean));
+
+// A purge finds the rule files through the index. Where that cannot say where a project's lines are,
+// nothing may be deleted: they would stay with no catalog to tell them from the person's.
+export async function checkRuleIndex($, ctx, projectIds) {
+  let claims = null;
+  try { claims = await readJson($, memoryIndex(ctx), {}); } catch { /* Damaged. */ }
+  if (!claims || typeof claims !== 'object' || Array.isArray(claims)) throw new Error(t('cmd.purgeIndex', { path: memoryIndex(ctx) }));
+  const placed = new Set(Object.values(claims));
+  for (const projectId of projectIds) {
+    if (placed.has(projectId)) continue;
+    const path = scopePath({ ...ctx, projectId }, 'project');
+    let had = true; // A catalog that cannot be read may hold rules.
+    try { had = leftSomething(await readJson($, path, emptyCatalog())); } catch { /* As said. */ }
+    if (had) throw new Error(t('cmd.purgeNoFolder', { index: memoryIndex(ctx), path }));
+  }
+}
+
 // The user's exported repo copy is independent. Only remove exact managed
 // guidance from memory and the Global file, preserving handwritten text. Call it under the rule
 // lock and delete the catalogs under the same one: a rule saved in between would leave a line
@@ -769,8 +813,7 @@ export async function purgeManagedRuleFiles($, ctx, all) {
   async function clean(filePath, projectId, global = false, earlier = false) {
     return attempt(filePath, async () => {
       const catalog = await getCatalog($, { ...ctx, projectId }, global ? 'global' : 'project');
-      // A reference Arbiter wrote can outlive the rules and the traces, so it alone is reason to look.
-      if (!catalog.rules.length && !writingOf(catalog).length && !tracesOf(catalog, global ? undefined : filePath).length && !movedOf(catalog).length && !Object.values(catalog.references ?? {}).some(Boolean)) return null;
+      if (!leftSomething(catalog, global ? undefined : filePath)) return null;
       if (!global) {
         const directory = filePath.slice(0, -(RULE_FILE.length + 1));
         if (!await $.fs.exists(directory)) return null;
@@ -793,7 +836,9 @@ export async function purgeManagedRuleFiles($, ctx, all) {
       const gone = expected.length > 0 && !expected.some(rule => bearsMark(rule, lines));
       if (gone || strayedOf(catalog).some(item => !cameBack(catalog, lines)(item))) movedRules.push(filePath);
       // A copy in a code block, a comment or a quote, or an indented one, is left as it is, and told.
-      if (left.length || !gone && marked.some(line => next.includes(line))) unsureRules.push(filePath);
+      // So is a line that was edited and still carries the marker of a rule Arbiter knows.
+      const known = [...catalog.rules, ...(catalog.removed ?? [])].some(rule => next.includes(`<!-- arbiter:${rule.id} -->`));
+      if (left.length || !gone && known) unsureRules.push(filePath);
       // Only what this purge read is noted: another session may have saved a rule since.
       if (written.length) await note(projectId, global ? 'global' : 'project', now => ({ ...now,
         writing: writingOf(now).filter(line => !written.includes(line)),
@@ -991,7 +1036,7 @@ async function ruleDocuments($, ctx, readGlobal = true) {
   const warnings = [];
   async function readRuleFile(path, read = inspectFile($, path)) {
     const file = await read;
-    return { ...file, lines: markdownLines(file.text) };
+    return { ...file, lines: markdownLines(file.text), written: markdownLines(file.text, (_, __, line) => line) };
   }
   let project, global;
   try { project = await readRuleFile(repoFile(ctx), inspectRepo($, ctx)); }
@@ -1024,15 +1069,17 @@ export async function activeRuleCatalogs($, ctx, catalogs) {
 // A repository or an agent can put any text in the project's ARBITER.md. A line
 // reaches an agent only when it is an approved rule or the person accepted that
 // exact line for this project; the catalog keeps the digests of accepted lines.
-async function reviewedLines(lines, catalog) {
+// written: the same lines as they stand in the file, which an earlier version took the digest of.
+async function reviewedLines(lines, catalog, written = lines) {
   const managed = new Set(catalog.rules.flatMap(linesOf));
   const accepted = new Set(Array.isArray(catalog.accepted) ? catalog.accepted : []);
-  const approved = [], pending = [];
-  for (const line of new Set(lines.filter(line => line.trim() && line !== HEADING))) {
-    if (managed.has(line) || accepted.size && accepted.has(await digest(line))) approved.push(line);
-    else if (size(line) <= CONTEXT_LIMIT) pending.push(line);
+  const approved = new Set(), pending = new Set();
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim() || line === HEADING) continue;
+    if (managed.has(line) || accepted.size && (accepted.has(await digest(line)) || written[index] !== line && accepted.has(await digest(written[index])))) approved.add(line);
+    else if (size(line) <= CONTEXT_LIMIT) pending.add(line);
   }
-  return { approved, pending };
+  return { approved: [...approved], pending: [...pending].filter(line => !approved.has(line)) };
 }
 
 // Characters a person cannot see are written out, so what is accepted is what is shown.
@@ -1040,7 +1087,7 @@ export const visibleLine = line => line.replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ig
 
 export async function pendingRuleLines($, ctx) {
   const [catalog, { project }] = await Promise.all([getCatalog($, ctx, 'project'), ruleDocuments($, ctx, false)]);
-  const { pending } = await reviewedLines(project?.exists ? project.lines : [], catalog);
+  const { pending } = await reviewedLines(project?.exists ? project.lines : [], catalog, project?.written);
   return pending.length ? { path: project.path, lines: pending } : null;
 }
 
@@ -1077,10 +1124,12 @@ export function reportRuleWarnings($, { warnings, unapproved, held }) {
 
 // catalogs and withheld: what rulesToSupply (rule-batches.js) read, and the project rules in it
 // that no agent gets. Both come from one reading, so no rule appears that was not checked.
-function withinBudget(lines) {
+// The newest rule goes first, then the lines the person wrote, in file order, then the other rules,
+// the newest first: one is added at the end of the file.
+function withinBudget(rules, own = []) {
   const chosen = new Set();
   let bytes = 0;
-  for (const text of lines.map(withoutMarker).reverse()) {
+  for (const text of [...rules.slice(-1), ...own, ...rules.slice(0, -1).reverse()].map(withoutMarker)) {
     const cost = size(text) + 1;
     if (chosen.has(text) || bytes + cost > CONTEXT_LIMIT) continue;
     bytes += cost;
@@ -1094,6 +1143,7 @@ export function rulesLeftOut(rules) {
   return lines.length - withinBudget(lines).size;
 }
 
+// role null: every rule concerns the agent, as the panel counts what does not fit.
 export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false, { catalogs, withheld = new Set() } = {}) {
   const { project, global, unreadable } = catalogs ?? await promptCatalogs($, ctx);
   const lines = [], receipts = [];
@@ -1104,24 +1154,24 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
   const live = new Set(globalLines);
   const overrides = new Set(global.rules.filter(rule=>standsIn(rule,live)).map(rule=>rule.id));
   const file = docs.project;
-  let available = [], managedRules = [], unapproved = null;
+  let available = [], managedRules = [], unapproved = null, leftOut = 0;
   const kept = project.rules.filter(rule => !withheld.has(rule.id)), leaving = new Set(project.rules.filter(rule => withheld.has(rule.id)).flatMap(linesOf));
   if (file?.exists) {
     const managed = new Map(kept.flatMap(rule => linesOf(rule).map(line => [line, rule])));
-    const reviewed = await reviewedLines(file.lines, { ...project, rules: kept }), pending = reviewed.pending.filter(line => !leaving.has(line));
+    const reviewed = await reviewedLines(file.lines, { ...project, rules: kept }, file.written), pending = reviewed.pending.filter(line => !leaving.has(line));
     available = reviewed.approved;
     if (pending.length && !unreadable) unapproved = { path: file.path, lines: pending };
     const query=prompt.toLowerCase();
     const relevant = available.filter(line => {
       const rule = managed.get(line);
-      return !rule || !overrides.has(rule.id) && (rule.role === 'other' || rule.role === role ||
+      return !rule || !overrides.has(rule.id) && (role === null || rule.role === 'other' || rule.role === role ||
         rule.text.toLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 5 && query.includes(word)));
     });
     const managedCopy = file.text === fullDocument(project.rules);
     if (managedCopy) managedRules = kept.filter(rule => !overrides.has(rule.id))
       .map(rule => ({ line: ruleLine(rule), receipt: { id: rule.id, revision: rule.revision } }));
-    // Where not all of them fit, the newest go: a rule is added at the end.
-    const chosen = withinBudget(relevant);
+    const chosen = withinBudget(relevant.filter(line => managed.has(line)), relevant.filter(line => !managed.has(line)));
+    leftOut = new Set(relevant.map(withoutMarker)).size - chosen.size;
     for (const line of relevant) {
       const rule = managed.get(line);
       const text = withoutMarker(line);
@@ -1151,5 +1201,5 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
   ]);
   return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.map(withoutMarker).join('\n') : '',
-    lines, available, managedRules, receipts, unapproved, warnings: docs.warnings };
+    lines, available, managedRules, receipts, unapproved, leftOut, warnings: docs.warnings };
 }

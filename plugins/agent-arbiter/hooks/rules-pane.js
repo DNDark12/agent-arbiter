@@ -12,12 +12,12 @@ import { progressGraph, progressItems, progressTitle } from './progress-view.js'
 import { invalidateProjectScan, sharedProjectScan } from './events.js';
 import {reduceScores,allProjectScoreRows,scoreUsage} from './scoring.js';
 import {projectLessons,shareLessons,withdrawShared,unshareLessons,openLibrary,LIBRARY_REFUSED,lessonEffects,experimentResults,heldNotice} from './lessons.js';
-import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,heldRules,saveReadyRules} from './rule-batches.js';
-import {ruleCatalogs,rulesLeftOut,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
+import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,heldRules,saveReadyRules,rulesToSupply} from './rule-batches.js';
+import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,settlesReviews,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
 import {refreshStatus,diagnostics,bandSnapshot,soundsEnabled} from './status.js';
 import {settleReviews} from './auto-review.js';
-import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules} from './panel-actions.js';
+import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules,forgetAnswers} from './panel-actions.js';
 import {emergencyStopped,judging,masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
 import {COLORS,levelRow,roleIcon,svgOf} from './visuals.js';
@@ -112,7 +112,7 @@ async function saveEditor($,ctx){
   const wanted={action:editor.action,target:editor.target,effect:editor.effect};
   const saved=await mutate($,ctx,latest=>editor.original?
     updateUserRule(latest,editor.original.id,wanted,editor.original):createUserRule(latest,{...wanted,id:`user:${crypto.randomUUID()}`}));
-  if(saved){state.pages.page=0;change($,state,{editor:null,tab:'rules',group:'custom',search:''});}
+  if(saved){if(editor.original)forgetAnswers(ctx,editor.original.id);state.pages.page=0;change($,state,{editor:null,tab:'rules',group:'custom',search:''});}
 }
 async function confirmAction($,ctx){
   const state=stateFor(ctx),confirmation=state.confirm;if(!confirmation)return;
@@ -141,7 +141,10 @@ async function confirmAction($,ctx){
       const items=confirmation.batch.items.filter(item=>confirmation.scopes[item.id]!=='skip').map(item=>({...item,scope:confirmation.scopes[item.id]}));
       return t('pane.ruleBatchSaved',{count:await decideRuleBatch($,current,confirmation.batch,items)});
     }
-    if(confirmation.type==='rule-lines')return t('pane.ruleLinesSaved',{count:await acceptRuleLines($,current,confirmation.preview)});
+    if(confirmation.type==='rule-lines'){
+      const count=await acceptRuleLines($,current,confirmation.preview),{leftOut}=await rulesToSupply($,current,'',null,false);
+      return [t('pane.ruleLinesSaved',{count}),...(leftOut?[t('pane.rulesLeftOut',{count:leftOut})]:[])].join(' ');
+    }
     if(confirmation.type==='export-arbiter'){
       await exportProjectRules($,current,confirmation.preview);
       return t('pane.ruleExported');
@@ -215,7 +218,18 @@ function editorView($,h,ctx,state){
     ]}),
   ]});
 }
-function rulesView($,h,ctx,state,settings){
+// A bare name matches itself only: where it is a folder, the files in it need name/**.
+async function folderTarget($,ctx,rule){
+  if(rule.source!=='user' || rule.action!=='file.write' || rule.target.includes('*'))return null;
+  const target=rule.target,home=/^(?:~|\$HOME|\$\{HOME\})(\/.*)?$/.exec(target);
+  const paths=home?(ctx.home?[ctx.home+(home[1] ?? '')]:[]):target.startsWith('/')?[target]:
+    /^\.\.(\/|$)/.test(target)?[ctx.projectRoot+'/'+target]:[ctx.root+'/'+target,ctx.projectRoot+'/'+target];
+  for(const path of paths){
+    try{if((await $.fs.stat(path,{resolve:true})).kind==='dir')return target==='.'?'**':target+'/**';}catch{ /* Not there. */ }
+  }
+  return null;
+}
+async function rulesView($,h,ctx,state,settings){
   if(state.editor)return editorView($,h,ctx,state);
   // A wide terminal keeps a rule and what it does on one row, so a page holds more of them.
   const oneLine=state.surface==='terminal' && state.columns>=72;
@@ -223,6 +237,8 @@ function rulesView($,h,ctx,state,settings){
     (state.group==='all' || groupOf(rule)===state.group) && `${ruleLabel(rule)} ${rule.action} ${rule.target}`.toLocaleLowerCase().includes(q));
   const {visible,controls}=paged($,h,state,'page',filtered,oneLine?10:PAGE_SIZE);
   const filter=values=>{state.pages.page=0;change($,state,values);};
+  const folders=new Map();
+  for(const rule of visible){const suggest=await folderTarget($,ctx,rule);if(suggest)folders.set(rule.id,suggest);}
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Box({flexDirection:'row',flexWrap:'wrap',gap:1,children:[
       h.Input({key:'rule-search',label:t('pane.search'),value:state.search,placeholder:t('pane.searchHint'),onInput:value=>filter({search:value}),onSubmit:value=>filter({search:value})}),
@@ -236,9 +252,10 @@ function rulesView($,h,ctx,state,settings){
       h.Box({...(oneLine?{flexDirection:'row',justifyContent:'space-between',gap:2}:{flexDirection:'column'}),flexGrow:1,flexShrink:1,minWidth:0,children:[
         h.Text({bold:true,children:ruleLabel(rule)}),
         h.Text({dimColor:true,children:`${t(rule.source==='user'?'pane.group.custom':'pane.group.'+groupOf(rule))} · ${t('effect.'+rule.effect)}`}),
+        ...(folders.has(rule.id)?[h.Text({children:t('pane.folderHint',{name:rule.target,suggest:folders.get(rule.id)})})]:[]),
       ]}),
       h.Box({flexDirection:'row',gap:1,flexShrink:0,children:rule.source==='builtin'?[
-        iconButton(h,'toggle:'+rule.id,rule.enabled?'✓':'○',()=>mutate($,ctx,latest=>switchBuiltin(latest,rule.id,!rule.enabled))),
+        iconButton(h,'toggle:'+rule.id,rule.enabled?'✓':'○',async()=>{if(await mutate($,ctx,latest=>switchBuiltin(latest,rule.id,!rule.enabled)))forgetAnswers(ctx,rule.id);}),
       ]:[
         iconButton(h,'edit:'+rule.id,'✎',()=>change($,state,{editor:editorFor(rule),message:''})),
         iconButton(h,'delete:'+rule.id,'🗑︎',()=>change($,state,{confirm:{type:'delete',rule:{...rule}},message:''})),
@@ -556,11 +573,12 @@ async function lessonsView($,h,ctx,state,settings,data){
   ]});
 }
 async function ruleBatchesView($,h,ctx,state,data,settings){
-  const [batches,locations,catalogs,unapproved]=await Promise.all([
+  const [batches,locations,catalogs,unapproved,{leftOut}]=await Promise.all([
     pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),pendingRuleLines($,ctx),
+    // What an agent every rule concerns would not get, of the very lines agents are sent.
+    rulesToSupply($,ctx,'',null,false),
   ]);
   const {visible,controls}=paged($,h,state,'rule-batches',batches.filter(batch=>inScope(ctx,state,batch)));
-  const leftOut=rulesLeftOut(catalogs.project.rules);
   const automatic=paged($,h,state,'auto-rules',catalogs.project.rules.filter(rule=>rule.auto).reverse());
   const held=automatic.visible.length?await heldRules($,ctx,await data.scan,catalogs.project.rules):{ids:[]};
   return h.Box({flexDirection:'column',gap:1,children:[
@@ -703,8 +721,9 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
             ' · '+t('role.'+review.role)+' · '+t('difficulty.'+review.difficulty)}`}),
         ]}),
       ]}),
-      ...(inbox?[]:[levelRow(h,state.surface,{key:'quality',label:t('score.quality'),figure:review.quality===null?t('tbl.undetermined'):t('score.outOf100',{value:review.quality}),
-        bar:review.quality===null?null:{value:review.quality,max:100,color:COLORS.quality}},state.columns)]),
+      // A withdrawn review counts nowhere, so its score is not drawn as one.
+      ...(inbox?[]:[levelRow(h,state.surface,{key:'quality',label:t('score.quality'),figure:review.quality===null?t('tbl.undetermined'):review.disputed?t('history.qualityWithdrawn'):t('score.outOf100',{value:review.quality}),
+        bar:review.quality===null || review.disputed?null:{value:review.quality,max:100,color:COLORS.quality}},state.columns)]),
       // What waits is shown here with its two answers, so a decision needs no trip into the details.
       ...visibleFindings(review).map(finding=>h.Box({key:'open:'+finding.ref,flexDirection:'column',gap:1,children:[
         h.Text({children:`${auto?outcome(finding.state)+' · ':''}${t('severity.'+finding.severity)} · ${t('dimension.'+finding.dimension)}: ${shown(finding.claim)}`}),
@@ -767,7 +786,7 @@ async function historyView($,h,ctx,state,settings,data){
     iconButton(h,'back-history','←',()=>change($,state,{detail:null})),
     timelineRow(h,state.surface,agent,{size:32,columns:state.columns,effects:settings.effects!==false}),
     h.Text({dimColor:true,children:`${localTime(agent.startedAt)}${agent.endedAt?' → '+localTime(agent.endedAt).slice(11):''} · ${agent.agentId}`}),
-    h.Text({dimColor:true,children:parent?t('history.parent',{name:`${parent.name} · ${parent.agentId}`}):
+    h.Text({dimColor:true,children:parent?t('history.parent',{name:`${parent.task || parent.name} · ${parent.agentId}`}):
       agent.parentAgentId===null?t('history.parent',{name:t('pane.agentKind.main')}):t('history.parentUnavailable')}),
     agent.tools.length?toolUseRows(h,agent.tools):h.Text({children:t('history.noTools')}),
     ...(agent.files?[h.Text({dimColor:true,children:t('history.files',{count:agent.files})})]:[]),
@@ -1116,7 +1135,7 @@ export function registerRulesPane(on,failures=()=>0){
         if(state.confirm)body=confirmationView($,h,ctx,state);
         else if(state.tab==='progress')body=progressView($,h,ctx,state);
         else if(closed())body=h.Text({dimColor:true,children:t('pane.closedTab')});
-        else body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings,failures);
+        else body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?await rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings,failures);
       }catch(error){body=h.Text({children:errorText(error)});}
     }while(revision!==state.viewRevision);
     if(problem && !state.confirm)body=h.Box({flexDirection:'column',gap:1,children:[h.Text({children:t('pane.unavailable')}),h.Text({children:String(problem.message)}),

@@ -7,7 +7,7 @@ import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit, forgetCaches } from '../plugins/agent-arbiter/hooks/events.js';
 import { digest } from '../plugins/agent-arbiter/hooks/ledger.js';
 import { autoApproveRules, classifyReview, classifyWaiting, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, safeRuleText, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, safeRuleText, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine, withoutMarker } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { lostRecords, pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
 import { withProjectLock, updateProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
@@ -454,7 +454,7 @@ test('restoring a removed Global import or an exported project rule does not dup
 });
 
 test('purge removes the ledger and independently safe rules when a project rule file is damaged',async t=>{
- for(const failure of ['catalog','symlink','markdown','memory-index']){
+ for(const failure of ['catalog','symlink','markdown']){
   const w=await fixture(t);
   const portable={...draft,index:1,key:'state-environment',scope:'global',text:'State the environment that produced the result.'};
   w.$.model={complete:async()=>result([draft,portable])};
@@ -468,10 +468,6 @@ test('purge removes the ledger and independently safe rules when a project rule 
   const local=w.memory+'/ARBITER.md', target=w.memory+'/user.md';
   let reported=local;
   if(failure==='catalog')await fs.writeFile(w.ctx.archiveRoot+'/projects/'+w.ctx.projectId+'/rules.json','{');
-  if(failure==='memory-index'){
-   reported=w.ctx.archiveRoot+'/rule-memory.json';
-   await fs.writeFile(reported,'{');
-  }
   if(failure==='markdown')await fs.appendFile(local,'\n~~~markdown\n');
   if(failure==='symlink'){
    await fs.rename(local,target);
@@ -2360,5 +2356,192 @@ test('a purge names the file where a copy of a marked line stays, and takes ever
     const said=(await purgeData(w.$,w.ctx,true)).text,left=await fs.readFile(path,'utf8').catch(()=>'');
     assert.equal(left.includes('arbiter:check-results'),stays===true,`${scope} ${shape}: ${left}`);
     assert.equal(said.includes(path),stays===true,`${scope} ${shape}: ${said}`);
+  }
+});
+
+async function approveRules(w,count,text=i=>`Number ${i}: verify the recorded result of each step before you report it, and name the step that has no result.`){
+  for(let i=1;i<=count;i++){
+    const item={...draft,key:'rule-'+String.fromCharCode(96+i),text:text(i)};
+    w.$.model={complete:async()=>result([item])};
+    await classifyReview(w.$,w.ctx,await review(w,'t'+i,'high','shown','Finding number '+i));
+    const [batch]=await pendingRuleBatches(w.$,w.ctx,await w.events());
+    await decideRuleBatch(w.$,w.ctx,batch,batch.items);
+  }
+}
+
+test('lines the person wrote and approved are sent before the rules, and every line left out is counted',async t=>{
+  const w=await fixture(t),local=w.memory+'/ARBITER.md';
+  await approveRules(w,12);
+  const hand='- Hand: '+'keep the release notes short and say what changed for the person. '.repeat(2);
+  await fs.writeFile(local,hand+'\n'+await fs.readFile(local,'utf8'));
+  await acceptRuleLines(w.$,w.ctx,await pendingRuleLines(w.$,w.ctx));
+  const sent=await rulesForPrompt(w.$,w.ctx,'verify','other');
+  assert.ok(sent.lines.includes(hand),'the hand-written line at the top is sent');
+  assert.match(sent.text,/Number 12: /);assert.doesNotMatch(sent.text,/Number 1: /);
+  assert.equal(sent.leftOut,13-sent.lines.length);
+});
+
+test('approved hand-written lines that do not fit go in file order, and the rest are counted',async t=>{
+  const w=await fixture(t),lines=Array.from({length:30},(_,i)=>`- Hand line ${String(i+1).padStart(2,'0')}: `+'x'.repeat(60));
+  await fs.writeFile(w.memory+'/ARBITER.md',lines.join('\n')+'\n');
+  assert.equal(await acceptRuleLines(w.$,w.ctx,await pendingRuleLines(w.$,w.ctx)),30);
+  const sent=await rulesForPrompt(w.$,w.ctx,'verify','other');
+  assert.equal(sent.lines[0],lines[0]);
+  assert.deepEqual(sent.lines,lines.slice(0,sent.lines.length));
+  assert.ok(sent.lines.length<30);
+  assert.equal(sent.leftOut,30-sent.lines.length);
+  // The count for the panel: every approved line, whatever an agent's role or prompt.
+  assert.equal((await rulesForPrompt(w.$,w.ctx,'',null)).leftOut,30-sent.lines.length);
+});
+
+test('a rule line with its marker twice counts as that rule and goes with a purge',async t=>{
+  const w=await fixture(t),local=w.memory+'/ARBITER.md';
+  await approveRules(w,2);
+  const text=await fs.readFile(local,'utf8'),marker=' <!-- arbiter:rule-a -->';
+  assert.ok(text.includes(marker));
+  await fs.writeFile(local,text.replace(marker,marker+marker+marker));
+  const sent=await rulesForPrompt(w.$,w.ctx,'verify','other');
+  assert.equal(sent.lines.length,2);assert.doesNotMatch(sent.text,/arbiter:/);
+  assert.equal(await pendingRuleLines(w.$,w.ctx),null);
+  w.$.ui.ask=async (_,options)=>options[1];
+  const answer=(await w.command('purge all')).text;
+  assert.ok(await deleted(local),answer);
+});
+
+test('a purge names a file where the marker of a known rule is left',async t=>{
+  for(const edit of [line=>line.replace('- ','- Always '),line=>line.replace(/( <!--.*)$/,'$1 (mine)'),line=>line+' <!-- arbiter:rule-b -->']){
+    const w=await fixture(t),local=w.memory+'/ARBITER.md';
+    await approveRules(w,2);
+    const lines=(await fs.readFile(local,'utf8')).split('\n'),at=lines.findIndex(line=>line.includes('arbiter:rule-a '));
+    lines[at]=edit(lines[at]);
+    await fs.writeFile(local,lines.join('\n'));
+    w.$.ui.ask=async (_,options)=>options[1];
+    const answer=(await w.command('purge all')).text;
+    assert.ok((await fs.readFile(local,'utf8')).includes('arbiter:rule-a'));
+    assert.ok(answer.includes(local),answer);
+  }
+});
+
+test('a purge of one project deletes nothing when the rule memory index is a link',async t=>{
+  const w=await fixture(t),index=w.ctx.archiveRoot+'/rule-memory.json',moved=w.root+'/moved-index.json';
+  await approveRules(w,1);
+  await fs.rename(index,moved);await fs.symlink(moved,index);
+  w.$.ui.ask=async (_,options)=>options[1];
+  await assert.rejects(purgeData(w.$,w.ctx),/rule-memory\.json is a link/);
+  assert.ok((await ruleCatalogs(w.$,w.ctx)).project.rules.length);
+  assert.ok((await w.events()).length);
+});
+
+test('a rule keeps a call with empty parentheses or arguments whole, and may name a secret option',()=>{
+  for(const [given,stored] of [
+    ['use @Injectable() for services','use `@Injectable()` for services'],
+    ['Decorate each service with @Injectable().','Decorate each service with `@Injectable()`.'],
+    ['Call @Get(":id") on each route.','Call `@Get(":id")` on each route.'],
+    ['Wrap it in @Inject(forwardRef(() => Store)) there.','Wrap it in `@Inject(forwardRef(() => Store))` there.'],
+    ['Call useState<string>() for a name.','Call `useState<string>()` for a name.'],
+    ['Read the types (see @types/node) first.','Read the types (see `@types/node`) first.'],
+    ['Never pass a secret behind --password on the command line.','Never pass a secret behind `--password` on the command line.'],
+    ['Never pass --token in a shell command.','Never pass `--token` in a shell command.'],
+    ['Give --client-secret as, never in, a variable.','Give `--client-secret` as, never in, a variable.'],
+    ['Prefer a file to --password or --token.','Prefer a file to `--password` or --token.'],
+  ]){
+    assert.equal(safeRuleText(given,'project'),stored,given);
+    assert.equal(safeRuleText(stored,'project'),stored,'twice: '+given);
+  }
+  for(const given of ['Log in with --password hunter2 on the host.','Log in with --password theSecret9 then.','Run it with --token abc123def456.'])
+    assert.equal(safeRuleText(given,'project'),'',given);
+});
+
+test('approved hand-written lines never crowd out the newest rule',async t=>{
+  const w=await fixture(t),local=w.memory+'/ARBITER.md';
+  await approveRules(w,3);
+  const hand=Array.from({length:14},(_,i)=>`- Hand line ${String(i+1).padStart(2,'0')}: `+'x'.repeat(70));
+  await fs.writeFile(local,await fs.readFile(local,'utf8')+hand.join('\n')+'\n');
+  await acceptRuleLines(w.$,w.ctx,await pendingRuleLines(w.$,w.ctx));
+  const sent=await rulesForPrompt(w.$,w.ctx,'verify','other');
+  assert.match(sent.text,/Number 3: /);assert.doesNotMatch(sent.text,/Number 1: /);
+  assert.ok(sent.lines.includes(hand[0]));
+  assert.equal(sent.leftOut,17-sent.lines.length);
+});
+
+test('a line of markers is read in time that grows with its length',async t=>{
+  const w=await fixture(t),local=w.memory+'/ARBITER.md';
+  const line=(count,unit=' <!-- arbiter:a -->')=>'- Text'+unit.repeat(count)+'x';
+  const spent=async work=>{const start=process.cpuUsage();await work();return process.cpuUsage(start).user/1000;};
+  for(const [name,unit] of [['same',' <!-- arbiter:a -->'],['two',' <!-- arbiter:a --> <!-- arbiter:a --> <!-- arbiter:b -->'],['spaces','    ']]){
+    const count=name==='same'?27000:name==='two'?9000:100000;
+    for(const [what,work] of [['sent text',n=>withoutMarker(line(n,unit))],
+      ['prompt',async n=>{await fs.writeFile(local,line(n,unit)+'\n');await rulesForPrompt(w.$,w.ctx,'verify','other');}]]){
+      const long=await spent(()=>work(count));
+      if(long<100)continue;
+      const short=await spent(()=>work(count/4));
+      assert.ok(long<1000 && long<short*13,`${name}, ${what}: ${long} ms, a quarter of it ${short} ms`);
+    }
+  }
+});
+
+test('a secret option is named only before a whole word, never before a value that starts like one',()=>{
+  for(const given of ['Log in with --password this.is.my.secret now.','Log in with --password as;dlkfj9X now.','Log in with --token to:k8Jd93hs in the shell.','Log in with --password a.Secret9x in the shell.','Log in with --password on)Zq8 then.'])
+    assert.equal(safeRuleText(given,'project'),'',given);
+  assert.equal(safeRuleText('Never pass --password on.','project'),'Never pass `--password` on.');
+});
+
+test('an approved hand-written line that ends twice in an unknown marker stays approved',async t=>{
+  const w=await fixture(t),local=w.memory+'/ARBITER.md',line='- Keep the notes short. <!-- arbiter:mine --> <!-- arbiter:mine -->';
+  await fs.writeFile(local,line+'\n');
+  const catalog=w.ctx.archiveRoot+'/projects/'+w.ctx.projectId+'/rules.json';
+  // As version 1.7.16 stored it: the digest of the line as it stands.
+  await fs.mkdir(catalog.slice(0,catalog.lastIndexOf('/')),{recursive:true});
+  await fs.writeFile(catalog,JSON.stringify({rules:[],references:{},accepted:[await digest(line)]}));
+  const sent=await rulesForPrompt(w.$,w.ctx,'verify','other');
+  assert.equal(sent.lines.length,1);assert.doesNotMatch(sent.text,/arbiter:/);
+  assert.equal(await pendingRuleLines(w.$,w.ctx),null);
+});
+
+test('a purge deletes nothing when the rule memory index cannot say where rule lines are',async t=>{
+  const damage={'broken':path=>fs.writeFile(path,'{"broken'),'a list':path=>fs.writeFile(path,'[]'),'null':path=>fs.writeFile(path,'null'),
+    'a folder':async path=>{await fs.rm(path);await fs.mkdir(path);},'empty':path=>fs.writeFile(path,'{}'),'missing':path=>fs.rm(path)};
+  for(const [name,change] of Object.entries(damage))for(const all of [false,true]){
+    const w=await fixture(t),index=w.ctx.archiveRoot+'/rule-memory.json';
+    await approveRules(w,1);await change(index);
+    w.$.ui.ask=async (_,options)=>options[1];
+    await assert.rejects(purgeData(w.$,w.ctx,all),error=>error.message.includes('rule-memory.json') && /Nothing was deleted/.test(error.message),name+' '+all);
+    assert.ok((await ruleCatalogs(w.$,w.ctx)).project.rules.length,name);
+    assert.ok((await w.events()).length,name);
+    assert.match(await fs.readFile(w.memory+'/ARBITER.md','utf8'),/Number 1/);
+  }
+});
+
+test('a project that never had rules is purged with no index at all',async t=>{
+  for(const all of [false,true]){
+    const w=await fixture(t);
+    await fs.rm(w.ctx.archiveRoot+'/rule-memory.json');await review(w,'t1');
+    w.$.ui.ask=async (_,options)=>options[1];
+    assert.equal((await purgeData(w.$,w.ctx,all)).deleted,true);
+    assert.deepEqual(await w.events(),[]);
+  }
+});
+
+test('an option of a secret is not named where the words after it may give the secret',()=>{
+  for(const given of ['The staging --password is Tr0ub4dor&3 for now.','Set --token to abcdef123456 before a run.','Log in with --password as Tr0ub4dor then.','The staging --password is hunter for now.','The --password for staging is hunter2 now.',
+    'Log in with --password as: hunter for now.','The --password is the hunter2 of staging.','Set --password to be hunter2 there.','Log in with --password on hunter&x then.'])
+    assert.equal(safeRuleText(given,'project'),'',given);
+  for(const [given,kept] of [['Never pass --token to the command line.','Never pass `--token` to the command line.'],['State what --password is for, in the guide.','State what `--password` is for, in the guide.'],['Use --token in CI, never in 2 places.','Use `--token` in CI, never in 2 places.']])
+    assert.equal(safeRuleText(given,'project'),kept);
+});
+
+test('a purge stops too where only a reference or a heading is left and the index names no folder',async t=>{
+  for(const all of [false,true]){
+    const w=await fixture(t),index=w.ctx.archiveRoot+'/rule-memory.json',kept=await fs.readFile(index,'utf8');
+    await fs.writeFile(w.memory+'/MEMORY.md','# My notes\n');
+    await publishRuleSelections(w.$,w.ctx,[{id:'rule-a',scope:'project',text:'Confirm the tool result before reporting.',role:'other',auto:true}],async()=>true);
+    await removeAutoRule(w.$,w.ctx,'rule-a');
+    assert.equal((await ruleCatalogs(w.$,w.ctx)).project.rules.length,0);
+    await fs.writeFile(index,'{}');w.$.ui.ask=async (_,options)=>options[1];
+    await assert.rejects(purgeData(w.$,w.ctx,all),/Nothing was deleted[^]*MEMORY\.md/);
+    // With the index back, the purge takes the reference and the heading along.
+    await fs.writeFile(index,kept);
+    assert.equal((await purgeData(w.$,w.ctx,all)).deleted,true);
+    assert.equal(await fs.readFile(w.memory+'/MEMORY.md','utf8'),'# My notes\n');
   }
 });

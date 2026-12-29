@@ -2,6 +2,7 @@
 // update it with the Claude Code CLI. The new version loads after a restart.
 import { t } from './i18n.js';
 import { configRoot } from './context.js';
+import { repositoryRoot, sameRepository } from './forensics.js';
 
 const TIMEOUT_MS = 120000;
 const OFFICIAL_PLUGIN = 'agent-arbiter@agent-arbiter';
@@ -30,18 +31,31 @@ async function candidates($) {
   } catch { return [[], []]; }
 }
 
-// Two projects can have the same version from the same folder: the one that is open counts, then the
-// person's own installation. null when neither tells.
+// The same place in another checkout of the repository. Two folders of one checkout are not that.
+async function otherCheckout($, session, installed) {
+  if (!await sameRepository($, session, installed)) return false;
+  const here = await repositoryRoot($, session), there = await repositoryRoot($, installed);
+  return here !== there && (session.slice(here.length) + '/').startsWith(installed.slice(there.length) + '/');
+}
+
+// Two projects can have the same version from the same folder: the one that is open counts, or another
+// the person's own installation or the managed one, then one for another checkout of its repository,
+// the running copy first. null when none tells.
 export async function currentInstall($) {
   const [running, beside] = await candidates($);
   let project = '';
   try { project = trim(await $.session.root()); } catch { /* Only the installations tell. */ }
   const found = [...running, ...beside];
-  const scoped = found.filter(entry => ['local', 'project'].includes(entry.scope) &&
-    trim(entry.projectPath) && (project + '/').startsWith(trim(entry.projectPath) + '/'));
-  scoped.sort((left, right) => trim(right.projectPath).length - trim(left.projectPath).length ||
+  const own = found.filter(entry => ['local', 'project'].includes(entry.scope) && trim(entry.projectPath));
+  let scoped = own.filter(entry => (project + '/').startsWith(trim(entry.projectPath) + '/'));
+  const personal = found.find(entry => entry.scope === 'user') ?? found.find(entry => entry.scope === 'managed');
+  // A linked worktree can lie beside its project.
+  const elsewhere = !scoped.length && !personal && project;
+  if (elsewhere) for (const entry of own) if (await otherCheckout($, project, trim(entry.projectPath))) scoped.push(entry);
+  const runs = entry => Number(Boolean(elsewhere) && running.includes(entry));
+  scoped.sort((left, right) => runs(right) - runs(left) || trim(right.projectPath).length - trim(left.projectPath).length ||
     Number(right.scope === 'local') - Number(left.scope === 'local'));
-  return scoped[0] ?? found.find(entry => entry.scope === 'user') ?? null;
+  return scoped[0] ?? personal ?? null;
 }
 
 async function runningVersion($) {

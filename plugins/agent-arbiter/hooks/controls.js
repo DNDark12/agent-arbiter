@@ -1,5 +1,5 @@
 import {ruleLabel,t} from './i18n.js';
-import {INVALID_PREFERENCES,gateSettings,listRules,loadProjectSettings,updateProjectSettings} from './project-rules.js';
+import {INVALID_PREFERENCES,autoReviews,gateSettings,listRules,loadProjectSettings,updateProjectSettings} from './project-rules.js';
 import {openRulesPane} from './rules-pane.js';
 import { profileRuntime, bootstrapRuntime, probeRuntime, runtimeReady, hardLawBackup, inspectRuntime } from './runtime.js';
 import { handleCaseCommand } from './court.js';
@@ -23,6 +23,8 @@ import { ROLES, roleOf } from './roles.js';
 import { reduceReviews, judgeUsage, reviewTable, decideFinding, decideExemplar } from './judge.js';
 import { updatePlugin } from './update.js';
 import { redact } from './privacy.js';
+import {pendingRuleLines} from './rule-files.js';
+import {pendingRuleBatches} from './rule-batches.js';
 
 const staleSources = new Set();
 const HUMAN = new Set(['composer', 'bridge']);
@@ -32,13 +34,28 @@ const usage = () => t('cmd.usage');
 function reply(value) { return { text: typeof value === 'string' ? value : canonical(value) }; }
 function key(ctx) { return `${ctx.projectId}:${ctx.sessionId}`; }
 function trusted(e) { return HUMAN.has(e.origin?.kind); }
+// What waits for the person beside what the band counts: as in the panel's inbox.
+async function unsettledLines($, ctx) {
+  const lines = [], add = (text, command = null) => lines.push({text,command,waiting:true});
+  if (ctx.preferencesError) add(t('overview.settingsDamaged'));
+  const pending = await pendingRuleLines($,ctx).catch(()=>null);
+  if (pending) add(t('pane.ruleLinesWaiting',{count:pending.lines.length}));
+  if (!autoReviews(ctx.preferences)) {
+    const events = await readProject($,ctx).then(read=>read.events).catch(()=>[]);
+    const examples = reduceReviews(events,ctx.projectId).filter(review=>review.exemplar.state==='candidate').length;
+    if (examples) add(t('overview.examples',{count:examples}),'findings');
+    const batches = await pendingRuleBatches($,ctx,events).catch(()=>[]);
+    if (batches.length) add(t('pane.ruleBatchesWaiting',{count:batches.length}));
+  }
+  return lines;
+}
 // The panel in words, for a host that draws none: what waits and how the session goes, then the
 // commands that say more. Written as markdown, which an editor renders and a console still reads.
 async function textPanel($, ctx, rulesPage = null, failure = null) {
   const mode = (await currentEnforcement($,ctx)).mode;
   const title = 'Agent Arbiter · '+t('pane.modeLabel.'+mode);
   if (rulesPage === null) {
-    const lines = await waitingLines($,ctx);
+    const lines = [...await waitingLines($,ctx),...await unsettledLines($,ctx)];
     return [title,'',...(lines.some(line=>line.waiting)?[]:['- '+t('overview.calm')]),
       ...lines.map(({text,command})=>'- '+text+(command?' · `/arbiter '+command+'`':'')),'',
       ...['rules','status','docket','findings','citizens','help commands'].map(command=>`- \`/arbiter ${command}\` ${t('cmd.editor.'+command)}`),'',
@@ -53,7 +70,7 @@ async function textPanel($, ctx, rulesPage = null, failure = null) {
     const label = redact(ruleLabel(rule));
     return `- ${effect} · \`${rule.id}\` · ${rule.source==='user'?'`'+label+'`':label}`;
   });
-  return [title,t('cmd.editorRules',{page,pages}),'',...items,
+  return [title,t('cmd.editorRules',{page,pages}),'',...(ctx.preferencesError?[t('overview.settingsDamaged'),'']:[]),...items,
     ...(page<pages?['',t('cmd.editorRulesNext',{page:page+1})]:[])].join('\n');
 }
 // Markdown joins lines that follow each other, and reads <id> as a tag. Where no pane can be drawn
@@ -172,8 +189,13 @@ export async function handleCourt($, e) {
   const split = args.indexOf(' ');
   const command = split<0 ? args : args.slice(0,split);
   const body = split<0 ? '' : args.slice(split+1).trim();
-  const mutation = ['off','mode','grant','request','revoke','release','role','finding','exemplar','purge','update'].includes(command) || (command==='judge' && ['on','off'].includes(body)) || (command==='lessons' && /^(on|off|share|unshare|experiment)(\s|$)/.test(body)) || (command==='laws' && body.startsWith('approve')) || ['cleanup','quarantine'].includes(command) || (command==='runtime' && !body.startsWith('profile') && !['status','inspect'].includes(body));
+  // lessons changes something by its first word only, which is read the same way here and below.
+  const words = body.split(/\s+/).filter(Boolean);
+  const mutation = ['off','mode','grant','request','revoke','release','role','finding','exemplar','purge','update'].includes(command) || (command==='judge' && ['on','off'].includes(body)) || (command==='lessons' && ['on','off','share','unshare','experiment'].includes(words[0])) || (command==='laws' && body.startsWith('approve')) || ['cleanup','quarantine'].includes(command) || (command==='runtime' && !body.startsWith('profile') && !['status','inspect'].includes(body));
   if (mutation && !trusted(e)) return reply(t('cmd.human'));
+  // An ordinary message can end up behind /arbiter: what acts at once takes no further words.
+  if (body && ['off','update','quarantine'].includes(command) || command==='release' && /^all\s/.test(body) ||
+      ['finding','exemplar','role'].includes(command) && body.split(/\s+/).length>2) return reply(usage());
   // Emergency switch takes effect even when context or disk is unavailable.
   if (command==='off' || (command==='mode' && body==='off')) setEmergencyOff(true);
   let ctx;
@@ -238,32 +260,33 @@ export async function handleCourt($, e) {
     }
     if(command==='lessons'){
       const settings=await loadProjectSettings($,ctx);
-      if(['experiment on','experiment off'].includes(body)){
-        const on=body.endsWith('on');
+      const [verb,target]=words,said=words.join(' ');
+      const picks=words.length===2 && (verb==='share' || verb==='unshare');
+      if(!picks && !['','on','off','library','experiment on','experiment off'].includes(said))return reply(usage());
+      if(verb==='experiment'){
+        const on=target==='on';
         await updateProjectSettings($,ctx,latest=>({...latest,lessonExperiment:on}));
         return reply(t('cmd.experimentSwitch',{state:t(on?'cmd.on':'cmd.off')}));
       }
-      if(['on','off'].includes(body)){
-        await updateProjectSettings($,ctx,latest=>({...latest,lessons:body==='on'}));
-        return reply(t('cmd.lessonsSwitch',{state:t('cmd.'+body)}));
+      if(['on','off'].includes(said)){
+        await updateProjectSettings($,ctx,latest=>({...latest,lessons:said==='on'}));
+        return reply(t('cmd.lessonsSwitch',{state:t('cmd.'+said)}));
       }
-      if(body==='library'){
+      if(said==='library'){
         const library=await openLibrary($,ctx);
         return reply(library.length?[t('cmd.libraryHead'),...library.map(entry=>`${entry.id} · ${entry.agentName} (${entry.role}) · ${entry.text}`)].join('\n'):t('cmd.libraryNone'));
       }
-      if(body.startsWith('unshare')){
-        const removed=await unshareLessons($,ctx,body.slice('unshare'.length).trim());
+      if(verb==='unshare'){
+        const removed=await unshareLessons($,ctx,target);
         return reply(removed.length?t('cmd.unshared',{count:removed.length}):t('cmd.unshareNone'));
       }
       const lessons=await projectLessons($,ctx,settings);
-      if(body.startsWith('share')){
-        const wanted=body.slice('share'.length).trim();
-        const chosen=wanted==='all'?lessons.filter(lesson=>!lesson.held):lessons.filter(lesson=>wanted.length>=4 && lesson.id.startsWith(wanted));
+      if(verb==='share'){
+        const chosen=target==='all'?lessons.filter(lesson=>!lesson.held):lessons.filter(lesson=>target.length>=4 && lesson.id.startsWith(target));
         if(!chosen.length)return reply(t('cmd.lessonNone'));
         const added=await shareLessons($,ctx,chosen);
         return reply(added.length?t('cmd.shared',{count:added.length}):t('cmd.sharedNone'));
       }
-      if(body)return reply(usage());
       const events=(await readProject($,ctx)).events,discipline=await disciplineState($,ctx);
       const experiment=settings.lessonExperiment || events.some(event=>event.kind==='spawn.result' && event.data?.lessonsHeldOut)?experimentResults(events,ctx.projectId,discipline):null;
       return reply(lessonTable(lessons,lessonEffects(events,ctx.projectId,lessons,discipline),settings.lessons,experiment));
@@ -384,10 +407,12 @@ export async function handleCourt($, e) {
   } catch (error) {
     if (error?.code === LIBRARY_REFUSED) return reply(error.message);
     const damaged = error?.code === INVALID_PREFERENCES || ctx?.preferencesError && error?.message === ctx.preferencesError.message;
+    // Where no panel can be drawn, /arbiter rules cannot reset them.
+    const broken = damaged ? t(await editorOnly($) ? 'overview.settingsDamaged' : 'cmd.settingsDamaged') : '';
     if (emergencyStopped()) {
       if (ctx) await refreshStatus($,ctx);
-      return reply(t('cmd.offUnavailable')+(damaged ? '\n'+t('cmd.settingsDamaged') : ''));
+      return reply(t('cmd.offUnavailable')+(broken ? '\n'+broken : ''));
     }
-    return reply(t(damaged ? 'cmd.settingsDamaged' : 'cmd.failed'));
+    return reply(broken || t('cmd.failed'));
   }
 }

@@ -404,8 +404,9 @@ export function switchBuiltin(settings, id, on) {
 
 // A search tests the same few rules on thousands of files.
 const expressions = new Map();
-function expressionOf(pattern) {
-  if (expressions.has(pattern)) return expressions.get(pattern);
+function expressionOf(pattern, anyCase) {
+  const key = (anyCase ? 'i:' : 'c:') + pattern;
+  if (expressions.has(key)) return expressions.get(key);
   let expression = '';
   for (let index = 0; index < pattern.length; index += 1) {
     const character = pattern[index];
@@ -417,10 +418,13 @@ function expressionOf(pattern) {
     else expression += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
   if (expressions.size >= 500) expressions.clear();
-  expressions.set(pattern, new RegExp(`^${expression}$`));
-  return expressions.get(pattern);
+  expressions.set(key, new RegExp(`^${expression}$`, anyCase ? 'i' : ''));
+  return expressions.get(key);
 }
-const matches = (pattern, target) => expressionOf(pattern).test(normalizeTarget(target));
+// Paths go by whatever case and Unicode form, as most macOS and Windows disks do: a folder that is not there yet
+// has no spelling to look up. It can only protect more, never less.
+const matches = (pattern, target, path) => path ? expressionOf(pattern.normalize('NFC'), true).test(normalizeTarget(target).normalize('NFC')) : expressionOf(pattern, false).test(normalizeTarget(target));
+export const PATH_ACTIONS = new Set(['file.write', 'fs.remove', 'git.discard', 'file.external', 'file.protected', 'file.arbiter']);
 
 // A command pattern is literal text where * stands for any run of characters.
 function matchesCommand(pattern, command) {
@@ -432,8 +436,10 @@ export function ruleApplies(rule, action) {
   if (action?.action !== rule.action) return false;
   const target = typeof action.target === 'string' ? action.target : '';
   if (rule.action === COMMAND_ACTION) return matchesCommand(rule.target, target);
-  return matches(rule.target, target) ||
-    (typeof action.relativeTarget === 'string' && matches(rule.target, action.relativeTarget));
+  const path = PATH_ACTIONS.has(rule.action);
+  // hits: the rules the gate has found to name this place by another path.
+  return Boolean(action.hits?.includes(rule.id)) || matches(rule.target, target, path) ||
+    (typeof action.relativeTarget === 'string' && matches(rule.target, action.relativeTarget, path));
 }
 
 // effect is what the gate does: allow, ask, or deny. severe marks a jail rule.

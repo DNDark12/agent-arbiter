@@ -13,7 +13,8 @@ const shortModel = model => typeof model === 'string' ? model.replace(/^claude-/
 export function runFacts(agent) {
   return [t('history.status.' + runState(agent)), durationText(agent.durationMs), t('history.calls', { count: agent.calls }),
     ...(agent.violations.length ? [t('history.violations', { count: agent.violations.length })] : []),
-    ...(agent.quality !== null ? [t('history.quality', { value: agent.quality })] : [])].filter(Boolean).join(' · ');
+    ...(agent.quality !== null ? [t('history.quality', { value: agent.quality })] : []),
+    ...(agent.withdrawn ? [t('history.qualityWithdrawn')] : [])].filter(Boolean).join(' · ');
 }
 
 // agent: a run from sessionTimeline, or a period of the main thread ({ main: true, model, turns, calls }).
@@ -21,9 +22,11 @@ export function timelineRow(h, surface, agent, { tree = null, hasChildren = fals
   const Svg = svgOf(h, surface), main = agent.main === true;
   const root = main || agent.missingParent === true, parents = tree?.ancestors.map(row => row.nextSibling) ?? [];
   const color = main ? '#E9A23B' : agent.missingParent ? RUN_COLORS.unfinished : RUN_COLORS[runState(agent)] ?? RUN_COLORS.done;
-  const name = main ? t('pane.agentKind.main') : tree ? `${agent.name} · ${agent.agentId.slice(0, 8)}` : agent.name;
+  // A run leads with its task, the type beside it. In the tree the id tells two alike apart.
+  const label = agent.task || agent.name;
+  const name = main ? t('pane.agentKind.main') : tree ? `${label} · ${agent.agentId.slice(0, 8)}` : label;
   const facts = main ? [shortModel(agent.model), t('history.turns', { count: agent.turns }), t('history.calls', { count: agent.calls })].filter(Boolean).join(' · ')
-    : [shortModel(agent.model), runFacts(agent)].filter(Boolean).join(' · ');
+    : [agent.task ? agent.name : '', shortModel(agent.model), runFacts(agent)].filter(Boolean).join(' · ');
   // A narrow panel puts what does not fit on the next line; the branch line follows it down.
   const cells = Math.max(12, columns - 5 - (tree ? 3 * (parents.length + 1) : 0));
   const rows = agent.missingParent || !(root || tree) ? 1 : wrappedRows([name, ...(main ? [] : [t('role.' + agent.role)]), facts], cells, Boolean(Svg));
@@ -92,7 +95,7 @@ export function sessionProgressDetails(h, timeline, contextPercent) {
 
 const timeOfCheck = at => new Date(at).toLocaleString(currentLanguage() === 'vi' ? 'vi-VN' : undefined, { hour12: false });
 export function historyCheckRows(h, checks, agents) {
-  const names = new Map(agents.map(agent => [agent.agentId, agent.name]));
+  const names = new Map(agents.map(agent => [agent.agentId, agent.task || agent.name]));
   return checks.map(check => {
     const agent = check.agentId ? [names.get(check.agentId), check.agentId.slice(0, 8)].filter(Boolean).join(' · ') : t('pane.agentKind.main');
     const status = check.resolvedAt !== null ? 'resolved' : check.outcome;

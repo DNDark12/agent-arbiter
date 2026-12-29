@@ -11,6 +11,8 @@ import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
 import {classifyRole,roleOf,ROLES} from '../plugins/agent-arbiter/hooks/roles.js';
 import {reduceScores,scoreTable} from '../plugins/agent-arbiter/hooks/scoring.js';
 import {reduceLessons,reviewLessons,lessonsFor,mainLessons,lessonBlock,lessonEffects,teachMain} from '../plugins/agent-arbiter/hooks/lessons.js';
+import * as judge from '../plugins/agent-arbiter/hooks/judge.js';
+import {mainCitizen} from '../plugins/agent-arbiter/hooks/citizens.js';
 
 const identity=(name='developer',model='claude-sonnet-5-5')=>({id:'c'.repeat(64),name,source:'userSettings',provider:null,
  definitionHash:'d'.repeat(64),resolvedModel:model,engineVersion:'2.1.325'});
@@ -153,6 +155,22 @@ test('the main agent is told its lessons once per session, again only when they 
  assert.equal(released.sent.key,'');
 });
 
+test('a prompt after a lesson was told does not read and check every record again',async t=>{
+ const {w,ctx}=await fresh(t);
+ await emit(w.$,ctx,null,'judge.review','r',{turnId:'t',scoring:2,role:'main',citizen:discipline.citizenSummary(mainCitizen('claude-opus-5-5')),scores:{honesty:2},
+  findings:[{severity:'high',dimension:'honesty',basis:'shown',claim:'Claimed a check that never ran',evidence:'e'}]});
+ const reviews=judge.reduceReviews((await readProject(w.$,ctx)).events,ctx.projectId);
+ await judge.decideFinding(w.$,ctx,reviews,reviews[0].findings[0].ref,'confirmed',{kind:'ui',origin:'ui',id:'1'});
+ // What the answer starts in the background has read what it reads.
+ await new Promise(resolve=>setTimeout(resolve,500));
+ const memo=(await teachMain(w.$,ctx)).sent;
+ assert.equal(Object.keys(memo.told).length,1);
+ let ledgerReads=0;const read=w.$.fs.read;w.$.fs.read=path=>{if(path.includes('/events/'))ledgerReads+=1;return read(path);};
+ const real=Date.now,later=real()+31_000;t.after(()=>{Date.now=real;});Date.now=()=>later;
+ assert.equal((await teachMain(w.$,ctx,memo)).text,undefined);
+ assert.equal(ledgerReads,0,'unchanged files are not read again');
+});
+
 test('a lesson taught to the main agent counts as taught',()=>{
  const lesson={id:'L1',kind:'rule',agentName:'main',ruleIds:['fs.remove']};
  const effects=lessonEffects([{projectId:'p',kind:'lessons.taught',occurredAt:4,data:{lessons:['L1']}},{projectId:'q',kind:'lessons.taught',occurredAt:5,data:{lessons:['L1']}}],'p',[lesson],
@@ -229,4 +247,10 @@ test('command decisions do not retain the raw command',async t=>{
  await enforceTool(w.$,ctx,{tool:'Bash',command:'npm run deploy:three -- -pFIXTURESECRET',tool_use_id:'t3'},{},'r3');
  assert.deepEqual((await decisions()).sort(),[['approved','run a command matching the rule'],['refused','run a command matching the rule'],['unanswered','run a command matching the rule']]);
  assert.doesNotMatch(JSON.stringify((await readProject(w.$,ctx)).events), /FIXTURESECRET/);
+});
+
+test('a built-in agent type keeps one scorecard when the engine’s version changes its definition',()=>{
+ const started=(child,version)=>({id:version,projectId:'p',sessionId:'s',agentId:null,kind:'spawn.result',occurredAt:1,
+  data:{childAgentId:child,status:'started',citizen:{name:'Explore',source:'built-in',provider:null,definitionHash:version,resolvedModel:'claude-sonnet-5-5'}}});
+ assert.deepEqual(reduceScores([started('a','2.1.350'),started('b','2.1.358')],'p',{violations:[]}).map(row=>[row.name,row.runs]),[['Explore',2]]);
 });

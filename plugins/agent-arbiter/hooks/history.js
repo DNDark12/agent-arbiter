@@ -202,6 +202,14 @@ function mergedIntervals(intervals) {
   return merged;
 }
 
+// What Arbiter or the person settles about a session later is no activity in it.
+const later = kind => /^(?:rule|judge|discipline\.released|lessons)(?:\.|$)/.test(kind);
+// The events a session is timed by: all of them when it holds nothing else.
+function activityOf(events) {
+  const own = events.filter(event => !later(event.kind));
+  return own.length ? own : events;
+}
+
 export function sessionMetrics(events) {
   if (!events.length) return null;
   const turns = events.filter(event => event.kind === 'turn.complete');
@@ -221,7 +229,8 @@ export function sessionMetrics(events) {
     const reported = turns.flatMap(({ data }) => keys.map(key => data.usage?.[key]).filter(value => Number.isFinite(value) && value >= 0));
     return reported.length ? reported.reduce((sum, value) => sum + value, 0) : null;
   }
-  return { elapsedMs: events.at(-1).occurredAt - events[0].occurredAt, workMs: spans.length ? workMs : null,
+  const active = activityOf(events);
+  return { elapsedMs: active.at(-1).occurredAt - active[0].occurredAt, workMs: spans.length ? workMs : null,
     waitMs: waits.length || events[0].data.progress === 1 ? waitMs : null,
     input: total(['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']),
     cached: total(['cache_read_input_tokens']), output: total(['output_tokens']),
@@ -362,6 +371,8 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
     return {
       agentId, parentAgentId: request && request.agentId !== first.agentId ? undefined : first.agentId,
       period: periodOf.get(request ?? first) ?? null,
+      // A resume without a description of its own goes on with the first task.
+      task: requests.get(latest.data.spawnAttemptId)?.data.task ?? request?.data.task ?? null,
       name, startedAt, endedAt: end?.occurredAt ?? null, status,
       model: end?.data.model ?? latest.data.citizen?.resolvedModel ?? first.data.citizen?.resolvedModel ?? null,
       role: first.data.profile?.runRole ?? roleOf(name), difficulty: first.data.profile?.difficulty ?? null,
@@ -370,13 +381,14 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       files: [...new Set(calls.map(event => event.data.file?.path).filter(path => typeof path === 'string'))].length,
       violations: violations.map(record => ({ id: record.id, sanction: record.sanction, status: record.status, ruleIds: record.ruleIds ?? [] })),
       detained: violations.some(record => record.sanction === 'detain' && record.status === 'active'),
-      quality: review?.quality ?? null, reviewId: review?.id ?? agentReviews.at(-1)?.id ?? null,
+      quality: review?.disputed ? null : review?.quality ?? null, withdrawn: Boolean(review?.disputed && review.quality !== null), reviewId: review?.id ?? agentReviews.at(-1)?.id ?? null,
       findings: [...(review ? [review] : []), ...agentReviews.filter(item => item.plaintiff)].flatMap(item =>
         item.findings.filter(finding => ['open', 'confirmed'].includes(finding.state)).map(finding => ({ ref: finding.ref, state: finding.state, severity: finding.severity, claim: finding.claim }))),
     };
   });
+  const active = activityOf(list);
   return {
-    sessionId, startedAt: list[0].occurredAt, endedAt: list.at(-1).occurredAt,
+    sessionId, startedAt: active[0].occurredAt, endedAt: active.at(-1).occurredAt,
     periods, agents,
     ...(includeProgress ? { metrics: sessionMetrics(list), checks: verificationHistory(list) } : {}),
   };
@@ -422,8 +434,6 @@ export function agentTreeRows(agents, periods = []) {
 
 // The project's sessions, newest first, with how many agents each sent.
 export function recentSessions(events, projectId, limit = 20) {
-  // What Arbiter or the person settles about a session later is no activity in it.
-  const later = kind => /^(?:rule|judge|discipline\.released|lessons)(?:\.|$)/.test(kind);
   const sessions = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.projectId !== projectId || typeof event.sessionId !== 'string') continue;

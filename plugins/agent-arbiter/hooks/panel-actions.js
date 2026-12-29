@@ -7,7 +7,7 @@ import {resetJudge} from './judge.js';
 import {resetEnforcement,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
 import {forgetSnapshots,refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
-import {purgeManagedRuleFiles,withRuleLock} from './rule-files.js';
+import {checkRuleIndex,purgeManagedRuleFiles,withRuleLock} from './rule-files.js';
 import {forgetActivity} from './notes.js';
 
 export async function changeProjectMode($,ctx,mode) {
@@ -16,6 +16,12 @@ export async function changeProjectMode($,ctx,mode) {
   resetEnforcement(ctx);
   await refreshStatus($,ctx);
   return saved;
+}
+
+// An answer "for the session" was given to a rule as it stood: switched or edited, it asks again.
+export function forgetAnswers(ctx,ruleId) {
+  const allowed=sessionAllows.get(consentScope(ctx));
+  for (const key of allowed ?? []) if (JSON.parse(key)[0]===ruleId) allowed.delete(key);
 }
 
 export async function resetRules($,ctx) {
@@ -91,10 +97,13 @@ async function purgePlan($,ctx,root,all) {
   // is on now. quarantine: damaged records set aside. reservations: slots held for replacements.
   const stores=['v1',...(await namedFolders($,`${root}/v2`)).map(anchor=>`v2/${anchor}`)],ids=new Set([id]);
   await present($,`${root}/v1`);
+  // The index names the folders whose rule files a purge clears: without it, lines would stay.
+  if (!all) await present($,`${root}/v1/rule-memory.json`);
   await noLinks($,all?[root]:[`${root}/v1/projects/${id}`]);
   for (const store of stores) for (const kind of kinds) for (const name of await namedFolders($,`${root}/${store}/${kind}`)) if (all) ids.add(name);
   for (const name of await namedFolders($,`${root}/v1/projects`)) if (all) ids.add(name);
   if (!all) await noLinks($,stores.flatMap(store=>kinds.map(kind=>`${root}/${store}/${kind}/${id}`)));
+  await checkRuleIndex($,ctx,[...ids]);
   return {ids:[...ids].sort(),ledgers:all?stores.map(store=>[store,kinds]):stores.flatMap(store=>kinds.map(kind=>[`${store}/${kind}`,[id]]))};
 }
 

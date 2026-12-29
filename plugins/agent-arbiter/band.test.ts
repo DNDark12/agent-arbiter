@@ -180,6 +180,13 @@ test('the open list releases a detainee in place, after the person says so once 
   for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
   band = await $.ui.mount({ ...BAND, surface: 'terminal' })
   await band.press({ key: 'band-toggle-jail' })
+  // Its details are the penalties in force, where each can be lifted.
+  await band.press({ key: 'band-open' })
+  for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
+  expect((await pane.find({ key: 'violation-filter' }))?.props.value).toBe('active')
+  await pane.unmount()
   const release = (await band.findAll({ type: 'Button' })).find(node => String(node.props.key ?? node.key).startsWith('release:'))
   expect(release).toBeDefined()
   const key = String(release!.props.key ?? release!.key)
@@ -244,6 +251,8 @@ test('VS Code and the terminal open the agents under the band by a press', async
 
 test('a background command shows in the band by name and running time, on the desktop and in a terminal', async ($, on) => {
   world(on)
+  const opened: string[] = []
+  on('ui.open', (_$, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
   on('tool.call', (_$, e) => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'task-' + e.tool_use_id } }))
   await $.tool.call({ tool: 'Bash', tool_use_id: 'sweeps', command: 'sleep 60', description: 'Run the randomised sweeps on the final code', run_in_background: true })
   for (const surface of ['desktop', 'terminal'] as const) {
@@ -257,6 +266,11 @@ test('a background command shows in the band by name and running time, on the de
     expect(await band.find({ text: 'Run the randomised sweeps on the final code' })).toBeDefined()
     expect(await band.find({ key: 'command-time:background:task-sweeps' })).toBeDefined()
     expect(await band.find({ key: 'band-hide' })).toBeDefined()
+    // The panel is one press away, whatever the band shows.
+    await band.press({ key: 'band-open' })
+    for (let n = 0; n < 400 && !opened.length; n++) await new Promise(resolve => setTimeout(resolve, 2))
+    expect(opened).toEqual(['arbiter-rules'])
+    opened.length = 0
     await band.unmount()
   }
 })

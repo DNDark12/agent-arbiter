@@ -205,9 +205,13 @@ export async function projectLessons($, ctx, settings, adviceOnly = false, snaps
   return [...lessons, ...fromReviews];
 }
 
+// How long the check before a prompt takes an unchanged record as verified. A file that changed
+// is read at once; what enforces a rule reads with the ledger's own, shorter time.
+const ADVICE_LEASE_MS = 60 * 60 * 1000;
+
 // One reading of the ledger for everything that is asked of it before an agent is taught.
-async function teachingRecord($, ctx) {
-  const { events, invalid } = await readProject($, ctx);
+async function teachingRecord($, ctx, maxAge) {
+  const { events, invalid } = await readProject($, ctx, false, maxAge);
   return { events, losses: await lostOrUnread($, ctx, invalid), reviews: reduceReviews(events, ctx.projectId), discipline: await disciplineState($, ctx, true, false, events) };
 }
 
@@ -365,7 +369,7 @@ export async function teachMain($, ctx, sent = null, ruleSignature) {
   const version = lessonVersion(), told = Object.entries(sent?.told ?? {}), before = sent?.withdrawn ?? {};
   const changed = !sent || sent.version !== version || sent.ruleSignature !== ruleSignature;
   if (!changed && !told.length && !Object.keys(before).length) return { sent };
-  const record = await teachingRecord($, ctx).catch(() => null);
+  const record = await teachingRecord($, ctx, ADVICE_LEASE_MS).catch(() => null);
   const all = record ? await projectLessons($, ctx, settings, false, record) : [];
   // What cannot be checked now is neither taught nor called withdrawn: the next prompt looks again.
   const unread = !record || all.some(lesson => lesson.held === 'unread');

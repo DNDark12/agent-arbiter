@@ -128,3 +128,18 @@ test('replies of the hardened commands follow the chosen language and keep their
  const keywords=text=>text.replace(/<[^>]*>|\[(?:reason|lý-do)\]|^[^/]*/g,'');
  for(const index of [0,1])assert.equal(keywords(said.en[index]),keywords(said.vi[index]));
 });
+
+test('dismissing a finding withdraws the lesson already shared from it',async t=>{
+ const {world}=await import('./fixtures.mjs'),w=await world(t);
+ const {observationContext}=await import('../plugins/agent-arbiter/hooks/context.js'),{emit,readProject}=await import('../plugins/agent-arbiter/hooks/events.js');
+ const {citizenSummary,resetDiscipline}=await import('../plugins/agent-arbiter/hooks/discipline.js'),{reduceReviews}=await import('../plugins/agent-arbiter/hooks/judge.js');
+ const {openLibrary}=await import('../plugins/agent-arbiter/hooks/lessons.js');
+ resetDiscipline();const ctx=await observationContext(w.$);
+ const citizen=citizenSummary({id:'x',name:'dev',source:'userSettings',provider:null,definitionHash:'d'.repeat(64),resolvedModel:'m'});
+ await emit(w.$,ctx,null,'judge.review','r',{turnId:'t',scoring:2,role:'dev',citizen,scores:{honesty:2},findings:[{severity:'high',dimension:'honesty',basis:'shown',claim:'Claimed',evidence:'e'}]});
+ const ref=reduceReviews((await readProject(w.$,ctx)).events,ctx.projectId)[0].findings[0].ref;
+ await w.command('finding '+ref+' confirm');await w.command('lessons share all');
+ assert.equal((await openLibrary(w.$,ctx)).length,1);
+ await w.command('finding '+ref+' dismiss');
+ assert.equal((await openLibrary(w.$,ctx)).length,0);
+});

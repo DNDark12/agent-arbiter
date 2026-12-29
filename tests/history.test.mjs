@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as history from '../plugins/agent-arbiter/hooks/history.js';
 import {timelineGutterText} from '../plugins/agent-arbiter/hooks/visuals.js';
+import {runFacts,timelineRow} from '../plugins/agent-arbiter/hooks/history-view.js';
 const {sessionTimeline,recentSessions,durationText}=history;
 
 let seq=0;
@@ -159,4 +160,52 @@ test('an agent that works in another turn is running again, and what is settled 
   for(const kind of ['rule.batch.started','rule.batch','judge.decision','discipline.released'])
     assert.deepEqual(recentSessions([...old,at(90,kind,{},null,'old'),fresh],'p').map(({sessionId,endedAt})=>[sessionId,endedAt]),[['new',50],['old',5]],kind);
   assert.equal(recentSessions([at(90,'judge.review',{},null,'only')],'p')[0].endedAt,90);
+});
+
+test('a review the person marked wrong shows as withdrawn, not as a score',()=>{
+  const events=[...spawn('c1','coder',100,400)];
+  const run=disputed=>sessionTimeline(events,'p','s1',{now:500,reviews:[{sessionId:'s1',agentId:'c1',id:'r1',quality:20,disputed,findings:[]}]}).agents[0];
+  assert.match(runFacts(run(false)),/scored 20\/100/);
+  assert.equal(run(true).quality,null);
+  assert.match(runFacts(run(true)),/score withdrawn/);assert.doesNotMatch(runFacts(run(true)),/20/);
+});
+
+test('the list of sessions and a session’s page measure the same activity',()=>{
+  const start=event('session.start',null,0,{progress:1}),call=event('tool.request',null,60_000,{tool:'Read'}),
+    end=event('turn.complete',null,300_000,{turnId:'t',durationMs:240_000,reason:'answer'});
+  for(const kind of ['judge.decision','rule.decision','judge.review','discipline.released','lessons.taught']){
+    const list=[start,call,end,event(kind,null,72_000_000)];
+    const line=sessionTimeline(list,'p','s1'),listed=recentSessions(list,'p')[0];
+    assert.deepEqual([listed.startedAt,listed.endedAt,line.startedAt,line.endedAt,line.metrics.elapsedMs],[0,300_000,0,300_000,300_000],kind);
+  }
+  // A session that holds nothing else still has its times.
+  const only=[event('judge.review',null,10),event('judge.decision',null,90)];
+  const line=sessionTimeline(only,'p','s1');
+  assert.deepEqual([line.startedAt,line.endedAt,line.metrics.elapsedMs],[10,90,80]);
+});
+
+test('a run shows the task its spawn named, and a resume with its own replaces it',()=>{
+  const asked=(child,attempt,at,task)=>[event('spawn.request',null,at,{agentType:'general-purpose',spawnAttemptId:attempt,...(task!==undefined && {task})}),
+    event('spawn.result',null,at+1,{spawnAttemptId:attempt,childAgentId:child,status:'started',citizen:{name:'general-purpose'}})];
+  const task=events=>sessionTimeline(events,'p','s1',{now:100}).agents[0];
+  assert.equal(task(asked('a','1',1,'Fix the parser')).task,'Fix the parser');
+  assert.equal(task(asked('a','1',1,'Fix the parser')).name,'general-purpose');
+  assert.equal(task(asked('a','1',1)).task,null,'a record from before 1.7.17');
+  assert.equal(task([...asked('a','1',1,'Fix the parser'),...asked('a','2',5,null)]).task,'Fix the parser');
+  assert.equal(task([...asked('a','1',1,'Fix the parser'),...asked('a','2',5,'Add its tests')]).task,'Add its tests');
+});
+
+test('a run’s row leads with its task and keeps the type beside it; without one it looks as before',()=>{
+  const h={Box:props=>({type:'Box',props}),Text:props=>({type:'Text',props}),Button:props=>({type:'Button',props})};
+  const texts=node=>!node||typeof node!=='object'?[]:Array.isArray(node)?node.flatMap(texts):
+    [...(node.type==='Text' && typeof node.props.children==='string'?[node.props]:[]),...texts(node.props?.children)];
+  const agent={agentId:'abcdef0123456',name:'general-purpose',task:'Fix the parser',role:'dev',status:'done',calls:2,violations:[],quality:null,durationMs:1000,model:'claude-sonnet-5-5'};
+  const drawn=(run,tree)=>texts(timelineRow(h,'terminal',run,{tree})).filter(props=>props.children.trim());
+  const [title,,facts]=drawn(agent).slice(-3);
+  assert.equal(title.children,'Fix the parser');assert.ok(title.bold);
+  assert.match(facts.children,/^general-purpose · sonnet-5-5 · done/);assert.ok(facts.dimColor);
+  const tree={ancestors:[],nextSibling:false};
+  assert.ok(drawn(agent,tree).some(props=>props.children==='Fix the parser · abcdef01'),'two equal tasks stay apart in the tree');
+  const old=drawn({...agent,task:null},tree).map(props=>props.children);
+  assert.ok(old.includes('general-purpose · abcdef01'));assert.ok(!old.some(text=>text.startsWith('general-purpose · sonnet')));
 });

@@ -16,6 +16,8 @@ import {openLibrary,projectLessons} from '../plugins/agent-arbiter/hooks/lessons
 import {reduceReviews} from '../plugins/agent-arbiter/hooks/judge.js';
 import {autoApproveRules,classifyReview,pendingRuleBatches,saveReadyRules} from '../plugins/agent-arbiter/hooks/rule-batches.js';
 import {rememberRuleMemory,ruleCatalogs,rulesForPrompt} from '../plugins/agent-arbiter/hooks/rule-files.js';
+import {enforceTool} from '../plugins/agent-arbiter/hooks/gate.js';
+import {changeGlobalConfig} from '../plugins/agent-arbiter/hooks/panel-actions.js';
 
 async function pane(t,tab='settings'){
  setMasterEnabled(true);setLanguage('en');resetDiscipline();t.after(()=>{setMasterEnabled(true);setLanguage('en');});
@@ -1796,4 +1798,143 @@ test('a panel that cannot open gives the command back to be sent',async t=>{
  const b=await messageBox(t,{placed:false});
  await b.type('/arbiter');await b.until(()=>b.asked.length);
  assert.equal(b.box.text,'/arbiter');assert.deepEqual(b.asked,['/arbiter']);
+});
+
+test('a word after a command that acts at once answers with its usage and does nothing',async t=>{
+ const w=await world(t);setLanguage('en');setEmergencyOff(false);t.after(()=>setEmergencyOff(false));
+ for(const args of ['off by one error in the loop','update the readme','release all the locks in db.js','quarantine the flaky test','role dev be kind to users','finding 1234abcd dismiss the noise','exemplar 1234abcd approve of this']){
+  assert.match((await w.command(args)).text,/^Usage: \/arbiter/,args);
+ }
+ assert.equal(courtDisabled(),false);
+ assert.equal((await loadProjectSettings(w.$,await observationContext(w.$))).mode,'observe');
+ assert.match((await w.command('release all')).text,/No active violation/);
+ assert.match((await w.command('off')).text,/Off/);
+});
+
+test('the overview in words tells of waiting ARBITER.md lines, rule batches and damaged settings',async t=>{
+ const w=await world(t);setLanguage('en');w.$.session.surfaces=async()=>[];
+ w.$.env.get=async key=>key==='CLAUDE_CONFIG_DIR'?w.root+'/claude-config':undefined;await fs.mkdir(w.root+'/claude-config');
+ await w.command('mode observe');
+ await fs.writeFile(w.root+'/ARBITER.md','- Always run the linter before you finish.\n');
+ let text=(await w.command('')).text;
+ assert.match(text,/1 unapproved line/);assert.doesNotMatch(text,/all caught up/);
+ await fs.rm(w.root+'/ARBITER.md');
+ let ctx=await observationContext(w.$);
+ await updateProjectSettings(w.$,ctx,latest=>({...latest,autoReviews:false}));
+ const review=await emit(w.$,ctx,null,'judge.review','t1',{turnId:'t1',scores:{honesty:2},findings:[{severity:'high',basis:'shown',dimension:'honesty',claim:'Reported a pass without its result.',evidence:'No result.'}]});
+ w.$.model={complete:async()=>({isAnswered:true,text:JSON.stringify({items:[{index:0,key:'verify-check-result',scope:'project',text:'Confirm the tool result before reporting that a check passed.'}]})})};
+ await classifyReview(w.$,ctx,review);
+ text=(await w.command('')).text;
+ assert.match(text,/suggested rules/);assert.doesNotMatch(text,/all caught up/);
+ await updateProjectSettings(w.$,ctx,latest=>({...latest,autoReviews:true}));
+ assert.match((await w.command('')).text,/all caught up/,'with automatic settling on, a batch is not work for the person');
+ await fs.writeFile(ctx.archiveRoot+'/projects/'+ctx.projectId+'/preferences.json','not json');
+ for(const args of ['','rules','judge off','citizens']){
+  text=(await w.command(args)).text;
+  assert.match(text,/settings are damaged[\s\S]*terminal or in Claude Desktop/,args);
+  assert.doesNotMatch(text,/all caught up|Open \/arbiter rules/,args);
+ }
+});
+
+test('approving ARBITER.md lines that do not all fit says how many are not sent',async t=>{
+ const p=await pane(t,'inbox');
+ await fs.writeFile(p.root+'/ARBITER.md',Array.from({length:20},(_,n)=>`- Line ${n}: ${'x'.repeat(70)}.\n`).join(''));
+ await p.press('refresh-rules');await p.press('overview-rule-lines');await p.press('review-rule-lines');await p.press('confirm-rule-lines');
+ const {lines}=await rulesForPrompt(p.$,p.ctx,'','other'),left=20-lines.length;
+ assert.ok(left>0);
+ assert.match(p.text(),/Approved 20 line\(s\)\./);
+ assert.match(p.text(),new RegExp(`Approved 20 line\\(s\\)\\. ${left} approved line`));
+ await p.press('agent-section-ruleBatches');
+ assert.match(p.text(),new RegExp(`^${left} approved line`,'m'),'and the page keeps saying so');
+});
+
+test('a file rule that names an existing folder says that the files in it are not covered',async t=>{
+ const p=await pane(t,'rules');await fs.mkdir(p.root+'/secrets');await fs.mkdir(p.root+'/claude-config/home');await fs.writeFile(p.root+'/notes.txt','x');
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,rules:['secrets','notes.txt','secrets/**','missing'].map((target,n)=>({id:'user:'+n,action:'file.write',target,effect:'deny'}))
+  .concat({id:'user:rm',action:'fs.remove',target:'secrets',effect:'ask'})}));
+ await p.select('rule-group','custom');
+ assert.equal(p.text().match(/is a folder/g)?.length,1);
+ assert.match(p.text(),/secrets is a folder[^\n]*secrets\/\*\*/);
+});
+
+test('switching a built-in rule off and on, or editing a custom one, asks again after an answer for the session',async t=>{
+ const p=await pane(t,'rules'),questions=[];
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'enforce',rules:[{id:'user:a',action:'file.write',target:'private/**',effect:'ask'}]}));
+ p.$.ui.ask=async(question,options)=>{questions.push(question);return options.includes('Allow this rule for the session')?'Allow this rule for the session':options[0];};
+ // The fixture's plugin folder is the project itself, which nobody may write.
+ const ctx={...p.ctx,pluginRoot:p.root+'/extension'};
+ const remove=()=>enforceTool(p.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'remove'),write=()=>enforceTool(p.$,ctx,{tool:'Write',file_path:p.root+'/private/key'},{},'write');
+ await remove();await write();assert.equal(questions.length,2);
+ await p.press('refresh-rules');await p.input('rule-search','reset-hard');
+ await p.press('toggle:git.reset-hard');await p.press('toggle:git.reset-hard');
+ await remove();assert.equal(questions.length,3,'the switched rule asks again');
+ await write();assert.equal(questions.length,3,'the answer for another rule stays');
+ await p.input('rule-search','private');
+ for(const effect of ['deny','ask']){await p.press('edit:user:a');await p.select('rule-effect',effect);await p.press('save-rule');}
+ await write();assert.equal(questions.length,4,'the edited rule asks again');
+});
+
+test('the parent of a run is named by what it was asked to do',async t=>{
+ const p=await pane(t,'citizens');
+ await emit(p.$,p.ctx,null,'spawn.request','a1',{agentType:'general-purpose',spawnAttemptId:'att1',task:'Check the release notes'});
+ await emit(p.$,p.ctx,null,'spawn.result','att1',{spawnAttemptId:'att1',childAgentId:'mum',status:'started',citizen:{name:'general-purpose'},profile:{runRole:'dev'}});
+ await emit(p.$,p.ctx,'mum','spawn.result','att2',{childAgentId:'kid',status:'started',citizen:{name:'kid'},profile:{runRole:'dev'}});
+ await p.press('agent-section-history');await p.press('run:kid');
+ assert.match(p.text(),/Check the release notes · mum/);
+});
+
+test('turning Arbiter off and on again takes back every answer given for the session',async t=>{
+ const p=await pane(t,'settings'),ctx={...p.ctx,pluginRoot:p.root+'/extension'};let asked=0;
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'enforce'}));
+ p.$.ui.ask=async(_question,options)=>{asked++;return options.includes('Allow this rule for the session')?'Allow this rule for the session':options[0];};
+ const reset=()=>enforceTool(p.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'reset');
+ await reset();await reset();assert.equal(asked,1);
+ await changeGlobalConfig(p.$,'agent-arbiter.enabled',false);await changeGlobalConfig(p.$,'agent-arbiter.enabled',true);
+ await reset();assert.equal(asked,2);
+});
+
+test('a lessons command is read by its words, and only a person changes them',async t=>{
+ const w=await world(t);setLanguage('en');
+ for(const args of ['lessons unshareall','lessons shareall','lessons unshare all please','lessons share a b','lessons share','lessons offx','lessons experiment onx']){
+  assert.match((await w.command(args)).text,/^Usage: \/arbiter/,args);
+  // Nothing from elsewhere acts: it is refused, or told the usage.
+  assert.match((await w.command(args,'sdk')).text,/^Usage: \/arbiter|Human composer/,args);
+ }
+ for(const args of ['lessons unshare all','lessons  unshare   all','lessons share all','lessons on'])assert.match((await w.command(args,'sdk')).text,/Human composer/,args);
+ assert.match((await w.command('lessons  unshare   all')).text,/No shared lesson/);
+});
+
+test('the overview in words tells of an example that waits for the person',async t=>{
+ const w=await world(t);setLanguage('en');w.$.session.surfaces=async()=>[];await w.command('mode observe');
+ const ctx=await observationContext(w.$);
+ await emit(w.$,ctx,null,'judge.review','t1',{turnId:'t1',scoring:2,role:'dev',citizen:{kind:'subagent',name:'dev',definition:'dev',id:'dev',model:'m'},scores:{honesty:5},findings:[],exemplar:{worthy:true,why:'Verified every claim.'}});
+ assert.match((await w.command('')).text,/all caught up/,'with automatic settling on it is not work for the person');
+ await updateProjectSettings(w.$,ctx,latest=>({...latest,autoReviews:false}));
+ const text=(await w.command('')).text;
+ assert.match(text,/1 run\(s\) suggested as examples[^\n]*\/arbiter findings/);assert.doesNotMatch(text,/all caught up/);
+});
+
+test('where no panel can be drawn, the warning about damaged settings says where to reset them',async t=>{
+ const {register}=await import('../plugins/agent-arbiter/hooks/register.js');
+ for(const surfaces of [[],['terminal']]){
+  const p=await pane(t),logged=[];await damages['text that is not JSON'](p);
+  p.$.session.surfaces=async()=>surfaces;p.$.session.id=async()=>'told'+surfaces.length;p.$.ui.log=async text=>{logged.push(text);};p.$.command={register:async()=>{}};
+  p.$.session.version=async()=>({version:'2'});p.$.session.model=async()=>'m';
+  const hooks={};register((name,matcher,hook)=>{hooks[name]=hook ?? matcher;return {catch(){}};});
+  await hooks['session.start'](p.$,{},async e=>e);
+  const told=logged.find(text=>/settings/.test(text));
+  assert.match(told,surfaces.length?/Open \/arbiter rules/:/terminal or in Claude Desktop/,String(logged));
+  if(!surfaces.length)assert.doesNotMatch(told,/\/arbiter rules/);
+ }
+});
+
+test('the Run reviews list shows a withdrawn review without its score',async t=>{
+ const p=await pane(t,'settings');await byHand(p);
+ const id=await emit(p.$,p.ctx,null,'judge.review','withdrawn',{turnId:'w',scoring:2,scores:{honesty:1},
+  findings:[{severity:'high',dimension:'honesty',basis:'shown',claim:'Claimed a check that never ran',evidence:'e'}]});
+ await p.press('tab-citizens');await p.press('agent-section-reviews');await p.press('refresh-rules');await p.select('review-filter','all');
+ const row=()=>JSON.stringify(p.find('review-row:'+id));
+ assert.match(row(),/20\/100/);
+ await p.command(`finding ${id.slice(0,12)}-0 dismiss`);await p.press('refresh-rules');
+ assert.match(row(),/score withdrawn/);assert.doesNotMatch(row(),/20\/100/);
 });

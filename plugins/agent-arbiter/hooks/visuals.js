@@ -60,6 +60,15 @@ const PILL_HEIGHT = 20;
 const DOT = 2, PITCH = 3, PULSE_GROUPS = 14, STREAM_COLUMNS = 127, TICK = 60;
 const escapeText = text => String(text).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 export const textWidth = text => [...String(text)].reduce((sum, char) => sum + (/[0-9]/.test(char) ? 6.9 : char === ' ' ? 3.3 : /[A-ZĐ]/.test(char) ? 7.6 : 6.4), 0);
+// The columns a text takes in a terminal: two for each wide character, none for a mark on the one before.
+const charCells = char => /[\p{M}\u200b-\u200f\ufe0f]/u.test(char) ? 0 : /[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]|\p{Emoji_Presentation}/u.test(char) ? 2 : 1;
+export const cellsOf = text => [...text].reduce((sum, char) => sum + charCells(char), 0);
+export function clipCells(text, cells) {
+  if (cellsOf(text) <= cells) return text;
+  let kept = '', used = 1;
+  for (const char of text) { if ((used += charCells(char)) > cells) break; kept += char; }
+  return kept + '…';
+}
 export const pillWidth = label => Math.round(textWidth(label) + 22);
 
 const hash = n => { const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
@@ -298,7 +307,7 @@ const CELL_PX = 8, BODY_SCALE = 13 / 11;
 export function wrappedRows(words, cells, drawn = false) {
   let rows = 1, used = 0;
   for (const word of words) {
-    const length = drawn ? textWidth(word) * BODY_SCALE / CELL_PX : [...word].length;
+    const length = drawn ? textWidth(word) * BODY_SCALE / CELL_PX : cellsOf(word);
     if (used && used + 1 + length > cells) { rows++; used = 0; }
     rows += Math.max(0, Math.ceil(length / cells) - 1);
     used = Math.min(cells, used + (used ? 1 : 0) + length);

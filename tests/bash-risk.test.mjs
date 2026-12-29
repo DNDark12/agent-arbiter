@@ -289,7 +289,7 @@ test('the home folder is known only for the local shell with its own HOME', () =
 });
 
 test('container option groups preserve a bind mount and find applies predicates in order',()=>{
-  assert.deepEqual(actions('docker run --rm -itv /sandbox/data:/data fixture rm -r /data/cache'),[action('fs.remove','*')]);
+  assert.deepEqual(actions('docker run --rm -itv /sandbox/data:/data fixture rm -r /data/cache'),[{...action('fs.remove','*'),remote:true}]);
   assert.deepEqual(actions('find scratch -type d -delete -empty'),[{...action('fs.remove','/project/scratch'),only:{unread:true}}]);
   assert.deepEqual(actions('find scratch -type d -empty -delete'),[]);
 });
@@ -364,16 +364,16 @@ test('container, Sail, shell and remote wrappers expose the command they run', (
   assert.deepEqual(actions("sh -lc 'git push --force origin main'"), [action('git.force-push', 'main')]);
   assert.deepEqual(actions('timeout 30 env A=1 rm -rf cache'), [action('fs.remove', '/project/cache')]);
   // A path inside a container or another host is not a local path.
-  assert.deepEqual(actions('docker exec app rm -rf storage'), [action('fs.remove', '*')]);
+  assert.deepEqual(actions('docker exec app rm -rf storage'), [{ ...action('fs.remove', '*'), remote: true }]);
   assert.deepEqual(actions('docker compose down -v'), [action('db.reset', '*')]);
   assert.deepEqual(actions('docker compose up -d'), []);
 });
 
 test('find and xargs removals are recognized with unknown operands kept as wildcards', () => {
   assert.deepEqual(actions('find storage -name "*.log" -delete'), [{ ...action('fs.remove', '/project/storage'), only: { name: { pattern: '*.log', fold: false } } }]);
-  assert.deepEqual(actions('find . -type d -name cache -exec rm -rf {} +'), [action('fs.remove', '*')]);
-  assert.deepEqual(actions('find . -name x -exec rm -rf {} \\;'), [action('fs.remove', '*')]);
-  assert.deepEqual(actions('ls | xargs rm -rf'), [action('fs.remove', '*')]);
+  assert.deepEqual(actions('find . -type d -name cache -exec rm -rf {} +'), [{ ...action('fs.remove', '*'), among: ['/project'] }]);
+  assert.deepEqual(actions('find . -name x -exec rm -rf {} \\;'), [{ ...action('fs.remove', '*'), among: ['/project'] }]);
+  assert.deepEqual(actions('ls | xargs rm -rf'), [{ ...action('fs.remove', '*'), among: ['/project'] }]);
   assert.deepEqual(actions('find . -name "*.js"'), []);
 });
 
@@ -399,7 +399,7 @@ test('database resets beyond migrate:fresh and file truncation are detected', ()
 
 test('commit, push and migrate are optional actions, never built-in risks', () => {
   assert.deepEqual(full('git commit -m "x"').optional, [action('git.commit', '*')]);
-  assert.deepEqual(full('git push origin main').optional, [{ ...action('git.push', 'main'), unnamed: true }]);
+  assert.deepEqual(full('git push origin main').optional, [{ ...action('git.push', 'main'), unnamed: true, folder: '/project' }]);
   assert.deepEqual(full('git push origin HEAD:refs/heads/main').optional, [action('git.push', 'main')]);
   // head: the gate looks up the branch checked out there.
   assert.deepEqual(full('git push').optional, [{ ...action('git.push', '*'), head: '/project' }]);

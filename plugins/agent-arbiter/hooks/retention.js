@@ -4,6 +4,8 @@
 // ran as which citizen. A routine record a kept one cites as evidence stays too.
 // The hardened (signed) ledger is never pruned: its cases must stay provable.
 import { damagedRecords, invalidateProjectScan, noteUpkeep, readProject } from './events.js';
+import { storeMark } from './ledger.js';
+import { gateSettings } from './project-rules.js';
 
 export const RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -110,17 +112,59 @@ export async function pruneProject($, ctx, now = Date.now()) {
   return { removed, parts: read.removed, kept: read.events.length - removed };
 }
 
-// Once a day per project, from any session. Never throws: maintenance that
-// fails changes nothing and is tried again the next day.
-export async function maintain($, ctx, now = Date.now()) {
+// Once a day for the marker's project. False when it ran already or the data was deleted meanwhile.
+async function dueUpkeep($, ctx, marker, now) {
+  if (await $.fs.exists(marker)) {
+    const last = Number(await $.fs.read(marker));
+    if (Number.isFinite(last) && now - last < DAY_MS) return false;
+  }
+  // Mark first, so two sessions starting together do not both prune.
+  return noteUpkeep($, ctx, marker, String(now));
+}
+
+// A project nobody opens keeps its records otherwise: a few a day are pruned from whichever
+// session starts, the longest unpruned first. A hardened project is left, as is one whose
+// settings cannot tell that it is not.
+const OTHERS_A_DAY = 3;
+async function maintainOthers($, ctx, now) {
   try {
-    const marker = `${ctx.dataRoot}/events/${ctx.projectId}/.maintained`;
-    if (await $.fs.exists(marker)) {
-      const last = Number(await $.fs.read(marker));
-      if (Number.isFinite(last) && now - last < DAY_MS) return null;
+    if (ctx.signer || ctx.authConfigured || ctx.authError) return;
+    if (!await dueUpkeep($, ctx, `${ctx.dataRoot}/.maintained-others`, now)) return;
+    const folder = `${ctx.dataRoot}/events`, waiting = [];
+    for (const entry of await $.fs.list(folder)) {
+      if (entry.kind !== 'dir' || entry.isLink || !/^[a-f0-9]{64}$/.test(entry.name) || entry.name === ctx.projectId) continue;
+      let last = 0;
+      try { last = Number(await $.fs.read(`${folder}/${entry.name}/.maintained`)) || 0; } catch { /* Never pruned. */ }
+      // The mark as it is now: a deletion that comes while others are pruned takes or changes it.
+      if (now - last >= DAY_MS) waiting.push({ projectId: entry.name, last, mark: await storeMark($, { ...ctx, projectId: entry.name }).catch(() => undefined) });
     }
-    // Mark first, so two sessions starting together do not both prune.
-    if (!await noteUpkeep($, ctx, marker, String(now))) return null;
-    return await pruneProject($, ctx, now);
-  } catch { return null; }
+    let pruned = 0;
+    for (const { projectId, mark } of waiting.sort((left, right) => left.last - right.last)) {
+      if (pruned === OTHERS_A_DAY) return;
+      try {
+        const other = { ...ctx, projectId, mark: undefined };
+        const { settings, problem } = await gateSettings($, other);
+        if (problem || settings.hardened) continue;
+        // A mark that cannot be read is no leave to write. Without one, only the folder shows the data is there.
+        if (mark === undefined) continue;
+        if (mark) other.mark = mark;
+        else if (!await $.fs.exists(`${folder}/${projectId}`)) continue;
+        if (!await noteUpkeep($, other, `${folder}/${projectId}/.maintained`, String(now))) continue;
+        pruned += 1;
+        await pruneProject($, other, now);
+      } catch { /* The others are still pruned. */ }
+    }
+  } catch { /* As for the opened project. */ }
+}
+
+// Once a day per project, from any session. Never throws: maintenance that
+// fails changes nothing and is tried again the next day. Returns what was
+// pruned of the opened project.
+export async function maintain($, ctx, now = Date.now()) {
+  let result = null;
+  try {
+    if (await dueUpkeep($, ctx, `${ctx.dataRoot}/events/${ctx.projectId}/.maintained`, now)) result = await pruneProject($, ctx, now);
+  } catch { /* Tried again tomorrow. */ }
+  await maintainOthers($, ctx, now);
+  return result;
 }

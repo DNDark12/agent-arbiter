@@ -48,11 +48,14 @@ function recordBackground($, sessionId, id, running, shown = {}) {
   if (running || prior?.running) redrawActivity($);
 }
 
+// What a call says it is for, as one short line without secrets.
+export const shortLine = text => typeof text !== 'string' ? '' :
+  [...redact(text).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()].slice(0, 120).join('');
+
 // The name is for the band alone and never stored: what the call says it does, or else its programs.
 export function startBackgroundCommand($, sessionId, id, { description, programs = [], startedAt = Date.now() } = {}) {
   if (!taskId(id)) return;
-  const said = typeof description === 'string' ? redact(description).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim() : '';
-  recordBackground($, sessionId, id, true, { label: [...said].slice(0, 120).join('') || programs.join(', '), startedAt });
+  recordBackground($, sessionId, id, true, { label: shortLine(description) || programs.join(', '), startedAt });
 }
 
 // What a native notification says about a task that was left running: its ID and how it ended.

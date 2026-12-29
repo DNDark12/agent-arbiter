@@ -17,10 +17,10 @@ import { setLanguage, t } from './i18n.js';
 import { chime, refreshStatus, setSounds, statusCounts } from './status.js';
 import { disciplineState } from './discipline.js';
 import { reduceReviews } from './judge.js';
-import { rememberBrief, rememberResumed, rememberMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun } from './judge.js';
+import { rememberBrief, rememberResumed, rememberAgentTurn, rememberMainTurn, addToMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun } from './judge.js';
 import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
-import { beginActivity, beginWait, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, startBackgroundCommand } from './notes.js';
+import { beginActivity, beginWait, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, shortLine, startBackgroundCommand } from './notes.js';
 import { settleReviews } from './auto-review.js';
 import { calledNames, chainedChecks, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
@@ -172,7 +172,9 @@ async function tellProblem($, { projectId, sessionId, preferencesProblem: { drop
   const key = canonical([projectId, sessionId]);
   if (toldProblems.has(key)) return;
   toldProblems.add(key);
-  try { await $.ui.log(dropped.length ? t('cmd.settingsPartly', { parts: dropped.slice(0, 5).join(', ') + (dropped.length > 5 ? ', …' : '') }) : t(last ? 'cmd.settingsLast' : 'cmd.settingsDefault')); }
+  // Where no panel can be drawn, /arbiter rules cannot reset them.
+  const fix = t(await editorOnly($) ? 'cmd.settingsFixElsewhere' : 'cmd.settingsFix');
+  try { await $.ui.log(dropped.length ? t('cmd.settingsPartly', { parts: dropped.slice(0, 5).join(', ') + (dropped.length > 5 ? ', …' : ''), fix }) : t(last ? 'cmd.settingsLast' : 'cmd.settingsDefault', { fix })); }
   catch { /* The panel shows it too. */ }
 }
 
@@ -298,20 +300,23 @@ export const register = (on, options = {}) => {
       if(spawnPolicy.replacement?.blockedModels)beginReplacement(ctx,attempt);
       await emit($, ctx, actor, 'spawn.request', attempt, { spawnAttemptId: attempt, toolCallId: e.tool_use_id || null,
         agentType: redact(e.subagentType), resumeAgentId: e.resume?.agentId || null, citizen: identity,
+        task: shortLine(originalInput.description) || null,
         git: await gitSnapshot($, ctx.root), idScope: 'hook-invocation' });
     } catch (error) {
       await warn($, error);
       if(armed()){endReplacement(ctx,attempt);return {deny:'Agent Arbiter: spawn supervision unavailable.'};}
     }
     let result;
-    // Before the agent goes on, as it can call tools before this returns.
-    if (ctx) rememberResumed(ctx, originalInput);
+    // Before the agent goes on, as its turn can start before this returns.
+    const unresume = ctx ? rememberResumed(ctx, originalInput) : null;
     try { result = await next(e); }
     catch (error) {
+      unresume?.();
       endReplacement(ctx,attempt);
       try { if (ctx) await emit($, ctx, actor, 'spawn.result', attempt, { spawnAttemptId: attempt, childAgentId: null, status: 'exception', citizen: null }); } catch (error) { await warn($, error); }
       throw error;
     }
+    if (result?.deny) unresume?.();
     try {
       if (ctx) {
         // Use the definition observed before starting, so a concurrent edit cannot rebind it.
@@ -511,7 +516,11 @@ export const register = (on, options = {}) => {
   on('turn.start', async ($, e, next) => {
     // Every turn starts here, also one no plain prompt began.
     if (e.agentId) {
-      if (await collecting($)) try { noteTurn(await recording($), e.agentId, true); } catch (error) { await warn($, error); }
+      if (await collecting($)) try {
+        const ctx = await recording($);
+        noteTurn(ctx, e.agentId, true);
+        rememberAgentTurn(ctx, e);
+      } catch (error) { await warn($, error); }
     } else {
       stream = null;
       if (await collecting($)) {
@@ -541,9 +550,10 @@ export const register = (on, options = {}) => {
       return forwarded;
     }
     if (e.command || e.isMeta || !await collecting($)) return next(e);
-    let ctx, lesson = null, rules = null;
+    let ctx, lesson = null, rules = null, addition = null;
     try {
       ctx = await recording($);
+      if (e.turnId) addition = addToMainTurn(ctx, e.turnId, e.text);
       try {
         const prompt = e.text ?? '';
         rules = await rulesToSupply($, ctx, prompt, effectiveRole('main', prompt, ctx.preferences.roles));
@@ -576,6 +586,8 @@ export const register = (on, options = {}) => {
         ? { ...e, context: [...(e.context ?? []), ...[rulesText, lesson?.text].filter(Boolean)] } : e);
     }
     finally {
+      if (!result || result.drop) addition?.dropped();
+      else addition?.entered(result.text);
       if ((!result || result.drop) && key && mainRules.get(key)===submitted) {
         if(previous)keepDelivery(mainRules,key,previous);
         else mainRules.delete(key);

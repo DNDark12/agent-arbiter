@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
 import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {readProject} from '../plugins/agent-arbiter/hooks/events.js';
@@ -72,4 +73,44 @@ test('an undecided finding or exemplar candidate stops waiting after two weeks',
   {id:'e'.repeat(64),projectId,sessionId:'s',agentId:null,kind:'judge.decision',occurredAt:now,data:{reviewId:'b'.repeat(64),finding:0,decision:'confirmed',source:{origin:'sdk'}}}];
  const reviews=judge.reduceReviews(events,projectId,now);
  assert.deepEqual(reviews.map(r=>[r.findings[0]?.state ?? null,r.exemplar.state]).sort(),[['expired','none'],['noted','none'],['open','none'],[null,'candidate'],[null,'expired']].sort());
+});
+
+test('projects nobody opens are pruned too, a few a day, under the same rules',async t=>{
+ const {w,ctx}=await fresh(t);
+ const project=n=>({...ctx,projectId:String(n).repeat(64),mark:undefined});
+ const count=async n=>(await readProject(w.$,project(n))).events.length;
+ for(const n of [1,2,3,4,5,6,7]){
+  await put(w,project(n),'tool.request',60,{},'old'+n);await put(w,project(n),'judge.review',60,{},'kept'+n);
+  await put(w,project(n),'tool.request',RETENTION_DAYS-5,{},'new'+n);
+ }
+ const preferences=(n,text)=>w.$.fs.write(`${ctx.archiveRoot}/projects/${project(n).projectId}/preferences.json`,text);
+ await preferences(1,'{"hardened":true}');await preferences(2,'not json');
+ await maintain(w.$,ctx);
+ const left=[];for(const n of [1,2,3,4,5,6,7])left.push(await count(n));
+ assert.deepEqual(left.slice(0,2),[3,3],'a hardened project, and one whose settings cannot be read, is kept whole');
+ assert.equal(left.filter(x=>x===2).length,3,'three projects a day');
+ await maintain(w.$,ctx);
+ let again=0;for(const n of [3,4,5,6,7])again+=await count(n)===2;
+ assert.equal(again,3,'not again the same day');
+ await maintain(w.$,ctx,Date.now()+DAY+1);
+ for(const n of [3,4,5,6,7])assert.equal(await count(n),2,'the rest the next day');
+ assert.equal(await count(1),3);
+});
+
+test('a project deleted while another is pruned gets nothing written back',async t=>{
+ for(const [marked,all] of [[true,false],[false,false],[true,true],[false,true]]){
+  const {w,ctx}=await fresh(t);
+  const project=n=>({...ctx,projectId:String(n).repeat(64),mark:undefined});
+  for(const n of [1,2]){await put(w,project(n),'tool.request',60,{},'old'+n);if(marked)await fs.writeFile(`${ctx.dataRoot}/events/${project(n).projectId}/.mark`,'mark'+n);}
+  // The second was pruned once, so the first is the longer unpruned one.
+  await fs.writeFile(`${ctx.dataRoot}/events/${project(2).projectId}/.maintained`,'1');
+  const run=w.$.process.run;
+  w.$.process.run=async argv=>{
+   if(argv[0]==='/bin/rm' && argv.some(path=>path.includes('/events/'+project(1).projectId+'/')))
+    await fs.rm(all?ctx.dataRoot:`${ctx.dataRoot}/events/${project(2).projectId}`,{recursive:true,force:true});
+   return run(argv);
+  };
+  await maintain(w.$,ctx);
+  await assert.rejects(fs.stat(`${ctx.dataRoot}/events/${project(2).projectId}`),{code:'ENOENT'},`marked ${marked}, all ${all}`);
+ }
 });

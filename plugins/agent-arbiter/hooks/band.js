@@ -8,7 +8,7 @@ import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
 import { backgroundCommands, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
-import { COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf, textWidth } from './visuals.js';
+import { cellsOf as lengthOf, clipCells, COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf, textWidth } from './visuals.js';
 import { durationText } from './history.js';
 import { checklistTaskRows, runState } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
@@ -130,7 +130,6 @@ function bandLabel(row, free, small) {
 // A terminal row: mark, name, count and a short track, each in its own column, so the
 // rows line up and nothing moves as work is done. What still waits stands after the track.
 const TERMINAL_TRACK = 24, MIN_TERMINAL_TRACK = 4, GLYPH_ACTIONS = 5;
-const lengthOf = text => [...text].length;
 const countText = row => row.max ? `${row.value}/${row.max}` : '';
 // A used-up daily limit is full, not done.
 const terminalMark = row => row.detained ? '⛓' : row.running ? '◉' : row.max && row.value >= row.max && row.key !== 'judge' ? '✓' : '●';
@@ -151,10 +150,10 @@ function terminalLayout(rows) {
 function terminalRow(h, row, columns, onPress, layout, actions) {
   if (row.command) {
     // Room for an hour's clock, so the name keeps its length as the time grows.
-    const room = Math.max(1, columns - actions - (actions ? 1 : 0) - 3 - Math.max(7, lengthOf(row.time)) - lengthOf(moreText(row))), name = [...row.pill];
+    const room = Math.max(1, columns - actions - (actions ? 1 : 0) - 3 - Math.max(7, lengthOf(row.time)) - lengthOf(moreText(row)));
     return h.Box({ flexDirection: 'row', flexShrink: 1, children: [
       h.Text({ color: row.color, children: terminalMark(row) + ' ' }),
-      h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: name.length > room ? name.slice(0, room - 1).join('') + '…' : row.pill }),
+      h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: clipCells(row.pill, room) }),
       h.Text({ children: ' ' }), h.Box({ flexShrink: 0, children: [commandClock(h, row, { dimColor: true })] }),
     ] });
   }
@@ -290,7 +289,8 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
     Number(right.status === 'running') - Number(left.status === 'running') ||
     (right.endedAt ?? right.startedAt) - (left.endedAt ?? left.startedAt)).slice(0, MAX_STRIPS).map(agent => {
     const figure = stripFigure(agent, now), { calls, startedAt, time, after } = figure;
-    const name = [agent.name, shortModel(agent.model)].filter(Boolean).join(' · '), separator = time ? ' · ' : '';
+    // What it was asked to do says more than its type, which many share.
+    const name = [agent.task || agent.name, shortModel(agent.model)].filter(Boolean).join(' · '), separator = time ? ' · ' : '';
     // Reserve room for a longer clock label so the count does not jump columns as it ticks.
     const clockLabel = Number.isFinite(startedAt) ? '59m 59s' : time;
     const countInside = Boolean(clockLabel) &&
@@ -317,7 +317,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
   const hidden = agents.length - shown.length;
   // In a terminal the names share one column, so what each agent does starts at the same place.
   const nameColumns = Svg ? 0 : Math.min(Math.max(...shown.map(({ name }) => lengthOf(name))), Math.max(12, Math.floor(width / trackPixels(surface, 1) * .45)));
-  const inColumn = name => lengthOf(name) > nameColumns ? [...name].slice(0, nameColumns - 1).join('') + '…' : name.padEnd(nameColumns);
+  const inColumn = name => { const kept = clipCells(name, nameColumns); return kept + ' '.repeat(Math.max(0, nameColumns - lengthOf(kept))); };
   const rows = shown.map(({ agent, name, separator, countInside, figures, crowded, lines, calls, activity, startedAt, time, after }) => {
     const state = runState(agent);
     const onPress = () => onOpen(agent), key = 'strip:' + agent.agentId;
@@ -455,7 +455,7 @@ export function registerBand(on) {
     // while the band has the keyboard. Letters only: a bare digit would be taken from an empty prompt.
     const lines = Svg ? null : terminalLayout(selected ? [selected] : expanded ? rows : [compact]);
     const names = { 'band-list': [expanded && !selected ? 'band.fold' : 'band.list', 'l'], 'band-open': ['band.details', 'd'], 'band-hide': ['band.hide', 'h'] };
-    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key === 'band-list' ? rows.length > 1 : key === 'band-hide' || !compact.command || selected);
+    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key !== 'band-list' || rows.length > 1);
     const keys = lines && e.props.isFocused === true ? 3 : 0;
     const columnsFor = (labelOf, key, gap) => shownActions.reduce((sum, name) => sum + labelOf(name) + key + gap, -gap);
     const fits = actions => lines.used + 2 + MIN_TERMINAL_TRACK + 1 + actions <= (bodyColumns ?? 80);
@@ -468,14 +468,14 @@ export function registerBand(on) {
       if (selected.key === 'waits') return void openAtWaiting($);
       if (selected.key === 'checklist') return openChecklist();
       if (selected.key === 'agents') return openRun(null);
+      // Where each one can be unlocked.
+      if (selected.key === 'jail') return void openRulesPane($, ctx, 'violations', 'jail').catch(() => {});
       void openRulesPane($, ctx, 'progress', { kind: 'progress', key: selected.key });
     };
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
       ...(selected?.key === 'agents' && e.surface === 'desktop' ? { width: BUTTON_COLUMNS, justifyContent: 'flex-end' } : {}), children: [
       ...(shownActions.includes('band-list') ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
-      ...(!shownActions.includes('band-open') ? [] : [
-        icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
-      ]),
+      icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
     const fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;

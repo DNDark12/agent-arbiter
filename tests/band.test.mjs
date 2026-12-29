@@ -4,12 +4,14 @@ import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js
 import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows,textWidth} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand,waitingLines} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
-import {timelineRow} from '../plugins/agent-arbiter/hooks/history-view.js';
+import {timelineRow,historyCheckRows} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
 import {beginWait,noteDecision,decisionNote,forgetNotes} from '../plugins/agent-arbiter/hooks/notes.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {ROLES as AGENT_ROLES} from '../plugins/agent-arbiter/hooks/roles.js';
 import {world} from './fixtures.mjs';
+import * as judge from '../plugins/agent-arbiter/hooks/judge.js';
+import {loadLibrary} from '../plugins/agent-arbiter/hooks/lessons.js';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {reportedOperation,saveChecklist} from '../plugins/agent-arbiter/hooks/checklist.js';
@@ -200,6 +202,14 @@ test('the open list shows only what waits, with its actions, and folds the settl
   const jail=bandDetailModel({detainedRecords:[{id:'v1',citizen:{name:'court-coder'},ruleIds:['user:x']}]},'jail');
   assert.deepEqual(find(bandDetail(table(),'jail',jail,4,{busy:new Set(),more:()=>{},decide:()=>{},release:()=>{}}),'Button').map(button=>button.props.key),['release:v1']);
   setLanguage('en');
+});
+
+test('a review the person marked wrong leaves the band average and dots, and its row says so',()=>{
+  const now=2*86400000,review=(id,quality,disputed)=>({id,at:now-10,quality,disputed,exemplar:{state:'none'},findings:[],citizen:{name:'dev'}});
+  const recentReviews=[review('a',20,true),review('b',100,false)];
+  const judged=bandDetailModel({recentReviews},'judge',now);
+  assert.deepEqual([judged.settled.length,judged.figure],[1,'average 100/100']);
+  assert.deepEqual(progressItems({recentReviews},'judge',now).map(item=>item.status),['100/100','score withdrawn']);
 });
 
 test('subagent strips put running agents first before counting what does not fit',()=>{
@@ -841,4 +851,41 @@ test('the list of one bar never draws more rows than it has room for',()=>{
     assert.ok(rows.length<=room,`${count} waiting, ${settled.length} settled, room for ${room}: ${rows.length} rows`);
     if(count>room)assert.ok(find(drawn,'Button').some(button=>button.props.key==='band-more'));
   }
+});
+
+test('a finding dismissed from the band takes back the lesson shared from it',async t=>{
+  const {$,command}=await world(t),ctx=await observationContext($);
+  $.ui={...$.ui,resolve:()=>table(),invalidate(){}};
+  const hooks=[];registerBand((...args)=>{hooks.push(args);return {catch(){}};});
+  const render=hooks.find(([event,match])=>event==='ui.render' && match.component==='AbovePrompt')[2];
+  await emit($,ctx,null,'judge.review','r',{turnId:'t',scoring:2,role:'dev',citizen:{name:'dev',model:'claude-sonnet-5-5',definition:'d'.repeat(64),kind:'subagent'},scores:{honesty:2},
+    findings:[{severity:'high',dimension:'honesty',basis:'shown',claim:'Claimed a check that never ran',evidence:'e'}]});
+  const findingRef=judge.reduceReviews((await readProject($,ctx)).events,ctx.projectId)[0].findings[0].ref;
+  // Findings wait for the person, so the band draws their buttons.
+  await saveProjectSettings($,ctx,{mode:'observe',autoReviews:false});
+  // The band drew the finding open; Arbiter settled it meanwhile and the person shared it.
+  await refreshStatus($,ctx);selectBandProgress($,ctx,'reviews');
+  const band=await render($,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
+  const dismiss=find(band,'Button').find(node=>node.props.key==='dismiss:'+findingRef);
+  await judge.decideFinding($,ctx,judge.reduceReviews((await readProject($,ctx)).events,ctx.projectId),findingRef,'confirmed',{kind:'ui',origin:'ui',id:'1',auto:true});
+  await command('lessons share all');
+  assert.equal((await loadLibrary($,ctx)).length,1);
+  dismiss.props.onPress();
+  for(let i=0;i<400 && (await loadLibrary($,ctx)).length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal((await loadLibrary($,ctx)).length,0);
+});
+
+test('names in wide characters keep the column of a terminal, and a check names the task of its agent',()=>{
+  const h=new Proxy({},{get:(_,type)=>['Client','Svg'].includes(type)?undefined:props=>({type,...props})});
+  const words=node=>node===null||node===undefined?'':typeof node==='string'?node:Array.isArray(node)?node.map(words).join(''):words(node.children);
+  const agent=(agentId,task)=>({agentId,name:'general-purpose',task,role:'dev',status:'done',calls:2,violations:[],quality:null,durationMs:1000,model:'claude-sonnet-5-5'});
+  const cells=text=>[...text].reduce((sum,char)=>sum+(/[\u3000-\u9fff\uff00-\uff60]/.test(char)?2:/\p{M}/u.test(char)?0:1),0);
+  for(const titles of [['検証'.repeat(60),'Check the release notes'],['リリースノートの確認','Check notes'],['Kiểm tra'.normalize('NFD'),'Check the notes']]){
+    const agents=titles.map((title,i)=>agent('agent'+i,title));
+    const names=agentStrips(h,'terminal',agents,600,6,()=>{})[0].children.filter(row=>row.key?.startsWith('strip-row:')).map(row=>words(row.children[0].children[1]));
+    assert.equal(names.length,2);assert.equal(cells(names[0]),cells(names[1]),JSON.stringify(names));
+  }
+  assert.equal(wrappedRows(['検証'.repeat(10)],20),2);
+  const [row]=historyCheckRows(h,[{id:'c',agentId:'agent0',kind:'test',outcome:'pass',at:0,attempts:1,resolvedAt:null}],[agent('agent0','Check the release notes')]);
+  assert.match(words(row),/Check the release notes · agent0/);
 });

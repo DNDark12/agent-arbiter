@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { posix } from 'node:path';
 import { currentInstall, updatePlugin } from '../plugins/agent-arbiter/hooks/update.js';
 import { handleCourt } from '../plugins/agent-arbiter/hooks/controls.js';
 import { setLanguage } from '../plugins/agent-arbiter/hooks/i18n.js';
@@ -174,4 +175,71 @@ test('Update does not launch either CLI command for a single unrelated project i
   $.session = { root: async () => '/work/app' };
   assert.match(await updatePlugin($), /none of which is this one/);
   assert.deepEqual(runs, []);
+});
+
+// A git checkout with one linked worktree beside it, and a project of its own.
+function repositories($, root) {
+  const files = { '/work/app/.git': null, '/work/app-feature/.git': 'gitdir: /work/app/.git/worktrees/app-feature\n',
+    '/work/app/.git/worktrees/app-feature/commondir': '../..\n', '/work/other/.git': null, '/work/app/.git/HEAD': 'ref: refs/heads/main\n',
+    '/work/app/.git/worktrees/app-feature/HEAD': 'ref: refs/heads/feature\n', '/work/other/.git/HEAD': 'ref: refs/heads/main\n' };
+  const folders = new Set(['/work/app', '/work/app-feature', '/work/app/apps', '/work/app/apps/api', '/work/app/apps/api/sub', '/work/app/apps/web', '/work/app-feature/apps', '/work/app-feature/apps/api', '/work/other', '/work/app/.git', '/work/other/.git', '/work/app/.git/worktrees/app-feature']);
+  const { read, stat } = $.fs;
+  $.fs.exists = async given => { const path = posix.normalize(given); return folders.has(path) || Object.hasOwn(files, path); };
+  $.fs.read = async path => typeof files[posix.normalize(path)] === 'string' ? files[posix.normalize(path)] : read(path);
+  $.fs.stat = async given => { const path = posix.normalize(given); return folders.has(path) ? { kind: 'dir', realPath: path } : Object.hasOwn(files, path) ? { kind: 'file', realPath: path } : stat(path); };
+  $.session = { root: async () => root };
+}
+
+test('an install for a project covers a worktree beside it, and no unrelated project', async () => {
+  setLanguage('en');
+  for (const scope of ['project', 'local']) {
+    const { $, runs } = host({ scope, projectPath: '/work/app' });
+    repositories($, '/work/app-feature');
+    assert.match(await updatePlugin($), /updated from 1\.2\.0 to 1\.2\.1/, scope);
+    assert.equal(runs[1].init.cwd, '/work/app');
+  }
+  const { $, runs } = host({ scope: 'project', projectPath: '/work/app' });
+  repositories($, '/work/other');
+  assert.match(await updatePlugin($), /none of which is this one/);
+  assert.equal(runs.length, 0);
+});
+
+test('a managed install is updated with its scope', async () => {
+  setLanguage('en');
+  const { $, runs } = host({ scope: 'managed' });
+  assert.match(await updatePlugin($), /updated from/);
+  assert.deepEqual(runs[1].argv.slice(-2), ['--scope', 'managed']);
+});
+
+// entries: [scope, projectPath, version]; the running copy is version `runs`.
+function hosted(entries, root, runs = '1.2.0') {
+  const folder = version => `${CONFIG}/plugins/cache/agent-arbiter/agent-arbiter/${version}`;
+  const installed = { version: 2, plugins: { 'agent-arbiter@agent-arbiter': entries.map(([scope, projectPath, version = '1.2.0']) => ({ scope, installPath: folder(version), version, ...(projectPath ? { projectPath } : {}) })) } };
+  const $ = { plugin: { root: folder(runs), name: 'agent-arbiter' }, env: { get: async key => key === 'CLAUDE_CONFIG_DIR' ? CONFIG : undefined },
+    fs: { read: async path => { if (path !== INSTALLED) throw new Error('missing'); return JSON.stringify(installed); }, stat: async () => { throw new Error('ENOENT'); } } };
+  repositories($, root);
+  return $;
+}
+
+test('the person’s own or the managed install counts before one of another checkout', async () => {
+  for (const scope of ['user', 'managed']) {
+    const install = await currentInstall(hosted([['local', '/work/app'], [scope]], '/work/app-feature'));
+    assert.equal(install.scope, scope);
+  }
+});
+
+test('two folders of one checkout are not two checkouts', async () => {
+  for (const [session, project] of [['/work/app/apps/api', '/work/app/apps/web'], ['/work/app/apps/api', '/work/app/apps/api/sub']])
+    assert.equal(await currentInstall(hosted([['project', project]], session)), null, project);
+});
+
+test('another checkout counts for the same place inside the repository', async () => {
+  assert.equal(await currentInstall(hosted([['project', '/work/app/apps/web']], '/work/app-feature/apps/api')), null);
+  for (const project of ['/work/app', '/work/app/apps'])
+    assert.equal((await currentInstall(hosted([['project', project]], '/work/app-feature/apps/api')))?.projectPath, project);
+});
+
+test('among other checkouts the running copy counts first', async () => {
+  const install = await currentInstall(hosted([['project', '/work/app/apps', '1.2.0'], ['project', '/work/app', '1.2.1']], '/work/app-feature/apps/api', '1.2.1'));
+  assert.equal(install.version, '1.2.1');
 });

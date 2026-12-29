@@ -31,7 +31,7 @@ export function progressItems(snapshot, kind, now = Date.now()) {
   }
   if (kind === 'judge') return [...reviews].reverse().filter(review => now - review.at < DAY_MS).map(review => ({
     key: review.id, title: reviewer(review), color: COLORS.judge,
-    status: review.quality === null ? '' : t('score.outOf100', { value: review.quality }),
+    status: review.quality === null ? '' : review.disputed ? t('history.qualityWithdrawn') : t('score.outOf100', { value: review.quality }),
   }));
   if (kind === 'jail') return [...(snapshot?.detainedRecords ?? [])].reverse().map(record => ({
     key: record.id, title: record.citizen?.name ?? t('pane.agentKind.subagent'), color: COLORS.jail,
@@ -113,7 +113,7 @@ export function bandDetailModel(snapshot, kind, now = Date.now()) {
     ref: record.id, title: record.citizen?.name ?? t('pane.agentKind.subagent'), detail: record.ruleIds.map(ruleName).join(' · '), color: COLORS.jail,
   })), settled: [], figure: '' };
   if (kind === 'judge') {
-    const scored = reviews.slice().reverse().filter(review => now - review.at < DAY_MS && review.quality !== null);
+    const scored = reviews.slice().reverse().filter(review => now - review.at < DAY_MS && review.quality !== null && !review.disputed);
     const average = scored.length ? Math.round(scored.reduce((sum, review) => sum + review.quality, 0) / scored.length) : null;
     return { waiting: [], settled: scored.map(review => scoreColor(review.quality)),
       figure: average === null ? '' : t('band.scoreAverage', { value: average }) };

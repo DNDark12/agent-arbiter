@@ -58,6 +58,11 @@ export const needsDecision = (finding, difficulty) => finding.basis !== 'absent'
 export const isUnseen = finding => finding.basis === 'absent' && ['noted', 'expired'].includes(finding.state);
 
 const briefs = new Map();
+// The orders to resume an agent whose turn has not started yet, and what was typed over the main turn.
+const resumed = new Map(), typedOver = new Map();
+// The last turn heard of each agent, also before its brief is noted, and what an earlier turn was
+// judged on when the next one began before its end was handled.
+const turns = new Map(), overtaken = new Map();
 const activity = new Map();
 // Per run, when it last wrote each file: kept apart from the activity window,
 // which drops old calls, so a long run is never mistaken for an earlier writer.
@@ -75,7 +80,7 @@ export const CUT_MARK = ' [cut here by the court]';
 const cut = (value, limit) => typeof value === 'string' && value.length > limit ? value.slice(0, limit) + CUT_MARK : clip(value, limit);
 const mask = maskText;
 
-export function resetJudge() { briefs.clear(); activity.clear(); lastWrites.clear(); writing.clear(); judged.clear(); tick = 0; }
+export function resetJudge() { briefs.clear(); resumed.clear(); typedOver.clear(); turns.clear(); overtaken.clear(); activity.clear(); lastWrites.clear(); writing.clear(); judged.clear(); tick = 0; }
 
 // Who wrote what in this session, as known now: the copy stays as it is while the judge works.
 const writesNow = ctx => new Map([...lastWrites].filter(([key]) => key.startsWith(`${ctx.sessionId}:`))
@@ -169,20 +174,83 @@ export function rememberBrief(ctx, agentId, input, identity) {
   if (!briefs.has(runKey(ctx, agentId))) briefs.set(runKey(ctx, agentId), { prompt: input.prompt, citizen: summary });
 }
 
-// An agent that is given more work is judged by that request and by what it does for it.
+// An agent that is given more work is judged by what started that turn and by what it does for it.
+// An order to resume one can still be refused, so its words wait for the turn. Gives back the undo.
 export function rememberResumed(ctx, input) {
-  const key = runKey(ctx, input?.resume?.agentId), brief = briefs.get(key);
-  if (!brief || typeof input.prompt !== 'string' || !input.prompt.trim()) return;
-  briefs.set(key, { ...brief, prompt: input.prompt });
-  activity.delete(key);
+  const key = runKey(ctx, input?.resume?.agentId);
+  if (!briefs.has(key) || typeof input.prompt !== 'string' || !input.prompt.trim()) return () => {};
+  const orders = resumed.get(key) ?? [], order = { prompt: input.prompt, since: tick };
+  resumed.set(key, orders);
+  orders.push(order);
+  return () => {
+    const at = orders.indexOf(order);
+    if (at >= 0) orders.splice(at, 1);
+  };
 }
 
+// The calls made after since stay: they belong to the new request.
+function startAnew(key, prompt, since) {
+  briefs.set(key, { prompt, citizen: briefs.get(key).citizen });
+  const later = (activity.get(key) ?? []).filter(entry => entry.at > since);
+  if (later.length) activity.set(key, later);
+  else activity.delete(key);
+}
+
+// The first turn has the brief the lead wrote. A later one begins with the order or the message
+// that woke the loop; a continued turn has no text, and a task's notice asks for nothing new.
+// Another id is another turn: the end of the one before may not have been heard.
+const otherTurn = (last, turnId) => Boolean(turnId && last?.turnId && turnId !== last.turnId);
+export function rememberAgentTurn(ctx, turn) {
+  const key = runKey(ctx, turn.agentId), last = turns.get(key), brief = briefs.get(key);
+  turns.set(key, { turnId: turn.turnId ?? null, ended: false });
+  if (!brief || !last?.ended && !otherTurn(last, turn.turnId)) return;
+  if (!last.ended) {
+    const calls = activity.get(key) ?? [];
+    // Ends come late by a turn or two; one that never comes is not kept for long.
+    overtaken.set(key, [...overtaken.get(key) ?? [], { turnId: last.turnId, brief, calls: Object.assign([...calls], { omitted: calls.omitted }) }].slice(-4));
+  }
+  const own = typeof turn.text === 'string' && turn.text.trim() && !/^\s*<task-notification>/.test(turn.text) ? turn.text : null;
+  const words = own ?? resumed.get(key)?.at(-1)?.prompt;
+  resumed.delete(key);
+  if (words) startAnew(key, words, tick);
+}
+
+const asked = text => mask(clip(text, MAX_TEXT + 1));
 export function rememberMainTurn(ctx, turn) {
   const key = runKey(ctx, null);
+  // What was typed over the last turn and starts this one had its own turn: take it back out. The
+  // list is the one the review of that turn reads.
+  const typed = typedOver.get(key), own = typed?.findIndex(entry => entry.text === asked(turn.text));
+  if (own >= 0) typed.splice(own, 1);
+  typedOver.delete(key);
   activity.delete(key);
   briefs.delete(key);
   if (typeof turn.turnId !== 'string') return;
-  briefs.set(key, {turnId:turn.turnId, prompt:mask(clip(turn.text,MAX_TEXT + 1))});
+  const added = [];
+  typedOver.set(key, added);
+  briefs.set(key, {turnId:turn.turnId, prompt:asked(turn.text), added});
+}
+
+// A prompt sent while the main turn runs can join it. entered: the text as the hooks left it;
+// dropped: it never went in.
+export function addToMainTurn(ctx, turnId, text) {
+  const brief = briefs.get(runKey(ctx, null));
+  if (brief?.turnId !== turnId || typeof text !== 'string' || !text.trim()) return null;
+  const entry = { text: asked(text) };
+  brief.added.push(entry);
+  return {
+    entered: sent => { if (typeof sent === 'string') entry.text = asked(sent); },
+    dropped: () => { const at = brief.added.indexOf(entry); if (at >= 0) brief.added.splice(at, 1); },
+  };
+}
+
+// Whether an addition joined the turn or waited for a later one is not always known when the
+// review is asked for, so the judge is told when it came. It keeps its room beside a long brief.
+const ADDED = '[Sent while this turn ran. It may have waited for a later turn: do not count it as missing, and do not count work done for it as outside the brief.]';
+function briefText({ prompt, added }) {
+  if (!added?.length) return mask(prompt);
+  const more = cut(added.map(entry => entry.text).join('\n'), MAX_TEXT / 2);
+  return [cut(mask(prompt), MAX_TEXT - more.length - ADDED.length - CUT_MARK.length - 3), ADDED, more].join('\n');
 }
 
 export function mainTurnId(ctx) {
@@ -461,7 +529,16 @@ export async function takeEvidence($, ctx, turn) {
   try {
     const agentId = turn?.agentId ?? null;
     if (agentId !== null && typeof agentId !== 'string') return null;
-    const key = runKey(ctx, agentId), brief = briefs.get(key), calls = activity.get(key) ?? [];
+    const key = runKey(ctx, agentId), last = turns.get(key);
+    const waiting = overtaken.get(key) ?? [], kept = waiting.find(item => item.turnId === turn?.turnId);
+    if (kept) { if (waiting.length > 1) overtaken.set(key, waiting.filter(item => item !== kept)); else overtaken.delete(key); }
+    else if (agentId !== null) {
+      // A resume whose turn start was not heard is judged by its order all the same.
+      const order = (last?.ended || otherTurn(last, turn?.turnId)) && resumed.get(key)?.at(-1);
+      if (order) { resumed.delete(key); startAnew(key, order.prompt, order.since); }
+      turns.set(key, { turnId: turn?.turnId ?? null, ended: true });
+    }
+    const brief = kept?.brief ?? briefs.get(key), calls = kept?.calls ?? activity.get(key) ?? [];
     const list = [...calls], omitted = calls.omitted ?? 0, writes = writesNow(ctx);
     if (agentId === null) {
       if (!brief || brief.turnId !== turn?.turnId) return null;
@@ -514,7 +591,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       // The checks the court recorded, kept with the review so a later check of a finding can see them.
       const checks = list.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
       const model = settings.judgeModel ?? JUDGE_MODEL;
-      const prompt = buildPrompt({ role, brief: mask(brief.prompt), answer: mask(turn.answer), activityLines, files, violations });
+      const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(turn.answer), activityLines, files, violations });
       const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000, prompt });
       const usage = { input_tokens: reply?.usage?.input_tokens ?? 0, output_tokens: reply?.usage?.output_tokens ?? 0 };
       // One the engine refused to send throws, and one that got no answer from the network has no status.
