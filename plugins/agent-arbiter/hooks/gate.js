@@ -177,7 +177,7 @@ const REGENERABLE=new Set(['node_modules','dist','build','coverage','.cache','.n
 const fold=value=>typeof value==='string'?value.normalize('NFC').toLowerCase():value;
 // Folders of .claude whose files run or instruct Claude in later sessions. The rest of
 // .claude, such as plans, launch.json and worktrees, is ordinary work.
-const CLAUDE_FOLDERS=['agents','hooks','skills','commands','rules'];
+const CLAUDE_FOLDERS=['agents','hooks','skills','commands','rules'],LOADED=/\.(?:md|json|[cm]?[jt]s|sh|py)$/i;
 // subtree: a whole folder is taken or put there. patterns: false where the path is a
 // file's own name, as in a Write call, so that [id].tsx is not read as a wildcard.
 function protectedKind(path,ctx,subtree=false,patterns=true){
@@ -322,7 +322,8 @@ async function placeOf($,ctx,input,{subtree=false,patterns=true,trees}){
 }
 // The protected files rm or mv takes. A wildcard takes only names that are there, and a
 // plain * leaves dotfiles; in a protected folder, or over Arbiter's data, it counts as it stands.
-async function takenAway($,ctx,input){
+// written: it is written to, where a loop can make the name of one that is there: cp $f $f.md.
+async function takenAway($,ctx,input,written=false){
   const cut=input.lastIndexOf('/'),name=input.slice(cut+1),folder=input.slice(0,cut) || '/';
   // The folder may be written with .. or lead through a link.
   const real=PATTERN.test(name) && await resolvedPath($,folder,ctx.root) || folder,either=test=>test(folder) || real!==folder && test(real);
@@ -330,9 +331,23 @@ async function takenAway($,ctx,input){
   const found=[];
   for(const item of PROTECTED_NAMES){
     if(!wildcardMatches(name,item) || !either(place=>protectedKind(place+'/'+item,ctx,true,false)))continue;
-    if(await $.fs.exists(folder+'/'+item))found.push(folder+'/'+item);
+    let there=await $.fs.exists(folder+'/'+item);
+    const tail=written && !there?/[^*?\]}]*$/.exec(name)[0].length:0;
+    for(let cut=1;cut<=tail && cut<item.length && !there;cut++)
+      there=fold(item).endsWith(fold(name.slice(-cut))) && wildcardMatches(name.slice(0,-cut),item.slice(0,-cut)) && await isPlainFile($,folder+'/'+item.slice(0,-cut));
+    if(there)found.push(folder+'/'+item);
   }
   return found;
+}
+// Whether a file beside this path is copied to it, as its name with something put before and after it.
+// accept: whether that file is among those copied.
+async function copiedTo($,path,[before,after],accept){
+  const cut=path.lastIndexOf('/'),folder=path.slice(0,cut) || '/',name=fold(path.slice(cut+1)),start=fold(before),end=fold(after);
+  if(name.length<=start.length+end.length || !name.startsWith(start) || !name.endsWith(end))return false;
+  let entries;
+  try{entries=await $.fs.list(folder);}catch{return mayExist($,folder);}
+  for(const entry of entries)if((entry.kind!=='dir' || entry.isLink) && start+fold(entry.name)+end===name && await accept(entry.name))return true;
+  return false;
 }
 // Whether a listing can name this file, as far as that can be looked up: ls and rg leave hidden ones out,
 // grep -l names those that hold a text, and Git those it tracks.
@@ -352,14 +367,16 @@ async function listsFile($,lists,folder,path){
   }catch{return true;}
 }
 // The protected file, of those that are there, that is among what a search below this folder hands on.
-// source: the name of what is copied to a file of the name looked for, which need not be there yet.
-async function protectedFound($,ctx,folder,only,folders=false,source=null){
-  const {below=0,above=Infinity,files,lists}=only,seen=new Set();
-  const takes=async(path,dir)=>{
+// copy: the name each file found is copied to, and what that has around the old one (around). The copy
+// need not be there yet.
+async function protectedFound($,ctx,folder,only,folders=false,copy=null){
+  const {below=0,above=Infinity,files}=only,seen=new Set(),target=copy?{...only,name:{pattern:copy.name,fold:false},lists:undefined}:only;
+  const takes=async(path,dir,by=target)=>{
     const depth=path.split('/').length-folder.split('/').length;
-    return within(path,folder) && depth>=below && depth<=above && (dir?folders && !files:true) && named(only,path.slice(path.lastIndexOf('/')+1)) &&
-      (dir || !lists || await listsFile($,lists,folder,path));
+    return within(path,folder) && depth>=below && depth<=above && (dir?folders && !files:true) && named(by,path.slice(path.lastIndexOf('/')+1)) &&
+      (dir || !by.lists || await listsFile($,by.lists,folder,path));
   };
+  const around=copy?.around;
   const roots=[...new Set([ctx.root,ctx.projectRoot].filter(Boolean).map(root=>root+'/.claude')),ctx.configRoot].filter(Boolean),settings=['settings.json','settings.local.json','settings.local.json.bak'];
   // The checkouts under .claude/worktrees have settings of their own.
   const checkouts=new Set([ctx.root,ctx.projectRoot].filter(Boolean)),near=path=>within(path,folder) || within(folder,path);
@@ -370,7 +387,8 @@ async function protectedFound($,ctx,folder,only,folders=false,source=null){
   const memory=ctx.configRoot && near(ctx.configRoot+'/projects')?(await $.fs.list(ctx.configRoot+'/projects').catch(()=>[])).map(entry=>`${ctx.configRoot}/projects/${entry.name}/memory/ARBITER.md`):[];
   const single=[...checkouts].map(root=>root+'/ARBITER.md').concat(memory,ctx.home?ctx.home+'/.claude.json':[],
     ctx.configRoot?['ARBITER.md','CLAUDE.md','.claude.json'].map(name=>ctx.configRoot+'/'+name):[],roots.flatMap(root=>settings.map(name=>root+'/'+name)));
-  for(const path of single)if(within(path,folder) && await takes(path,false) && (await mayExist($,path) || source && await mayExist($,path.slice(0,path.lastIndexOf('/')+1)+source)))return path;
+  for(const path of single)if(within(path,folder) && (await mayExist($,path) && await takes(path,false) ||
+    around && await copiedTo($,path,around,name=>takes(path.slice(0,path.lastIndexOf('/')+1)+name,false,only))))return path;
   for(const root of roots)if(within(root,folder) || within(folder,root)){
     if(await takes(root,true) && await mayExist($,root))return root;
     // Below them everything counts: agents, skills with their files, and the like.
@@ -388,6 +406,8 @@ async function protectedFound($,ctx,folder,only,folders=false,source=null){
         const next=path+'/'+entry.name;
         if(entry.kind==='dir' && !entry.isLink)queue.push(next);
         else if(await takes(next,false))return next;
+        // A copy that Claude would read as one more of them, unlike one.md.bak.
+        else if(around && LOADED.test(around[0]+entry.name+around[1]) && await takes(next,false,only))return path+'/'+around[0]+entry.name+around[1];
       }
     }
   }
@@ -628,8 +648,7 @@ async function defaultActions($,ctx,event,settings){
       if(only && item.target!=='*')for(const {path} of wild?await spreadAll($,[start],spreadBudget):[{path:start}]){
         const {resolved,base}=await placeOf($,ctx,path,{trees});
         const hit=resolved && (wild || !protectedKind(resolved,ctx)) && await protectedFound($,base?{...ctx,root:base}:ctx,resolved,
-          item.written?{...only,name:{pattern:item.written,fold:false},lists:undefined}:only,Boolean(item.recursiveFind),
-          item.written && !PATTERN.test(item.written+(only.name?.pattern ?? '*'))?only.name.pattern:null);
+          only,Boolean(item.recursiveFind),item.written?{name:item.written,around:item.around}:null);
         if(hit)result.push({action:'file.protected',target:hit});
       }
       if(!customPaths && !(customRemovals && item.removal))continue;
@@ -730,7 +749,7 @@ async function defaultActions($,ctx,event,settings){
     // find -name: Arbiter's files below this folder stay when none can have that name.
     if(kind==='court' && removal && only && foreignName(only) && resolved && protectedKind(resolved,ctx)!=='court')kind=null;
     if(kind && resolved && shell && !open && !removal && !arrives && /[*?]/.test(input) && !input.includes('{') &&
-      !(await takenAway($,base?{...ctx,root:base}:ctx,resolved)).length)kind=null;
+      !(await takenAway($,base?{...ctx,root:base}:ctx,resolved,true)).length)kind=null;
     if(!resolved){
       result.push({...item,target:'*'});
       if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:item.target});

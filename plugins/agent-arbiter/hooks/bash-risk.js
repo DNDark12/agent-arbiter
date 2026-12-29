@@ -1562,6 +1562,14 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       const clears = source?.deep && !source.named && program(inner[0].value) !== 'git' && fresh.some(item => item.unlinks);
       // A script it is handed to names the item in its text.
       const handed = root && fresh.some(item => item.found || item.action === 'file.write' && spots.includes(item.target));
+      // What a new name has around the old one: {}.md, copy-{}, also in the text of a script.
+      const renames = root && holder !== null ? inner.flatMap(({ value }) => value.includes(holder) ? value.split(/[\s"'`;|&<>()]+/) : []).filter(name => name.includes(holder))
+        .map(name => { const at = name.indexOf(holder); return [name.slice(name.lastIndexOf('/', at) + 1, at), name.slice(at + holder.length)]; }) : [];
+      // A script writes such a file wherever the old one is found.
+      for (const name of handed || !renames.length ? [] : new Set(fresh.filter(item => item.action === 'file.write').map(({ target }) => target.slice(target.lastIndexOf('/') + 1)))) {
+        const around = name !== source.item && renames.find(parts => parts[0] + source.item + parts[1] === name);
+        if (around) loses(locate(root, base), true, { only: { ...source.filter, files: true, ...(!source.filter?.files && { links: true }), ...(source.above !== null && { above: source.above }) }, ...(enters(root) && { entered: true }), written: name, around });
+      }
       if (!handed && !took(actions, noted)) continue;
       // What a pipe names, or what is found through a link, can lie anywhere.
       if (!source) { loses([{ target: '*' }], true); continue; }
@@ -1570,6 +1578,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       // cp {} {}.bak only reads what is found: what it writes has another name.
       const called = [...new Set(fresh.filter(item => item.action === 'file.write' && item.found && item.target !== '*').map(({ target }) => target.slice(target.lastIndexOf('/') + 1)))];
       const itself = removes || fresh.some(item => item.from?.length || item.unlinks || spots.includes(item.target)), written = !itself && root && called.length === 1 && called[0] !== source.item && { written: called[0] };
+      const around = written && renames.find(parts => parts[0] + source.item + parts[1] === called[0]);
       const there = places.some(place => place !== root) && !places.includes(null) ? [...new Map(places.map(place => [place.value, place])).values()]
         .filter(place => (itself || place !== root) && locate(place, base).some(({ target }) => target !== '*' && fresh.some(item => item.target.startsWith(target.replace(/\/$/, '') + '/')))) : [];
       for (const from of there.length ? there : root ? [root] : source.roots) {
@@ -1586,7 +1595,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
         // rm -r of what is found names no place of its own: it lies below this folder.
         if (root && removes) for (const item of fresh) if (item.action === 'fs.remove' && item.target === '*') item.among = locate(from, base).map(place => place.pathHint ?? place.target);
         if (root && (removes || fresh.some(item => item.from?.length))) loses(locate(from, base), true, { only: { ...filter, ...(above !== null && filter?.files && { above }) }, recursiveFind: !filter?.files, ...(removes && { removal: true }), ...entered });
-        else loses(locate(from, base), true, handed ? { only: { ...filter, files: true, ...(there.length && { unread: true, name: undefined }), ...(!filter?.files && { links: true }), ...(above !== null && { above }) }, ...entered, ...written } : {});
+        else loses(locate(from, base), true, handed ? { only: { ...filter, files: true, ...(there.length && { unread: true, name: undefined }), ...(!filter?.files && { links: true }), ...(above !== null && { above }) }, ...entered, ...written, ...(around && !there.length && { around }) } : {});
       }
     }
   };

@@ -316,7 +316,9 @@ test('long pathspecs and many checkouts are read in a time that follows their le
  const time=command=>{const from=performance.now();analyzeBash(command,'/project',null,{has:()=>true});return performance.now()-from;};
  const shapes=[n=>'git restore :/'+'a'.repeat(n),n=>'git restore :/a'+'/'.repeat(n)+'b',n=>'git checkout $f; '.repeat(n/17),n=>'ls '+'a/'.repeat(n/2)+' | xargs rm',n=>'grep -l x '+'a'.repeat(n)+'/ | xargs rm'];
  for(const [index,shape] of shapes.entries()){
-  time(shape(4000));const small=Math.min(time(shape(16000)),time(shape(16000))),large=Math.min(time(shape(64000)),time(shape(64000)));
+  // The best of several, as a busy machine only ever adds time: four times the length may take ten times as long.
+  time(shape(4000));let small=Infinity,large=Infinity;
+  for(let round=0;round<8 && !(round>1 && large<Math.max(small,2)*10);round++){small=Math.min(small,time(shape(16000)));large=Math.min(large,time(shape(64000)));}
   assert.ok(large<Math.max(small,2)*10,`shape ${index}: ${small.toFixed(1)} ms, then ${large.toFixed(1)} ms`);
  }
 });
@@ -438,4 +440,20 @@ test('git grep that reads what it looks for from a file is not known by its firs
  const {w,run}=await project(t,{files:['src/a.js','.claude/agents/one.md']});await w.$.fs.write(w.root+'/.claude/agents/one.md','has foo here');
  await all(run,'asks*',['git grep -l -f pats zzz | xargs sed -i s/foo/b/','git grep -lf pats zzz | xargs sed -i s/foo/b/','git grep -l --file=pats zzz | xargs sed -i s/foo/b/','git grep -l --file pats zzz | xargs sed -i s/foo/b/','git grep -l -f pats -e zzz | xargs sed -i s/foo/b/']);
  await all(run,'runs',['git grep -l zzz | xargs sed -i s/foo/b/','git grep -l -e zzz | xargs sed -i s/foo/b/']);
+});
+
+test('a copy named after a wildcard is asked about when it becomes a settings file or an agent',async t=>{
+ const files=['docs/a.md','.claude/settings','.claude/agents/two','.claude/agents/one.md','ARBITER','src/a.js'];
+ const {run}=await project(t,{files,folders:['out']});
+ await all(run,'asks',['find . -name "A*" -exec cp {} {}.md \\;','find . -name "ARBITE?" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.md \\;','ls | xargs -I{} cp {} {}.md','find .claude -name "sett*" -exec cp {} {}.json \\;','find . -type f -exec cp {} {}.json \\;',
+  'find . -name two -exec cp {} {}.md \\;','find .claude -name "t*" -exec cp {} {}.md \\;','for f in *; do cp "$f" "$f.md"; done','for f in A*; do cp "$f" "$f.md"; done','for f in A*R; do cat "$f" > "$f.md"; done','for f in .claude/s*; do cp "$f" "$f.json"; done']);
+ await all(run,'runs',['find . -name "A*" -exec cp {} {}.bak \\;','find . -type f -exec cp {} {}.bak \\;','find . -name "*.js" -exec cp {} {}.md \\;','find src -type f -exec cp {} {}.md \\;','find docs -name "*" -exec cp {} {}.json \\;','find . -maxdepth 1 -name "sett*" -exec cp {} {}.json \\;',
+  'find . -name data -exec cp {} {}.md \\;','for f in *; do cp "$f" "$f.bak"; done','for f in src/*; do cp "$f" "$f.md"; done','for f in d*; do cp "$f" "$f.md"; done']);
+ // In the text of a script as well.
+ for(const [find,ext] of [['find . -name settings','json'],['find .claude -name two','md'],['find . -type f','json'],['find .claude -name "sett*"','json'],['find . -name ARBITER','md']])
+  await all(run,'asks',[`${find} -exec sh -c 'cp {} {}.${ext}' \\;`,`${find} -exec sh -c 'cp "{}" "{}.${ext}"' \\;`,`${find} -exec bash -c 'cat {}>{}.${ext}' \\;`,`${find} | xargs -I% sh -c 'cp -- % %.${ext}; ls'`]);
+ await all(run,'runs',["find . -type f -exec sh -c 'cp {} {}.bak' \\;","find src -name '*.js' -exec sh -c 'cp {} {}.md' \\;"]);
+ // Without a file of that name nothing becomes one.
+ const none=await project(t,{files:['docs/a.md','src/a.js','notes'],folders:['out']});
+ await all(none.run,'runs',['find . -name "A*" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.json \\;','ls | xargs -I{} cp {} {}.md','for f in *; do cp "$f" "$f.md"; done']);
 });
