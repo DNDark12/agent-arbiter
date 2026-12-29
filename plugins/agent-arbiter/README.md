@@ -9,7 +9,7 @@
 
 [Full guide](https://github.com/DNDark12/agent-arbiter#readme) · [Hướng dẫn tiếng Việt](https://github.com/DNDark12/agent-arbiter/blob/main/README.vi.md)
 
-Agent Arbiter is a free plugin that keeps an eye on Claude Code and the agents it runs. It asks you before risky actions, such as deleting a folder or resetting a database, and reviews finished work. Confirmed mistakes become lessons for later agents. You can also set your own rules, follow what is running and see how each agent scores.
+**Agent Arbiter is a small court for the agents in Claude Code.** You set the law. Arbiter acts as the judge: it asks you before risky actions such as deleting a folder or resetting a database, reviews and scores finished work, and penalizes agents that break the rules. A helper agent that keeps breaking them goes to jail, which means it is locked for 7 days. Confirmed mistakes become lessons for later agents, and you can clear a penalty at any time. The plugin is free.
 
 ## Get started
 

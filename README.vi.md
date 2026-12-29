@@ -9,13 +9,15 @@
 
 [English](README.md)
 
-Agent Arbiter là plugin miễn phí giúp bạn trông chừng Claude Code và các agent đang chạy. Arbiter hỏi bạn trước những thao tác rủi ro, kiểm tra lại khi xong việc và nhắc các agent sau tránh lỗi cũ.
+**Agent Arbiter là một phiên tòa thu nhỏ cho các agent trong Claude Code.** Bạn đặt ra luật, còn Arbiter là người phân xử: theo dõi agent làm việc, chặn thao tác phạm luật, chấm điểm kết quả và xử phạt khi cần. Plugin hoàn toàn miễn phí.
 
-- **Hỏi trước khi làm việc rủi ro.** Xóa thư mục, xóa trắng cơ sở dữ liệu, force push hay deploy đều phải chờ bạn đồng ý. Bạn có thể đặt thêm quy tắc riêng cho file, thư mục và câu lệnh.
-- **Tự kiểm tra kết quả.** Arbiter đối chiếu việc agent đã làm với file vừa sửa và kết quả test. Sau đó, Arbiter tự rà lại các nhận xét của mình, bạn không phải duyệt từng cái.
-- **Rút kinh nghiệm từ lỗi cũ.** Lỗi vi phạm quy tắc và nhận xét đã xác nhận là đúng trở thành bài học cho các agent sau. Bạn có thể lưu chúng thành quy tắc cho một dự án hoặc mọi dự án.
-- **Theo dõi và chấm điểm agent.** Xem agent nào đang chạy, đã dùng công cụ gì và làm tốt đến đâu. Agent phụ vi phạm nhiều lần sẽ bị tạm khóa.
-- **Giữ an toàn cho dữ liệu.** Nhật ký nằm trên máy bạn. Việc đánh giá chạy qua chính phiên Claude Code của bạn, bỏ qua các file bí mật thường gặp như `.env` và che những thông tin nhạy cảm nhận ra được. Bạn có thể tắt đánh giá nếu không cần.
+- **Có luật.** Thao tác rủi ro như xóa thư mục, xóa trắng cơ sở dữ liệu, force push hay deploy phải chờ bạn đồng ý. Bạn có thể đặt thêm quy tắc riêng cho file, thư mục và câu lệnh.
+- **Có xét xử.** Khi agent làm xong, Arbiter đối chiếu kết quả với file vừa sửa và các bài test rồi chấm điểm. Arbiter cũng tự rà lại nhận xét của mình, bạn không phải duyệt từng cái.
+- **Có hình phạt.** Agent phụ vi phạm lần đầu thì bị trừ điểm. Tái phạm trong cùng lượt chạy thì vào tù, tức là bị khóa 7 ngày.
+- **Có án lệ.** Vi phạm và lỗi đã xác nhận trở thành bài học, để agent sau biết mà tránh.
+- **Có ân xá.** Bạn là người quyết định cuối cùng và có thể gỡ phạt bất cứ lúc nào.
+
+Nhật ký nằm trên máy bạn. Việc đánh giá chạy qua chính phiên Claude Code của bạn, bỏ qua các file bí mật thường gặp như `.env` và che những thông tin nhạy cảm nhận ra được. Bạn có thể tắt đánh giá nếu không cần.
 
 [![Trạng thái kiểm thử](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml)
 
@@ -129,9 +131,17 @@ Nếu bạn đánh dấu một nhận xét là sai, quy tắc tự tạo từ nh
 
 ### Điểm và hình phạt
 
-Vào **Agent → Điểm và vai trò** để xem hai loại điểm. Điểm tín nhiệm giảm khi agent phụ vi phạm quy tắc, còn điểm chất lượng lấy từ các lần đánh giá. Agent chính vi phạm thì chỉ bị cảnh cáo.
+Agent bị tính là vi phạm khi cố làm việc bạn đã cấm, hoặc làm lại việc bạn vừa từ chối. Dừng lại xin phép thì không bị phạt. Mức phạt tùy vào agent nào vi phạm và vi phạm mấy lần.
 
-Agent phụ vi phạm hai lần trong cùng một lượt chạy sẽ bị khóa 7 ngày. Trong thời gian đó, loại agent này chạy bằng model khác. Muốn mở khóa sớm, bạn gỡ phạt ở thẻ **Vi phạm**.
+| Chuyện xảy ra | Hình phạt |
+|---|---|
+| Agent chính vi phạm | Cảnh cáo. Agent chính không bao giờ bị khóa. |
+| Agent phụ vi phạm lần đầu trong một lượt chạy | Trừ điểm tín nhiệm. |
+| Agent phụ tái phạm trong cùng lượt chạy, hoặc phạm quy tắc bạn đặt là **Chặn và tạm khóa agent** | Vào tù: bị trừ nhiều điểm hơn và khóa 7 ngày. |
+
+Trong lúc một agent ngồi tù, các agent mới cùng loại sẽ chạy bằng model khác. Muốn thả sớm, bạn gỡ phạt ở thẻ **Vi phạm**.
+
+Vào **Agent → Điểm và vai trò** để xem điểm tín nhiệm cùng điểm chất lượng lấy từ các lần đánh giá. Làm chưa tốt chỉ bị điểm chất lượng thấp, không bị phạt.
 
 ## Quy tắc bảo vệ có sẵn
 

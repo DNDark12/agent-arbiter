@@ -9,13 +9,15 @@
 
 [Tiếng Việt](README.vi.md)
 
-Agent Arbiter is a free plugin that keeps an eye on Claude Code and the agents it runs. It asks you before risky actions, checks the work once it is done, and helps later agents avoid the same mistakes.
+**Agent Arbiter is a small court for the agents in Claude Code.** You set the law. Arbiter acts as the judge: it watches agents work, stops actions that break the rules, scores the results and hands out penalties when needed. The plugin is free.
 
-- **Asks before risky actions.** Deleting a folder, resetting a database, force-pushing or deploying waits for your approval. You can add your own rules for files, folders and commands.
-- **Reviews finished work.** Arbiter compares what an agent did with the changed files and test results. It then double-checks its own findings, so you don't have to go through them one by one.
-- **Learns from mistakes.** Broken rules and confirmed findings become lessons for later agents. You can turn them into rules for one project or all of them.
-- **Tracks and scores agents.** See what is running, which tools each agent used and how well it did. A helper agent that keeps breaking rules is locked for a while.
-- **Looks after your data.** Activity records stay on your machine. Reviews run through your own Claude Code session, skip common secret files such as `.env`, and mask the secrets Arbiter recognizes. You can turn reviews off.
+- **Law.** Risky actions such as deleting a folder, resetting a database, force-pushing or deploying wait for your approval. You can add your own rules for files, folders and commands.
+- **Trial.** Arbiter compares finished work with the changed files and test results, then scores it. It also double-checks its own findings, so you don't have to go through them one by one.
+- **Sentence.** A helper agent loses points the first time it breaks a rule. If it does so again in the same run, it goes to jail, which means it is locked for 7 days.
+- **Case law.** Broken rules and confirmed mistakes become lessons, so later agents know what to avoid.
+- **Pardon.** You have the final say and can clear a penalty at any time.
+
+Activity records stay on your machine. Reviews run through your own Claude Code session, skip common secret files such as `.env`, and mask the secrets Arbiter recognizes. You can turn reviews off.
 
 [![Tests](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml)
 
@@ -125,9 +127,17 @@ If you mark a finding as wrong, Arbiter withdraws a rule it saved automatically 
 
 ### Scores and penalties
 
-**Agents → Scores and roles** shows two scores. The trust score drops when a helper agent breaks a rule, and the quality score comes from reviews. The main agent only gets a warning.
+An agent breaks a rule when it tries something you blocked, or tries again after you said no. Asking for approval is not an offense. The penalty depends on who broke the rule and how often.
 
-A helper agent that breaks rules twice in one run is locked for 7 days. During that time, agents of that type run on another model. To unlock it sooner, clear the penalty in the **Violations** tab.
+| What happened | Penalty |
+|---|---|
+| The main agent breaks a rule | A warning. The main agent is never locked. |
+| A helper agent breaks a rule for the first time in a run | It loses points from its trust score. |
+| It breaks a rule again in the same run, or breaks one you set to **Block and lock agent** | Jail: it loses more points and is locked for 7 days. |
+
+While an agent is in jail, new agents of that type run on another model. To let it out early, clear the penalty in the **Violations** tab.
+
+**Agents → Scores and roles** shows the trust score next to a quality score, which comes from reviews. Poor quality lowers that score but never leads to a penalty.
 
 ## Built-in rules
 
