@@ -35,7 +35,7 @@ Nhật ký được lưu trên máy bạn. Tính năng đánh giá bật sẵn v
 
 ## Cài đặt
 
-Bạn cần macOS/Linux với Claude Code từ 2.1.325 trở lên. Bảng điều khiển trong Claude Desktop cần bản 2.1.352 trở lên.
+Bạn cần macOS/Linux với Claude Code từ 2.1.325 trở lên. Sửa file quy tắc đã có, chẳng hạn `ARBITER.md`, cần bản 2.1.333 trở lên. Bảng điều khiển trong Claude Desktop cần bản 2.1.352 trở lên.
 
 Mở Claude Code và chạy lần lượt hai lệnh sau:
 
@@ -98,6 +98,7 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 | `/arbiter rules` | Mở mục Quy tắc bảo vệ. |
 | `/arbiter rules text [page]` | Xem danh sách quy tắc dạng chữ (bỏ số trang để xem từ trang 1). |
 | `/arbiter mode observe` | Chuyển sang Chỉ ghi nhận. Bật lại bằng `/arbiter mode enforce`. |
+| `/arbiter reconsider` | Mở lại các lượt từ chối trong dự án và phiên hiện tại. Arbiter sẽ hỏi lại khi agent thử làm việc tương ứng. |
 | `/arbiter off` | Tắt Arbiter trong dự án này. |
 | `/arbiter update` | Cập nhật plugin từ marketplace. |
 | `/arbiter help commands` | Xem các lệnh dạng chữ khác. |
@@ -106,7 +107,7 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 
 ### Thanh trạng thái
 
-Thanh nằm phía trên ô nhập cho biết việc nào đang chờ bạn duyệt và việc nào đang chạy. Bấm mở để xem chi tiết: mỗi agent hiện kèm tên công việc được giao, còn lệnh chạy nền hiện kèm mô tả và thời gian chạy. Khi Claude báo lệnh đã xong, lỗi hoặc bị dừng, mục đó tự biến mất.
+Thanh nằm phía trên ô nhập cho biết việc nào đang chờ bạn duyệt và việc nào đang chạy. Bấm mở để xem tên công việc của từng agent cùng mô tả và thời gian chạy của lệnh nền. Khi Claude báo lệnh đã xong, lỗi hoặc bị dừng, mục đó tự biến mất. Nếu Claude chưa báo kết quả, thanh hiện trạng thái chưa rõ sau 30 phút và ẩn mục đó sau 24 giờ.
 
 Muốn theo dõi thêm danh sách đầu việc, bật **Việc của phiên** ở **Cài đặt → Project**. Sau khi phiên kết thúc, bạn có thể xem lại danh sách này trong **Lịch sử phiên**.
 
@@ -149,7 +150,7 @@ Agent phạm luật khi định làm việc bạn đã cấm. Với agent phụ,
 |---|---|
 | Agent chính phạm luật | Cảnh cáo, không phải vào tù. |
 | Agent phụ phạm luật lần đầu trong một lượt chạy | Trừ điểm tín nhiệm. |
-| Agent phụ tái phạm trong cùng lượt chạy, hoặc phạm luật bạn đặt là **Chặn và tạm khóa agent** | Trừ nhiều điểm hơn và vào tù 7 ngày. |
+| Agent phụ tái phạm trong cùng lượt chạy sau khi Arbiter đã trả cảnh báo, hoặc phạm luật bạn đặt là **Chặn và tạm khóa agent** | Trừ nhiều điểm hơn và vào tù 7 ngày. |
 
 Khi một agent đang bị khóa, agent mới cùng loại sẽ chạy bằng model khác. Nếu mọi model đều đã bị khóa, hoặc Arbiter không biết agent bị khóa dùng model nào, loại agent này sẽ không khởi chạy được. Muốn ân xá, bạn gỡ phạt ở thẻ **Vi phạm**.
 

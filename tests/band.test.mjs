@@ -16,7 +16,7 @@ import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {reportedOperation,saveChecklist} from '../plugins/agent-arbiter/hooks/checklist.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
-import {recordViolation} from '../plugins/agent-arbiter/hooks/discipline.js';
+import {recordViolation,disciplineState} from '../plugins/agent-arbiter/hooks/discipline.js';
 
 // A drawing table that records what was drawn, as $.ui.resolve's would.
 const table=(withSvg=true)=>{
@@ -499,9 +499,9 @@ test('the collapsed band puts waiting items, running agents and the unfinished c
   await refreshStatus($,ctx);
   assert.deepEqual(rowKeys(await draw()),['checklist']);
   const {startBackgroundCommand,endBackgroundCommand} = await import('../plugins/agent-arbiter/hooks/notes.js');
-  startBackgroundCommand($,ctx.sessionId,'checklist-bg');
+  startBackgroundCommand($,ctx,'checklist-bg');
   try { assert.deepEqual(rowKeys(await draw()),['checklist']); }
-  finally { endBackgroundCommand($,ctx.sessionId,'checklist-bg'); }
+  finally { endBackgroundCommand($,ctx,'checklist-bg'); }
   openList(await draw());
   assert.ok(rowKeys(await draw()).includes('judge'),'judge usage stays available in the expanded list');
   openList(await draw());
@@ -605,13 +605,41 @@ const drawnBand=async(t,{full=false}={})=>{
   await review('first');
   const band=(surface='desktop',maxRows=8,bodyColumns=90,$=w.$,props={})=>{svg=surface==='desktop';return hook('ui.render','AbovePrompt')($,{surface,props:{bodyColumns,maxRows,hasSurvey:false,...props}},()=>null);};
   const footer=async($=w.$)=>find(await hook('ui.render','SessionMode')($,{surface:'desktop',props:{}},async()=>null),'Button')[0]?.props.label ?? '';
-  const menu=async($=w.$)=>texts(await hook('ui.render','ContextMenu')($,{surface:'desktop',props:{}})).join(' ');
+  const menuTree=($=w.$)=>hook('ui.render','ContextMenu')($,{surface:'desktop',props:{}});
+  const menu=async($=w.$)=>texts(await menuTree($)).join(' ');
   const toggle=key=>hook('ui.message','AbovePrompt')(w.$,{element:'band-toggle-'+key,data:'toggle'},()=>null);
-  return {...w,ctx,review,band,footer,menu,toggle};
+  return {...w,ctx,review,band,footer,menu,menuTree,toggle};
 };
 const BAND_KEYS=['jail','reviews','waits','agents','judge','checklist'];
 const bandKeys=tree=>(tree?.children ?? []).map(node=>node.props.key).filter(key=>BAND_KEYS.includes(key));
 const button=(tree,key)=>find(tree,'Button').find(node=>node.props.key===key);
+
+test('a hidden progress band can be restored even when there is no new wait',async t=>{
+  const b=await drawnBand(t);
+  const tree=await b.band();
+  button(tree,'band-hide').props.onPress();
+  assert.equal(await b.band(),null);
+  assert.match(await b.menu(),/Show progress band/);
+  button(await b.menuTree(),'arbiter-show-band').props.onPress();
+  assert.ok(button(await b.band(),'band-hide'));
+});
+
+test('unlock in the band clears all the displayed detentions of the same run',async t=>{
+  const b=await drawnBand(t,{full:true});
+  const add=(agentId,tool_use_id)=>recordViolation(b.$,b.ctx,{agentId,tool_use_id},{ruleIds:['git.push'],severe:true,reason:'fixture'});
+  const second=await add('locked','second'),other=await add('other','separate');
+  await refreshStatus(b.$,b.ctx);
+  await b.toggle('jail');
+  const unlock=button(await b.band(),'release:'+second.id);
+  assert.ok(unlock);
+  b.$.ui.ask=async(question,options)=>{assert.match(question,/2 detentions/);return options.at(-1);};
+  unlock.props.onPress();
+  const records=async()=>(await disciplineState(b.$,b.ctx,true)).violations;
+  for(let i=0;i<200 && (await records()).every(record=>record.status!=='released');i++)await new Promise(resolve=>setTimeout(resolve,5));
+  const result=await records();
+  assert.equal(result.filter(record=>record.agentId==='locked' && record.status==='released').length,2);
+  assert.equal(result.find(record=>record.id===other.id).status,'active');
+});
 
 // The words of one drawn terminal row, and the column where each part starts.
 const rowText=node=>typeof node==='string'?node:Array.isArray(node)?node.map(rowText).join(''):node?.children?rowText(node.children):'';
@@ -826,19 +854,28 @@ test('the band keeps a background Bash job visible until its own native completi
   // A name too long for the row gives way to the time, and to the buttons in a terminal.
   const long = 'Check every rule against ' + 'a long list of files '.repeat(20);
   await launched('bg-long', { description: long });
-  now += 3700000;
+  now += 660000;
   surface = 'terminal';
   for (columns of [30, 60, 120]) {
     const [line] = await commands();
-    assert.match(line, /^◉ Check.*… 1h 1m/, String(columns));
+    assert.match(line, /^◉ Check.*… 11m 0s/, String(columns));
     assert.ok([...line].length <= columns - 2, `${columns}: ${line}`);
   }
   // Where the surface runs a clock, the time counts there, from the start of the command.
   surface = 'desktop'; columns = 90;
   $.ui.resolve = () => ({ ...table(), Client: props => ({ type: 'Client', props, children: null }) });
   const clock = find(await draw(), 'Client').find(node => node.props.module === './clock.js');
-  assert.deepEqual([clock.props.props.startedAt, clock.props.props.after], [now - 3700000, '']);
+  assert.deepEqual([clock.props.props.startedAt, clock.props.props.after], [now - 660000, '']);
+  let nextRedraw;
+  $.clock.after = (ms, callback) => { nextRedraw = { ms, callback }; return { cancel() {} }; };
+  await draw();
+  assert.equal(nextRedraw?.ms, 1140050, 'the band refreshes when the background status becomes uncertain');
+  now += nextRedraw.ms;
+  nextRedraw.callback();
   $.ui.resolve = () => table();
+  assert.match((await commands())[0], /^Status unavailable/);
+  now += 24 * 60 * 60 * 1000;
+  assert.equal(await draw(), null);
   await notified('bg-long', 'completed');
   assert.equal(await draw(), null);
   assert.ok(!JSON.stringify((await readProject($, ctx)).events).includes('randomised'), 'the name is not stored');

@@ -10,7 +10,9 @@ import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {refreshStatus} from '../plugins/agent-arbiter/hooks/status.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {mainCitizen} from '../plugins/agent-arbiter/hooks/citizens.js';
+import {currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {allProjectScoreRows} from '../plugins/agent-arbiter/hooks/scoring.js';
+import {register} from '../plugins/agent-arbiter/hooks/register.js';
 import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
 
 const identity=(name='developer',model='claude-sonnet-5-5')=>({id:'c'.repeat(64),name,source:'userSettings',provider:null,
@@ -61,6 +63,39 @@ test('purge asks first, deletes only this project, or every project with all; on
  assert.match((await w.command('purge everything')).text,/^Usage:/);
  assert.match((await w.command('purge all')).text,/every project/);
  assert.equal(await exists(`${ctx.configRoot}/plugins/data/agent-arbiter`),false);
+});
+
+test('purge after the emergency stop keeps the Gate off until explicitly re-enabled',async t=>{
+ const {w,ctx}=await fresh(t);
+ t.after(()=>w.command('mode observe'));
+ assert.match((await w.command('off')).text,/Off/);
+ w.$.ui.ask=async(_question,options)=>options[1];
+ assert.match((await w.command('purge')).text,/^Deleted/);
+ assert.equal((await currentEnforcement(w.$,ctx)).mode,'off');
+ await w.command('mode enforce');
+ assert.equal((await currentEnforcement(w.$,ctx)).mode,'enforce');
+});
+
+test('changing the project mode reports when the global switch keeps Arbiter off',async t=>{
+ const {w,ctx}=await fresh(t);
+ setMasterEnabled(false);t.after(()=>setMasterEnabled(true));
+ assert.match((await w.command('mode enforce')).text,/disabled globally/i);
+ assert.equal((await loadProjectSettings(w.$,ctx)).mode,'enforce');
+ assert.equal((await currentEnforcement(w.$,ctx)).mode,'off');
+});
+
+test('an already open session reads the global switch before applying the Gate',async t=>{
+ const {w}=await fresh(t),hooks=new Map();
+ t.after(()=>setMasterEnabled(true));
+ let enabled=false;
+ w.$.config={list:async()=>[{key:'agent-arbiter.enabled',value:enabled}]};
+ register((name,handler)=>{if(typeof handler==='function')hooks.set(name,handler);return {catch(){}};},{enabled:false});
+ const call=id=>hooks.get('tool.call')(w.$,{tool:'Write',file_path:w.root+'/secrets/a',tool_use_id:id},async()=>({result:'fixture'}));
+ assert.equal((await call('off')).result,'fixture');
+ enabled=true;
+ assert.ok((await call('on')).deny);
+ enabled=false;
+ assert.equal((await call('off-again')).result,'fixture');
 });
 
 test('the lesson experiment holds lessons back from about one run in five and reports both groups',async t=>{

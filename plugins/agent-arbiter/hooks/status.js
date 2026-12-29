@@ -9,7 +9,7 @@ import { sessionTimeline } from './history.js';
 import {replay} from './ledger.js';
 import {courtDisabled} from './control-state.js';
 import { checklistOf } from './checklist.js';
-import { pendingWaits } from './notes.js';
+import { activeAgentIds, pendingWaits } from './notes.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // A detention this recent still flashes in the band.
@@ -100,7 +100,7 @@ export async function refreshStatus($, ctx) {
       const now = Date.now(), reviews = reduceReviews(events, ctx.projectId, now);
       recentReviews = reviews.filter(review => now - review.at < PENDING_DAYS * DAY_MS);
       detainedRecords = discipline.violations.filter(record => record.sanction === 'detain' && record.status === 'active');
-      agents = sessionTimeline(events, ctx.projectId, ctx.sessionId, { discipline, reviews, now, includeProgress: false })?.agents ?? [];
+      agents = sessionTimeline(events, ctx.projectId, ctx.sessionId, { discipline, reviews, now, includeProgress: false,runningAgents:activeAgentIds(ctx) })?.agents ?? [];
       if (settings.checklist) checklist = checklistOf(events, ctx.sessionId, now);
       counts = { ...statusCounts(discipline, reviews, now, settings), judgedToday: judgeUsage(events, ctx.projectId, now).today,
         violations: discipline.violations.filter(record => record.status === 'active').length };
@@ -145,4 +145,10 @@ export function hideBand($, ctx) {
   const snapshot = snapshots.get(keyOf(ctx));
   if (snapshot) snapshots.set(keyOf(ctx), { ...snapshot, hidden: true, selected: null, hiddenWaits: pendingWaits(ctx).map(wait => wait.episode) });
   try { $.ui.invalidate('ui.render'); } catch { /* Best effort. */ }
+}
+
+export function showBand($,ctx){
+  const snapshot=snapshots.get(keyOf(ctx));
+  if(snapshot)snapshots.set(keyOf(ctx),{...snapshot,hidden:false,hiddenWaits:[]});
+  try{$.ui.invalidate('ui.render');}catch{ /* Best effort. */ }
 }

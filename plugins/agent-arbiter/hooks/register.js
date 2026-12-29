@@ -12,15 +12,15 @@ import { redact, fileMetadata } from './privacy.js';
 import { observationContext as context, missingTools, platformSupported } from './context.js';
 import { citizen, bindCitizen } from './citizens.js';
 import { transcriptCoverage, gitSnapshot, gitHead } from './forensics.js';
-import { rememberCitizen, takeSpawnNote, handbackNoteFor, replacementAllowed, rejectReplacement, beginReplacement, endReplacement } from './discipline.js';
+import { beginDisciplineCall, rememberCitizen, takeSpawnNote, handbackNoteFor, replacementAllowed, rejectReplacement, beginReplacement, endReplacement } from './discipline.js';
 import { setLanguage, t } from './i18n.js';
 import { chime, refreshStatus, setSounds, statusCounts } from './status.js';
 import { disciplineState } from './discipline.js';
 import { reduceReviews } from './judge.js';
-import { rememberBrief, rememberResumed, rememberAgentTurn, rememberMainTurn, addToMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun } from './judge.js';
+import { rememberBrief, rememberResumed, rememberAgentTurn, rememberMainTurn, addToMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun, captureHandback } from './judge.js';
 import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
-import { beginActivity, beginWait, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, shortLine, startBackgroundCommand } from './notes.js';
+import { backgroundOwner, beginActivity, beginWait, carryBackgroundCommands, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, shortLine, startBackgroundCommand } from './notes.js';
 import { settleReviews } from './auto-review.js';
 import { calledNames, chainedChecks, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
@@ -33,6 +33,7 @@ import { globalConfig } from './panel-actions.js';
 const offers = new Map();
 // Session id -> the main agent's lessons that session's conversation already holds ({ key, version }).
 const taughtMain = new Map();
+const COLD_LESSON_WAIT_MS = 750;
 const mainRules = new Map(), turnRules = new Map(), agentRules = new Map();
 const deliveryKey = (ctx, key) => JSON.stringify([ctx.projectId, ctx.sessionId, key]);
 function keepDelivery(map, key, value) {
@@ -57,7 +58,8 @@ async function launchedEarlier($, ctx, task) {
 
 // recorded: false once the person turned Arbiter off here; the count in the band ends all the same.
 function finishTask($, ctx, ended, recorded = true) {
-  endBackgroundCommand($, ctx.sessionId, ended.task);
+  ctx=backgroundOwner(ctx,ended.task);
+  endBackgroundCommand($, ctx, ended.task);
   if (!recorded || !ctx.mark || courtDisabled()) return;
   const key = taskEndKey(ctx, ended.task);
   const launch = taskLaunches.get(key), resuming = resumingTasks.get(key);
@@ -79,6 +81,14 @@ function finishTask($, ctx, ended, recorded = true) {
   }
 }
 let failures = 0;
+function applyGlobalSwitch(rows) {
+  const enabled = rows.find(row => row.key === 'agent-arbiter.enabled')?.value;
+  if (typeof enabled === 'boolean') setMasterEnabled(enabled);
+}
+async function syncGlobalSwitch($) {
+  try { applyGlobalSwitch(await globalConfig($)); }
+  catch { /* Keep the last confirmed switch value. */ }
+}
 // The sessions whose ledger could not be opened: the person knows.
 const ledgerOut = new Set();
 let sequence = 0;
@@ -107,6 +117,7 @@ async function platformReady($) {
 
 async function collecting($) {
   if (!await platformReady($)) return false;
+  await syncGlobalSwitch($);
   const key = await sessionKey($);
   try {
     const active = await observing($);
@@ -231,6 +242,7 @@ async function summary($, cleanup = false) {
 /** @type {import('claude-code').Register} */
 export const register = (on, options = {}) => {
   let stream = null;
+  const warming = new Map();
   setMasterEnabled(options.enabled);
   setLanguage(options.language);
   setSounds(options.sounds);
@@ -242,8 +254,7 @@ export const register = (on, options = {}) => {
     try {
       const rows = await globalConfig($);
       chosen = rows.find(row => row.key === 'agent-arbiter.language')?.value ?? chosen;
-      const enabled = rows.find(row => row.key === 'agent-arbiter.enabled')?.value;
-      if (typeof enabled === 'boolean') setMasterEnabled(enabled);
+      applyGlobalSwitch(rows);
     } catch { /* Not every host lists its settings. */ }
     try { setLanguage(chosen, ['en', 'vi'].includes(chosen) ? '' : await $.env.get('LC_ALL') || await $.env.get('LANG') || ''); }
     catch { /* English stays the fallback. */ }
@@ -252,6 +263,7 @@ export const register = (on, options = {}) => {
       await registerCommand($);
       if (!await collecting($)) return next(e);
       const ctx = await recording($);
+      if(e.source==='clear')carryBackgroundCommands(ctx);
       if (ctx.preferences.checklist) {
         try { await registerChecklistTool($); } catch { /* Task progress is optional. */ }
       }
@@ -259,12 +271,18 @@ export const register = (on, options = {}) => {
         progress: 1,
         mode: (await currentEnforcement($,ctx)).mode, engineVersion: redact((await $.session.version()).version),
         model: redact(await $.session.model()), git: await gitSnapshot($, ctx.root) });
-      // Daily upkeep in the background: old routine records and stale part files.
-      void maintain($, ctx);
-      void refreshStatus($, ctx);
-      // What an earlier session left unsettled, and rules it had yet to take back or save.
-      void saveReadyRules($, ctx).catch(() => {});
-      void settleReviews($, ctx).then(async count => { if (count + await classifyWaiting($, ctx)) await refreshStatus($, ctx); }).catch(error => warn($, error));
+      // Let the status scan verify cold records before the other startup reads
+      // compete for the same files. Gate and prompt rules still read independently.
+      const key = deliveryKey(ctx, ctx.mark);
+      const warm = refreshStatus($, ctx);
+      keepDelivery(warming, key, warm);
+      void warm.then(async () => {
+        if (warming.get(key) === warm) warming.delete(key);
+        void maintain($, ctx);
+        await saveReadyRules($, ctx).catch(() => {});
+        const count = await settleReviews($, ctx);
+        if (count + await classifyWaiting($, ctx)) await refreshStatus($, ctx);
+      }).catch(error => warn($, error));
     } catch (error) { await warn($, error); }
     return next(e);
   });
@@ -352,6 +370,7 @@ export const register = (on, options = {}) => {
   }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter spawn gate failed.'}:next(e));
 
   on('tool.call', async ($, e, next) => {
+    const arrival=e.agentId?beginDisciplineCall():null;
     if (!await collecting($)) return next(e);
     let ctx, requestId;
     const actor = e.agentId || null;
@@ -397,11 +416,13 @@ export const register = (on, options = {}) => {
       if(classification.kind==='action')data.action=classification.request;
       requestId=await emit($, ctx, actor, 'tool.request', key, data);
     } catch (error) { await warn($, error); }
+    const handback=ctx && actor && e.tool==='SubagentHandback' && typeof e.message==='string'?captureHandback(ctx,actor,e.message):null;
     if(ctx){
-      const denied=await enforceTool($,ctx,e,data,requestId);
+      const denied=await enforceTool($,ctx,e,data,requestId,arrival);
       if(denied){
         try{await emit($,ctx,actor,'tool.result',key,{...data,status:'denied',court:true});}catch(error){await warn($,error);}
         noteActivity(ctx,actor,{tool:e.tool,target:data.file?.path ?? data.command,status:'denied'},data.turnId);
+        arrival?.delivered();
         return denied;
       }
       const enforcement=e.tool==='SubagentHandback' && typeof e.message==='string'?await currentEnforcement($,ctx):null;
@@ -439,7 +460,10 @@ export const register = (on, options = {}) => {
     };
     const calledAt = Date.now();
     let result, returnedAt;
-    try { result = await next(e); returnedAt = Date.now(); }
+    try {
+      result = await next(e); returnedAt = Date.now();
+      if(result && !result.deny && !result.isError)handback?.();
+    }
     catch (error) {
       forgetResume();
       try { if (ctx) await emit($, ctx, actor, 'tool.result', key, { ...data, status: 'exception' }); } catch (error) { await warn($, error); }
@@ -466,10 +490,16 @@ export const register = (on, options = {}) => {
     if (ctx && e.tool === 'TaskStop' && taskId(e.task_id) && !result.deny && !result.isError && result.result) {
       finishTask($, ctx, { task: e.task_id, status: 'stopped' });
     }
+    if(ctx && ['TaskOutput','BashOutput'].includes(e.tool) && taskId(e.task_id) && !result.deny && !result.isError){
+      const output=result.result?.task ?? result.result;
+      const received=output?.taskId ?? output?.id ?? e.task_id;
+      const status=output?.status==='killed'?'stopped':output?.status;
+      if(received===e.task_id && ['completed','failed','stopped'].includes(status))finishTask($,ctx,{task:e.task_id,status});
+    }
     if (ctx && e.tool === 'Bash' && !result.deny && !result.isError) {
       // Sent to the background at once, it has run since the answer; the call before may have waited
       // for permission. One moved there later has run since its call.
-      startBackgroundCommand($, ctx.sessionId, result.result?.backgroundTaskId,
+      startBackgroundCommand($, ctx, result.result?.backgroundTaskId,
         { description: e.description, programs: data.names, startedAt: e.run_in_background === true ? returnedAt : calledAt });
     }
     // A line joined by && that succeeded ran its checks to the end, though it is no single command.
@@ -559,7 +589,22 @@ export const register = (on, options = {}) => {
         rules = await rulesToSupply($, ctx, prompt, effectiveRole('main', prompt, ctx.preferences.roles));
         reportRuleWarnings($, rules);
       } catch { /* An unreadable rule file never changes the prompt. */ }
-      lesson = await teachMain($, ctx, taughtMain.get(ctx.sessionId) ?? null, rules?.signature);
+      const taught = taughtMain.get(ctx.sessionId) ?? null;
+      const warm = !taught && warming.get(deliveryKey(ctx, ctx.mark));
+      const teach = () => teachMain($, ctx, taught, rules?.signature);
+      if (warm) {
+        // A slow cold read may delay new advice until a later prompt. Existing
+        // advice still gets its withdrawal check before this prompt is sent.
+        let expired = false;
+        const advice = warm.then(() => expired ? null : teach());
+        const deadline = (async () => {
+          try { await $.clock.sleep(COLD_LESSON_WAIT_MS); }
+          catch { return advice; }
+          expired = true;
+          return null;
+        })();
+        lesson = await Promise.race([advice, deadline]);
+      } else lesson = await teach();
     } catch (error) { await warn($, error); }
     const key = ctx && deliveryKey(ctx, null), previous = key && mainRules.get(key);
     let rulesText = '';
@@ -698,6 +743,7 @@ export const register = (on, options = {}) => {
 
   on('command.run', { command: 'arbiter' }, async ($, e) => {
     if (!await platformReady($)) return { text: UNSUPPORTED() };
+    await syncGlobalSwitch($);
     const answer = await handleCourt($, e), said = async text => ({ text: await editorOnly($) ? asMarkdown(text) : text });
     if (answer) return typeof answer.text === 'string' ? { ...answer, ...await said(answer.text) } : answer;
     if (!['', 'status', 'verify', 'cleanup'].includes(e.args.trim())) return said(t('settings.help'));

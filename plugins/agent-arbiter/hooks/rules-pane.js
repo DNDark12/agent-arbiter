@@ -1,11 +1,11 @@
 import { observationContext } from './context.js';
-import { ACTIONS, EFFECTS, JUDGE_MODELS, autoReviews, loadProjectSettings, setDisplay, updateProjectSettings, listRules, switchBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
+import { ACTIONS, EFFECTS, PATH_ACTIONS, JUDGE_MODELS, autoReviews, loadProjectSettings, setDisplay, updateProjectSettings, listRules, switchBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
 import { disciplineState, docket, releaseViolations } from './discipline.js';
 import { t, ruleLabel, ruleNames, localTime, actionLabel, currentLanguage } from './i18n.js';
 import { checkFinding, translateTexts, translated } from './review-assist.js';
 import { sessionTimeline, recentSessions, readSessionTitles, durationText, agentTreeRows } from './history.js';
 import { checklistView, sessionProgressDetails, timelineRow, toolUseRows, historyCheckRows } from './history-view.js';
-import { pendingWaits } from './notes.js';
+import { activeAgentIds, pendingWaits } from './notes.js';
 import { checklistOf, registerChecklistTool, saveChecklist } from './checklist.js';
 import { loadedVersion, updateAvailability, updatePlugin } from './update.js';
 import { progressGraph, progressItems, progressTitle } from './progress-view.js';
@@ -73,6 +73,16 @@ function terminalTable(h){
 }
 const PANE_ROWS=20;
 const COMMAND='/arbiter';
+function isCommandContinuation(text){
+  const [verb='',...args]=text.trimStart().split(/\s+/);
+  if(!verb)return true;
+  const primary=t('cmd.usage').split('\n')[0].split(COMMAND+' ')[1] ?? '';
+  const names=primary.split(' | ').map(part=>part.split(/\s+/,1)[0]);
+  if(!args.length)return names.some(name=>name.startsWith(verb));
+  if(!names.includes(verb))return false;
+  if(verb==='help')return args.length===1 && ['commands','advanced'].some(name=>name.startsWith(args[0]));
+  return !['off','update','quarantine','reconsider','status','verify','cleanup','docket'].includes(verb);
+}
 // How long after the command was taken out of the message box a word counts as typed on: by hand, or
 // after it came whole from the list of commands, or once a space was heard. How long and how often the box is read for one.
 const TYPED_MS=700,PICKED_MS=3000,SPACED_MS=10000,LOOKOUT_MS=30000,LOOK_MS=250;
@@ -106,6 +116,22 @@ async function runAction($,ctx,action){
   finally{state.pending=false;redraw($);}
 }
 async function mutate($,ctx,edit){return runAction($,ctx,async()=>{await updateProjectSettings($,ctx,edit);});}
+async function runUpdate($,ctx,install){
+  const state=stateFor(ctx);
+  if(state.updateBusy)return;
+  state.updateBusy=install?'install':'check';
+  state.updateMessage='';redraw($);
+  try{
+    const current=await observationContext($);
+    if(key(current)!==key(ctx))throw new Error(t('settings.projectChanged'));
+    if(install)state.updateMessage=await updatePlugin($);
+    else{
+      const result=await updateAvailability($);
+      state.updateMessage=t('progress.update.'+result.status,result);
+    }
+  }catch(error){state.updateMessage=errorText(error);}
+  finally{state.updateBusy=null;redraw($);}
+}
 async function saveEditor($,ctx){
   const state=stateFor(ctx),editor=state.editor;if(!editor)return;
   if(!editor.target.trim()){change($,state,{message:t('pane.validation')});return;}
@@ -124,9 +150,9 @@ async function confirmAction($,ctx){
     if(confirmation.type==='reset'){await resetRules($,ctx);return t(emergencyStopped()?'pane.resetDoneOff':'pane.resetDone');}
     if(confirmation.type==='release' || confirmation.type==='release-all'){
       if(state.scope==='thread' && await $.session.id()!==ctx.sessionId)throw new Error(t('panel.threadChanged'));
-      const active=(await disciplineState($,ctx,true)).violations.filter(record=>record.status==='active' && inScope(ctx,state,record));
-      if(confirmation.type==='release-all' && JSON.stringify(active.map(record=>record.id).sort())!==JSON.stringify([...confirmation.ids].sort()))throw new Error(t('settings.changed'));
-      const ids=confirmation.type==='release-all'?active.map(record=>record.id):active.filter(record=>record.id===confirmation.id).map(record=>record.id);
+      const eligible=(await disciplineState($,ctx,true)).violations.filter(record=>record.status!=='released' && inScope(ctx,state,record));
+      if(confirmation.type==='release-all' && JSON.stringify(eligible.map(record=>record.id).sort())!==JSON.stringify([...confirmation.ids].sort()))throw new Error(t('settings.changed'));
+      const ids=confirmation.type==='release-all'?eligible.map(record=>record.id):eligible.filter(record=>record.id===confirmation.id).map(record=>record.id);
       if(!ids.length)throw new Error(t('cmd.releaseNone'));
       await releaseViolations($,ctx,ids,{kind:'ui',origin:'ui',id:crypto.randomUUID()},confirmation.reason);
       await refreshStatus($,ctx);return t('cmd.released',{count:ids.length});
@@ -201,15 +227,18 @@ function confirmationView($,h,ctx,state){
   ]});
 }
 function editorView($,h,ctx,state){
-  const e=state.editor,command=e.action==='bash.command';
+  const e=state.editor;
+  const [target,example]=e.action==='bash.command'?['command','git push*']:
+    PATH_ACTIONS.has(e.action)?['path','src/**']:
+      ['git.push','git.force-push'].includes(e.action)?['ref','main']:['action','**'];
   return h.Box({flexDirection:'column',gap:1,children:[
     iconButton(h,'back-rules','←',()=>change($,state,{editor:null})),
     h.Text({bold:true,children:t(e.original?'pane.editor.edit':'pane.editor.new')}),
     h.Select({key:'rule-action',label:t('pane.action'),value:e.action,options:ACTIONS.map(value=>({value,label:actionLabel(value)})),
       onSelect:value=>{e.action=value;redraw($);}}),
-    h.Input({key:'rule-target',label:t(command?'pane.target.command':'pane.target.path'),value:e.target,
-      placeholder:command?'git push*':'src/**',onInput:value=>{e.target=value;redraw($);},onSubmit:value=>{e.target=value;redraw($);}}),
-    h.Text({dimColor:true,children:t(command?'pane.hint.command':'pane.hint.path')}),
+    h.Input({key:'rule-target',label:t('pane.target.'+target),value:e.target,
+      placeholder:example,onInput:value=>{e.target=value;redraw($);},onSubmit:value=>{e.target=value;redraw($);}}),
+    h.Text({dimColor:true,children:t('pane.hint.'+target)}),
     h.Select({key:'rule-effect',label:t('pane.effect'),value:e.effect,options:EFFECTS.map(value=>({value,label:t(`effect.${value}`)})),onSelect:value=>{e.effect=value;redraw($);}}),
     h.Text({children:t('pane.preview',{action:actionLabel(e.action),target:e.target,effect:t(`effect.${e.effect}`)})}),
     h.Box({flexDirection:'row',gap:1,children:[
@@ -335,7 +364,7 @@ function askConfirmation($,state,type,extra={}){change($,state,{confirm:{type,..
 
 async function violationsView($,h,ctx,state,settings){
   const data=await dataset($,ctx,state),records=docket(data.discipline,Number.MAX_SAFE_INTEGER);
-  const active=records.filter(record=>record.status==='active');
+  const eligible=records.filter(record=>record.status!=='released');
   const filtered=records.filter(record=>state.violationFilter==='all' || record.status===state.violationFilter);
   const {visible,controls}=paged($,h,state,'violations',filtered);
   const detail=state.detail?.kind==='violation'?data.discipline.violations.find(record=>record.id===state.detail.id):null;
@@ -348,13 +377,13 @@ async function violationsView($,h,ctx,state,settings){
       h.Text({children:ruleNames(record.ruleIds,settings.rules)}),
       h.Text({children:detail.detail || detail.reason}),h.Text({dimColor:true,children:detail.id}),
       ...(record.releaseReason?[h.Text({children:t('settings.reasonValue',{reason:record.releaseReason})})]:[]),
-      ...(record.status==='active'?[h.Button({key:'release:'+record.id,label:t('pane.release',{who:record.who}),onPress:()=>askConfirmation($,state,'release',{id:record.id,reason:''})})]:[]),
+      ...(record.status!=='released'?[h.Button({key:'release:'+record.id,label:t('pane.release',{who:record.who}),onPress:()=>askConfirmation($,state,'release',{id:record.id,reason:''})})]:[]),
     ]});
   }
   return h.Box({flexDirection:'column',gap:1,children:[
     h.Box({flexDirection:'row',gap:1,flexWrap:'wrap',children:[
       h.Select({key:'violation-filter',label:t('settings.filter'),value:state.violationFilter,options:['all','active','released','served'].map(value=>({value,label:t(value==='all'?'settings.all':'status.'+value)})),onSelect:value=>{state.pages.violations=0;change($,state,{violationFilter:value,detail:null});}}),
-      ...(active.length?[h.Button({key:'release-all',label:t('settings.releaseAll',{count:active.length}),onPress:()=>askConfirmation($,state,'release-all',{count:active.length,ids:active.map(record=>record.id),reason:''})})]:[]),
+      ...(eligible.length?[h.Button({key:'release-all',label:t('settings.releaseAll',{count:eligible.length}),onPress:()=>askConfirmation($,state,'release-all',{count:eligible.length,ids:eligible.map(record=>record.id),reason:''})})]:[]),
     ]}),
     ...(visible.length?visible.map(record=>h.Box({key:record.id,flexDirection:'column',children:[
       h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
@@ -367,7 +396,7 @@ async function violationsView($,h,ctx,state,settings){
       ...(record.releaseReason?[h.Text({children:t('settings.reasonValue',{reason:record.releaseReason})})]:[]),
       h.Box({flexDirection:'row',gap:1,children:[
         h.Button({key:'violation:'+record.id,label:t('settings.details'),onPress:()=>change($,state,{detail:{kind:'violation',id:record.id}})}),
-        ...(record.status==='active'?[h.Button({key:'release:'+record.id,label:t('pane.release',{who:record.who}),onPress:()=>askConfirmation($,state,'release',{id:record.id,reason:''})})]:[]),
+        ...(record.status!=='released'?[h.Button({key:'release:'+record.id,label:t('pane.release',{who:record.who}),onPress:()=>askConfirmation($,state,'release',{id:record.id,reason:''})})]:[]),
       ]}),
     ]})):[h.Text({dimColor:true,children:t(records.length?'pane.docketNoneHere':'pane.docketNone')})]),
     ...controls,
@@ -573,7 +602,7 @@ async function lessonsView($,h,ctx,state,settings,data){
   ]});
 }
 async function ruleBatchesView($,h,ctx,state,data,settings){
-  const [batches,locations,catalogs,unapproved,{leftOut}]=await Promise.all([
+  const [batches,locations,catalogs,unapproved,{leftOut,warnings,repoRules}]=await Promise.all([
     pendingRuleBatches($,ctx,data.projectEvents),ruleLocations($,ctx),ruleCatalogs($,ctx),pendingRuleLines($,ctx),
     // What an agent every rule concerns would not get, of the very lines agents are sent.
     rulesToSupply($,ctx,'',null,false),
@@ -595,7 +624,7 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
           batch.selected.find(rule=>rule.id===item.id)?.scope ?? 'skip':item.scope])),
       })}),
     ]})):[h.Text({dimColor:true,children:t('pane.ruleBatchesNone')})]),...controls,
-    ...(settings.autoRules===true?[h.Text({dimColor:true,children:t(locations.repo?'pane.autoRulesRepo':'pane.autoRulesOn')})]:[]),
+    ...(settings.autoRules===true?[h.Text({dimColor:true,children:t(repoRules?'pane.autoRulesRepo':'pane.autoRulesOn')})]:[]),
     ...(automatic.visible.length?[h.Text({bold:true,children:t('pane.autoRulesTitle')}),
       ...(held.ids.length?[h.Text({children:t(held.unread?'pane.autoRulesUnread':'pane.autoRulesHeld',{count:held.ids.length})})]:[]),
       ...automatic.visible.map(rule=>h.Box({key:'auto-rule:'+rule.id,flexDirection:'column',children:[
@@ -611,7 +640,8 @@ async function ruleBatchesView($,h,ctx,state,data,settings){
     h.Text({children:t('pane.ruleCatalogCounts',{project:catalogs.project.rules.length,global:catalogs.global.rules.length})}),
     ...(leftOut?[h.Text({children:t('pane.rulesLeftOut',{count:leftOut})})]:[]),
     ...(locations.memory?[h.Text({dimColor:true,children:locations.memory})]:[]),
-    ...(locations.repo?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
+    ...(repoRules?[h.Text({dimColor:true,children:t('pane.ruleRepoPriority')})]:[]),
+    ...warnings.map(text=>h.Text({children:text})),
     ...(catalogs.project.rules.length?[h.Button({key:'export-arbiter',label:t('pane.ruleExport'),onPress:async()=>{
       try{askConfirmation($,state,'export-arbiter',{preview:await exportRulesPreview($,ctx)});}
       catch(error){change($,state,{message:errorText(error)});}
@@ -753,10 +783,12 @@ async function historyView($,h,ctx,state,settings,data){
   const chosen=sessions.some(session=>session.sessionId===state.historySession)?state.historySession:
     sessions.some(session=>session.sessionId===ctx.sessionId)?ctx.sessionId:sessions[0]?.sessionId;
   if(!chosen)return h.Text({dimColor:true,children:t('history.empty')});
-  if(data.historyTimeline?.sessionId!==chosen){
+  const runningAgents=chosen===ctx.sessionId?activeAgentIds(ctx):new Set(), live=JSON.stringify([...runningAgents].sort());
+  if(data.historyTimeline?.sessionId!==chosen || data.historyLive!==live){
     let currentModel=null;
     if(chosen===ctx.sessionId)try{currentModel=await $.session.model();}catch{ /* The recorded models remain. */ }
-    data.historyTimeline=sessionTimeline(events,ctx.projectId,chosen,{discipline:data.discipline,reviews:data.reviews,currentModel});
+    data.historyTimeline=sessionTimeline(events,ctx.projectId,chosen,{discipline:data.discipline,reviews:data.reviews,currentModel,runningAgents});
+    data.historyLive=live;
     data.historyTree=agentTreeRows(data.historyTimeline.agents,data.historyTimeline.periods);
     data.historyChecklist=settings.checklist?checklistOf(events,chosen):null;
   }else if(settings.checklist && !data.historyChecklist)data.historyChecklist=checklistOf(events,chosen);
@@ -788,7 +820,7 @@ async function historyView($,h,ctx,state,settings,data){
     h.Text({dimColor:true,children:`${localTime(agent.startedAt)}${agent.endedAt?' → '+localTime(agent.endedAt).slice(11):''} · ${agent.agentId}`}),
     h.Text({dimColor:true,children:parent?t('history.parent',{name:`${parent.task || parent.name} · ${parent.agentId}`}):
       agent.parentAgentId===null?t('history.parent',{name:t('pane.agentKind.main')}):t('history.parentUnavailable')}),
-    agent.tools.length?toolUseRows(h,agent.tools):h.Text({children:t('history.noTools')}),
+    agent.tools.length?toolUseRows(h,agent.tools):h.Text({children:t(agent.toolDetailsMayBePruned?'history.toolsArchived':'history.noTools')}),
     ...(agent.files?[h.Text({dimColor:true,children:t('history.files',{count:agent.files})})]:[]),
     ...(agent.violations.length?agent.violations.map(record=>h.Text({key:'v:'+record.id,children:`${t('sanction.'+record.sanction)} · ${ruleNames(record.ruleIds,settings.rules)} · ${t('status.'+record.status)}`})):[h.Text({dimColor:true,children:t('history.clean')})]),
     ...agent.findings.map(finding=>h.Text({key:'f:'+finding.ref,children:`${t('severity.'+finding.severity)} · ${t('settings.decision.'+finding.state)}: ${shown(finding.claim)}`})),
@@ -844,10 +876,13 @@ async function historyView($,h,ctx,state,settings,data){
   ]});
 }
 async function citizensView($,h,ctx,state,settings){
-  const data=await dataset($,ctx,state);
   const section=state.agentSection;
-  const body=section==='lessons'?await lessonsView($,h,ctx,state,settings,data):section==='reviews'?reviewsView($,h,ctx,state,settings,data):
-    section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data,settings):await scoresView($,h,ctx,state,settings,data);
+  let body;
+  try{
+    const data=await dataset($,ctx,state);
+    body=section==='lessons'?await lessonsView($,h,ctx,state,settings,data):section==='reviews'?reviewsView($,h,ctx,state,settings,data):
+      section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data,settings):await scoresView($,h,ctx,state,settings,data);
+  }catch(error){body=h.Text({children:errorText(error)});}
   const tabs=sectionTabs(h,state.surface,{key:'agent-sections',prefix:'agent-section-',parent:t('pane.tab.citizens'),selected:section,
     sections:AGENT_SECTIONS.map(value=>[value,t('settings.section.'+value)]),
     onSelect:value=>change($,state,{agentSection:value,detail:null,message:''})});
@@ -932,11 +967,12 @@ async function settingsView($,h,ctx,state,settings,failures){
     body=[
       group(t('progress.updates'),[
         ...(version?[h.Text({key:'progress-version',children:t('progress.version',{version})})]:[]),
-        h.Box({flexDirection:'row',gap:1,flexWrap:'wrap',children:[
+        ...(state.updateBusy?[h.Text({key:'progress-update-status',children:t(state.updateBusy==='install'?'progress.installing':'progress.checking')})]:[h.Box({flexDirection:'row',gap:1,flexWrap:'wrap',children:[
           h.Button({key:'progress-check-now',label:t('progress.checkNow'),
-            onPress:()=>{void runAction($,ctx,async()=>{const result=await updateAvailability($);return t('progress.update.'+result.status,result);});}}),
-          h.Button({key:'progress-update',label:t('progress.updateAction'),onPress:()=>{void runAction($,ctx,()=>updatePlugin($));}}),
-        ]}),
+            onPress:()=>runUpdate($,ctx,false)}),
+          h.Button({key:'progress-update',label:t('progress.updateAction'),onPress:()=>runUpdate($,ctx,true)}),
+        ]})]),
+        ...(state.updateMessage?[h.Text({children:state.updateMessage})]:[]),
         h.Text({dimColor:true,children:t('settings.updateHint')}),
       ]),
       h.Box({flexDirection:'column',gap:1,children:[
@@ -971,7 +1007,8 @@ async function refreshPane($,ctx,state){
 }
 // Deep links from the inbox and the progress band.
 function focusOn(state,focus){
-  if(focus==='jail')Object.assign(state,{tab:'violations',violationFilter:'active',pages:{...state.pages,violations:0}});
+  if(focus?.kind==='project-inbox' || focus?.kind==='project-jail')state.scope='project';
+  if(focus==='jail' || focus?.kind==='project-jail')Object.assign(state,{tab:'violations',violationFilter:'active',pages:{...state.pages,violations:0}});
   if(focus?.kind==='progress')Object.assign(state,{tab:'progress',progressKind:focus.key,pages:{...state.pages,progress:0}});
   // A run pressed in the band: its session's timeline, at that run.
   if(focus?.kind==='run' || focus?.kind==='checklist')Object.assign(state,{tab:'citizens',agentSection:'history',historySession:focus.sessionId,
@@ -1089,11 +1126,17 @@ export function registerRulesPane(on,failures=()=>0){
     const now=Date.now();
     // Brought back once, the command stands in the box: an empty one before this edit was sent.
     if(typing.taken?.restored && !e.text)typing.taken=null;
+    if(typing.taken?.restored && box.text.startsWith(COMMAND+' ')){
+      const words=box.text.slice(COMMAND.length+1);
+      if(isCommandContinuation(words))return box;
+      typing.taken=null;
+      return {...box,text:words,cursor:Math.max(0,box.cursor-COMMAND.length-1)};
+    }
     if(typing.taken && !text && !e.text){
       if(e.key?.key==='space' && now-typing.taken.at<=SPACED_MS)typing.taken.until=now+SPACED_MS;
       return box;
     }
-    if(typing.taken && /^[a-z]/.test(box.text) && (typing.taken.restored || now<=typing.taken.until)){
+    if(typing.taken && /^[a-z]/.test(box.text) && now<=typing.taken.until && isCommandContinuation(box.text)){
       typing.taken.restored=true;
       return {...box,text:`${COMMAND} ${box.text}`,cursor:COMMAND.length+1+box.cursor};
     }

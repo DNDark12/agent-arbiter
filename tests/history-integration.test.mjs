@@ -90,6 +90,28 @@ test('a background command that ends after Arbiter was turned off leaves the ban
   assert.equal((await readProject($, ctx)).events.length, before);
 });
 
+test('a background command stays visible after clear and a reported final status closes the original call',async t=>{
+  const {register}=await import('../plugins/agent-arbiter/hooks/register.js');
+  const {$}=await world(t),hooks=new Map();
+  let session='before-clear';
+  $.session.id=async()=>session;$.session.version=async()=>({version:'2.1.358'});$.session.model=async()=>null;
+  $.command={register:async()=>{}};
+  $.ui={...$.ui,invalidate(){}};
+  register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
+  const prior=await observationContext($);
+  await hooks.get('tool.call')($,{tool:'Bash',tool_use_id:'clear-call',command:'npm test'},async()=>({result:{backgroundTaskId:'left-running'}}));
+  session='after-clear';
+  await hooks.get('session.start')($,{source:'clear'},async event=>event);
+  const current=await observationContext($);
+  assert.deepEqual(backgroundCommands(current).map(job=>job.id),['left-running']);
+  assert.equal(backgroundCommands(current,Date.now()+60*60*1000)[0].uncertain,true);
+  assert.equal(backgroundCommands({...current,sessionId:'other-thread'}).length,0);
+  await hooks.get('tool.call')($,{tool:'TaskOutput',task_id:'left-running',tool_use_id:'read-status'},async()=>({result:{task:{id:'left-running',status:'completed'}}}));
+  assert.equal(backgroundCommands(current).length,0);
+  const outcomes=async()=>(await readProject($,prior)).events.filter(event=>event.kind==='tool.background').map(event=>[event.sessionId,event.data.toolCallId,event.data.status]);
+  await eventually(outcomes,[['before-clear','clear-call','completed']]);
+});
+
 test('a call recorded by 1.7.14 and seen again after the update is no conflict',async t=>{
   const {$}=await world(t),ctx=await observationContext($),old={tool:'Bash',toolCallId:'c',command:'git [arguments redacted]',inputHash:'x'};
   await emit($,ctx,null,'tool.request','c',old);

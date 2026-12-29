@@ -35,12 +35,15 @@ export function redrawActivity($) {
 // Bash may return a job ID before its process ends. Keep completion IDs too: a quick
 // job can notify the session before the tool hook receives its result.
 const background = new Map();
+const BACKGROUND_STALE_MS=30*60*1000;
+const BACKGROUND_DISPLAY_MS=24*60*60*1000;
 export const taskId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
 
-function recordBackground($, sessionId, id, running, shown = {}) {
-  const key = JSON.stringify([sessionId, id]), prior = background.get(key);
+const backgroundScope=ctx=>JSON.stringify([ctx.archiveRoot,ctx.projectId,ctx.checkoutId]);
+function recordBackground($, ctx, id, running, shown = {}) {
+  const scope=backgroundScope(ctx),key=JSON.stringify([scope,ctx.sessionId,id]),prior=background.get(key);
   if (prior && (!prior.running || running)) return;
-  background.set(key, { sessionId, id, running, ...shown });
+  background.set(key, {ctx,scope,id,running,...shown});
   if (background.size > 512) {
     const finished = [...background].find(([, item]) => !item.running);
     background.delete(finished?.[0] ?? background.keys().next().value);
@@ -53,9 +56,9 @@ export const shortLine = text => typeof text !== 'string' ? '' :
   [...redact(text).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()].slice(0, 120).join('');
 
 // The name is for the band alone and never stored: what the call says it does, or else its programs.
-export function startBackgroundCommand($, sessionId, id, { description, programs = [], startedAt = Date.now() } = {}) {
+export function startBackgroundCommand($, ctx, id, { description, programs = [], startedAt = Date.now() } = {}) {
   if (!taskId(id)) return;
-  recordBackground($, sessionId, id, true, { label: shortLine(description) || programs.join(', '), startedAt });
+  recordBackground($, ctx, id, true, { label: shortLine(description) || programs.join(', '), startedAt, observedAt:Date.now() });
 }
 
 // What a native notification says about a task that was left running: its ID and how it ended.
@@ -71,14 +74,33 @@ export function startedTask(result) {
   return taskId(id) ? id : null;
 }
 
-export function endBackgroundCommand($, sessionId, id) {
-  if (taskId(id)) recordBackground($, sessionId, id, false);
+export function endBackgroundCommand($, ctx, id) {
+  if (taskId(id)) recordBackground($, ctx, id, false);
+}
+
+const visibleBackground=(item,ctx)=>item.scope===backgroundScope(ctx) &&
+  (item.ctx.sessionId===ctx.sessionId || item.continuedIn===ctx.sessionId) && (!ctx.mark || item.ctx.mark===ctx.mark);
+export function backgroundOwner(ctx,id){
+  return [...background.values()].find(item=>item.id===id && item.running && visibleBackground(item,ctx))?.ctx ?? ctx;
+}
+
+// A clear event may assign a new session ID. Carry work forward only when the
+// same checkout and ledger generation identify one previous session.
+export function carryBackgroundCommands(ctx){
+  const candidates=[...background.values()].filter(item=>item.running && item.scope===backgroundScope(ctx) &&
+    item.ctx.mark===ctx.mark && Date.now()-item.observedAt<BACKGROUND_DISPLAY_MS);
+  const sessions=new Set(candidates.map(item=>item.continuedIn ?? item.ctx.sessionId));
+  if(sessions.size===1 && !sessions.has(ctx.sessionId))for(const item of candidates)item.continuedIn=ctx.sessionId;
 }
 
 // Newest first by the start shown: one moved to the background late may have started before others.
-export function backgroundCommands(ctx) {
-  return [...background.values()].filter(item => item.sessionId === ctx.sessionId && item.running).reverse()
-    .sort((left, right) => right.startedAt - left.startedAt);
+export function backgroundCommands(ctx,now=Date.now()) {
+  return [...background.values()].filter(item=>item.running && visibleBackground(item,ctx) && now-item.observedAt<BACKGROUND_DISPLAY_MS)
+    .map(({id,label,startedAt,observedAt})=>{
+      const uncertain = now - observedAt >= BACKGROUND_STALE_MS;
+      return { id, label, startedAt, uncertain, changesAt: observedAt + (uncertain ? BACKGROUND_DISPLAY_MS : BACKGROUND_STALE_MS) };
+    })
+    .sort((left,right)=>right.startedAt-left.startedAt);
 }
 
 function activities(ctx) {
@@ -99,6 +121,10 @@ function syncWaitTick($, ctx) {
 
 export function currentActivity(ctx, actor) {
   return activities(ctx).findLast(item => item.actor === actor && item.kind === 'tool') ?? null;
+}
+
+export function activeAgentIds(ctx) {
+  return new Set(activities(ctx).filter(item=>item.actor).map(item=>item.actor));
 }
 
 export function pendingWaits(ctx) {
@@ -196,6 +222,7 @@ export function forgetActivity(ctx, all = false) {
   for (const [key, item] of active) {
     if (matches(item.scope)) active.delete(key);
   }
+  for(const [key,item] of background)if(matches(item.scope))background.delete(key);
   for (const scope of speeds.keys()) if (matches(scope)) {
     speeds.delete(scope);
     clearSpeedTick(scope);

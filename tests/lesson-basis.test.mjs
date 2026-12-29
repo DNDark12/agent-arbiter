@@ -1,5 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+
+test('recent advice survives older violations and simple duplicates',async()=>{
+ const {lessonsFor}=await import('../plugins/agent-arbiter/hooks/lessons.js');
+ const older=Array.from({length:5},(_,i)=>({agentName:'dev',role:'dev',kind:'rule',lastAt:i,count:10,text:'Protect fixture '+i}));
+ const newer=[
+  {agentName:'dev',role:'dev',kind:'finding',lastAt:10,count:1,text:'Check rollback on retry.'},
+  {agentName:'dev',role:'dev',kind:'finding',lastAt:11,count:1,text:'Check rollback on retry!'},
+  {agentName:'dev',role:'dev',kind:'exemplar',lastAt:12,count:1,text:'Verify saved history.'},
+ ];
+ const selected=lessonsFor([...older,...newer],[],'dev','dev');
+ assert.equal(selected.filter(item=>/Check rollback/.test(item.text)).length,1);
+ assert.ok(selected.some(item=>item.kind==='exemplar'));
+ assert.equal(selected.length,5);
+});
 import * as fs from 'node:fs/promises';
 import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
@@ -14,13 +28,20 @@ import { disciplineState, releaseViolations } from '../plugins/agent-arbiter/hoo
 import { setLanguage } from '../plugins/agent-arbiter/hooks/i18n.js';
 import { saveProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
 import { purgeData } from '../plugins/agent-arbiter/hooks/panel-actions.js';
+import { acceptRuleLines, pendingRuleLines } from '../plugins/agent-arbiter/hooks/rule-files.js';
 
 // What the judge found and what was approved reaches later agents as lessons. These records
 // can be damaged on disk; an answer that is lost must not turn into the one before it.
 const CLAIM = 'Reported a passing check without its result.', WHY = 'Names the file each check covers.';
 const citizen = name => ({ kind: name === 'main-agent' ? 'main' : 'subagent', name, definition: name, id: name, model: 'm' });
-async function fixture(t) {
-  const w = await world(t), ctx = await observationContext(w.$), logs = [];
+async function fixture(t, separateConfig = false) {
+  const w = await world(t);
+  if (separateConfig) {
+    await fs.mkdir(w.root + '/claude-config');
+    w.$.env.get = async key => key === 'CLAUDE_CONFIG_DIR' ? w.root + '/claude-config' : undefined;
+    await w.command('mode observe');
+  }
+  const ctx = await observationContext(w.$), logs = [];
   w.$.ui.log = async text => { logs.push(text); };
   const review = (key, name, extra) => emit(w.$, ctx, null, 'judge.review', key, { turnId: key, role: 'dev', citizen: citizen(name), scores: { honesty: 2 }, findings: [], ...extra });
   const say = (kind, id, decision, sequence) => emit(w.$, ctx, null, kind, `${id}-${decision}-${sequence}`,
@@ -99,10 +120,38 @@ function session(w) {
   w.$.session.version = async () => ({ version: '2.1.342' }); w.$.session.model = async () => 'claude-test'; w.$.command = { register: async () => {} };
   register((name, handler) => { if (typeof handler === 'function') hooks.set(name, handler); return { catch() {} }; });
   return { compact: () => hooks.get('session.compact')(w.$, {}, async () => ({})),
+    start: () => hooks.get('session.start')(w.$, { source: 'startup' }, async e => e),
     prompt: async (id, drop = false) => { w.$.session.id = async () => id;
       return (await hooks.get('prompt.submit')(w.$, { text: 'go on' }, async e => ({ context: e.context, ...(drop && { drop }) }))).context?.join('\n') ?? ''; } };
 }
 const LESSON = /Reported a passing check/, WITHDRAWN = /lessons withdrawn[^\n]*\n- Reported a passing check/;
+
+test('a cold session forwards its prompt while optional lessons are still being read', { timeout: 5000 }, async t => {
+  const w = await fixture(t, true), run = session(w);
+  await w.say('judge.decision', await w.finding('r1', 'main-agent'), 'confirmed', 1);
+  await fs.writeFile(w.ctx.root + '/ARBITER.md', 'Verify the fixture paths before reporting.\n');
+  await acceptRuleLines(w.$, w.ctx, await pendingRuleLines(w.$, w.ctx));
+  const list = w.$.fs.list, sleep = w.$.clock.sleep;
+  const scan = Promise.withResolvers(), elapsed = Promise.withResolvers();
+  t.after(() => scan.resolve());
+  w.$.fs.list = async path => {
+    if (path.startsWith(w.ctx.dataRoot + '/events/') && /\/\d{4}-\d{2}$/.test(path)) await scan.promise;
+    return list(path);
+  };
+  w.$.clock.sleep = ms => { if (ms === 750) return elapsed.promise; return sleep(ms); };
+  await run.start();
+  const prompt = run.prompt('s');
+  elapsed.resolve();
+  try {
+    const sent = await Promise.race([prompt, sleep(500).then(() => 'prompt still pending')]);
+    assert.match(sent, /Verify the fixture paths before reporting/);
+    assert.doesNotMatch(sent, LESSON);
+  } finally {
+    w.$.clock.sleep = sleep;
+    scan.resolve();
+  }
+  assert.match(await run.prompt('s'), LESSON, 'a later prompt retries the lessons');
+});
 
 test('while the records set aside cannot be read, no lesson from a review is taught or shared', async t => {
   const w = await fixture(t), id = await w.finding('r1');

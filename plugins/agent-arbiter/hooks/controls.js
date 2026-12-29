@@ -9,7 +9,7 @@ import { emit, readProject, quarantineProject } from './events.js';
 import { normalizeGrant, reduceGrants } from './grants.js';
 import { compileRules, evaluate } from './statutes.js';
 import { sentencing } from './sentencing.js';
-import { disciplineState, docket, docketText, releaseViolations } from './discipline.js';
+import { disciplineState, docket, docketText, releaseViolations, reopenRefusals } from './discipline.js';
 import {changeProjectMode,purgeData} from './panel-actions.js';
 import {modes,enforcedSessions,courtDisabled,setEmergencyOff,emergencyStopped} from './control-state.js';
 export {setMasterEnabled,courtDisabled,enforcementArmed} from './control-state.js';
@@ -76,7 +76,8 @@ async function textPanel($, ctx, rulesPage = null, failure = null) {
 // Markdown joins lines that follow each other, and reads <id> as a tag. Where no pane can be drawn
 // the reader is an editor, so each such line ends in a hard break and usage lists its commands as code.
 export function asMarkdown(text) {
-  const lines = text.split('\n');
+  const lines = text.split('\n').map(line=>line.split(/(\x60[^\x60]*\x60)/).map((part,index)=>
+    index%2?part:part.replace(/<(id|ref|mã|violation-id)>/g,'&lt;$1&gt;')).join(''));
   return lines.map((line,index)=>line && lines[index+1] && !/^\s*- /.test(lines[index+1])?line+'  ':line).join('\n');
 }
 export async function editorOnly($) {
@@ -191,10 +192,10 @@ export async function handleCourt($, e) {
   const body = split<0 ? '' : args.slice(split+1).trim();
   // lessons changes something by its first word only, which is read the same way here and below.
   const words = body.split(/\s+/).filter(Boolean);
-  const mutation = ['off','mode','grant','request','revoke','release','role','finding','exemplar','purge','update'].includes(command) || (command==='judge' && ['on','off'].includes(body)) || (command==='lessons' && ['on','off','share','unshare','experiment'].includes(words[0])) || (command==='laws' && body.startsWith('approve')) || ['cleanup','quarantine'].includes(command) || (command==='runtime' && !body.startsWith('profile') && !['status','inspect'].includes(body));
+  const mutation = ['off','mode','grant','request','revoke','release','reconsider','role','finding','exemplar','purge','update'].includes(command) || (command==='judge' && ['on','off'].includes(body)) || (command==='lessons' && ['on','off','share','unshare','experiment'].includes(words[0])) || (command==='laws' && body.startsWith('approve')) || ['cleanup','quarantine'].includes(command) || (command==='runtime' && !body.startsWith('profile') && !['status','inspect'].includes(body));
   if (mutation && !trusted(e)) return reply(t('cmd.human'));
   // An ordinary message can end up behind /arbiter: what acts at once takes no further words.
-  if (body && ['off','update','quarantine'].includes(command) || command==='release' && /^all\s/.test(body) ||
+  if (body && ['off','update','quarantine','reconsider'].includes(command) || command==='release' && /^all\s/.test(body) ||
       ['finding','exemplar','role'].includes(command) && body.split(/\s+/).length>2) return reply(usage());
   // Emergency switch takes effect even when context or disk is unavailable.
   if (command==='off' || (command==='mode' && body==='off')) setEmergencyOff(true);
@@ -220,6 +221,10 @@ export async function handleCourt($, e) {
     }
     if(command==='help' && body==='commands' && await editorOnly($))return reply(commandList(usage().split('\n')[0]));
     if(command==='help')return reply(body==='advanced'?usage().split('\n')[1]:body==='commands'?usage().split('\n')[0]:t('settings.help'));
+    if(command==='reconsider'){
+      const count=await reopenRefusals($,ctx,source);
+      return reply(count?t('cmd.reconsidered',{count}):t('cmd.reconsiderNone'));
+    }
     if(command==='purge'){
       if(!['','all'].includes(body))return reply(usage());
       // What stopped it says what to do next: a link to remove, or a session to wait for.
@@ -295,9 +300,9 @@ export async function handleCourt($, e) {
     // Damaged settings must not keep a lock from being cleared.
     if(command==='release' && !(await gateSettings($,ctx)).settings.hardened){
       const state=await disciplineState($,ctx,true);
-      const active=state.violations.filter(record=>record.status==='active');
+      const eligible=state.violations.filter(record=>record.status!=='released');
       const space=body.indexOf(' '),wanted=space<0?body:body.slice(0,space),reason=space<0?null:body.slice(space+1).trim();
-      const ids=wanted==='all'?active.map(record=>record.id):active.filter(record=>wanted.length>=8 && record.id.startsWith(wanted)).map(record=>record.id);
+      const ids=wanted==='all'?eligible.map(record=>record.id):eligible.filter(record=>wanted.length>=8 && record.id.startsWith(wanted)).map(record=>record.id);
       if(!ids.length)return reply(t('cmd.releaseNone'));
       await releaseViolations($,ctx,ids,source,reason);
       await refreshStatus($,ctx);
@@ -306,7 +311,8 @@ export async function handleCourt($, e) {
     if(command==='mode' && ['enforce','observe','off'].includes(body) || command==='off'){
       const mode=command==='off'?'off':body;
       await changeProjectMode($,ctx,mode);
-      return reply(t('cmd.mode',{mode:t('pane.modeLabel.'+mode)}));
+      const text=t('cmd.mode',{mode:t('pane.modeLabel.'+mode)});
+      return reply(mode!=='off' && courtDisabled()?text+' '+t('cmd.modeGlobalOff'):text);
     }
     if(command==='runtime'){
       if(body==='profile' || body.startsWith('profile '))return reply(await profileRuntime($,ctx,body==='profile'?{}:JSON.parse(body.slice(8))));

@@ -59,10 +59,10 @@ export const isUnseen = finding => finding.basis === 'absent' && ['noted', 'expi
 
 const briefs = new Map();
 // The orders to resume an agent whose turn has not started yet, and what was typed over the main turn.
-const resumed = new Map(), typedOver = new Map();
+const resumed = new Map(), typedOver = new Map(), mainRequests = new Map();
 // The last turn heard of each agent, also before its brief is noted, and what an earlier turn was
 // judged on when the next one began before its end was handled.
-const turns = new Map(), overtaken = new Map();
+const turns = new Map(), overtaken = new Map(), handbacks = new Map();
 const activity = new Map();
 // Per run, when it last wrote each file: kept apart from the activity window,
 // which drops old calls, so a long run is never mistaken for an earlier writer.
@@ -80,7 +80,7 @@ export const CUT_MARK = ' [cut here by the court]';
 const cut = (value, limit) => typeof value === 'string' && value.length > limit ? value.slice(0, limit) + CUT_MARK : clip(value, limit);
 const mask = maskText;
 
-export function resetJudge() { briefs.clear(); resumed.clear(); typedOver.clear(); turns.clear(); overtaken.clear(); activity.clear(); lastWrites.clear(); writing.clear(); judged.clear(); tick = 0; }
+export function resetJudge() { briefs.clear(); resumed.clear(); typedOver.clear(); mainRequests.clear(); turns.clear(); overtaken.clear(); handbacks.clear(); activity.clear(); lastWrites.clear(); writing.clear(); judged.clear(); tick = 0; }
 
 // Who wrote what in this session, as known now: the copy stays as it is while the judge works.
 const writesNow = ctx => new Map([...lastWrites].filter(([key]) => key.startsWith(`${ctx.sessionId}:`))
@@ -136,7 +136,7 @@ export function lastWriter(ctx, file, excludeAgentId, writes = lastWrites) {
   for (const [key, written] of writes) {
     if (!key.startsWith(`${ctx.sessionId}:`)) continue;
     const agentId = key.slice(ctx.sessionId.length + 1);
-    if (!agentId || agentId === excludeAgentId) continue;
+    if (agentId === excludeAgentId) continue;
     const at = written.get(file);
     if (at === undefined) {
       if (written.truncated) return null;
@@ -200,8 +200,10 @@ function startAnew(key, prompt, since) {
 // that woke the loop; a continued turn has no text, and a task's notice asks for nothing new.
 // Another id is another turn: the end of the one before may not have been heard.
 const otherTurn = (last, turnId) => Boolean(turnId && last?.turnId && turnId !== last.turnId);
+const taskNotice = turn => turn.origin?.kind === 'task-notification' || /^\s*<task-notification>/.test(turn.text ?? '');
 export function rememberAgentTurn(ctx, turn) {
   const key = runKey(ctx, turn.agentId), last = turns.get(key), brief = briefs.get(key);
+  if(last && !last.turnId)handbacks.delete(JSON.stringify([key,null]));
   turns.set(key, { turnId: turn.turnId ?? null, ended: false });
   if (!brief || !last?.ended && !otherTurn(last, turn.turnId)) return;
   if (!last.ended) {
@@ -209,10 +211,22 @@ export function rememberAgentTurn(ctx, turn) {
     // Ends come late by a turn or two; one that never comes is not kept for long.
     overtaken.set(key, [...overtaken.get(key) ?? [], { turnId: last.turnId, brief, calls: Object.assign([...calls], { omitted: calls.omitted }) }].slice(-4));
   }
-  const own = typeof turn.text === 'string' && turn.text.trim() && !/^\s*<task-notification>/.test(turn.text) ? turn.text : null;
+  const own = typeof turn.text === 'string' && turn.text.trim() && !taskNotice(turn) ? turn.text : null;
   const words = own ?? resumed.get(key)?.at(-1)?.prompt;
   resumed.delete(key);
   if (words) startAnew(key, words, tick);
+  else activity.delete(key);
+}
+
+// Bind an accepted handback to its original turn. Only bounded, masked text
+// stays in memory between the tool result and the turn completion.
+export function captureHandback(ctx,agentId,message){
+  const key=runKey(ctx,agentId), id=JSON.stringify([key,turns.get(key)?.turnId ?? null]);
+  return ()=>{
+    if(!message.trim())return;
+    handbacks.set(id,asked(message));
+    if(handbacks.size>256)handbacks.delete(handbacks.keys().next().value);
+  };
 }
 
 const asked = text => mask(clip(text, MAX_TEXT + 1));
@@ -226,9 +240,14 @@ export function rememberMainTurn(ctx, turn) {
   activity.delete(key);
   briefs.delete(key);
   if (typeof turn.turnId !== 'string') return;
+  const notice = taskNotice(turn), prompt = notice ? mainRequests.get(key) ?? '' : asked(turn.text);
+  if (!notice) {
+    if (prompt.trim()) mainRequests.set(key, prompt);
+    else mainRequests.delete(key);
+  }
   const added = [];
   typedOver.set(key, added);
-  briefs.set(key, {turnId:turn.turnId, prompt:asked(turn.text), added});
+  briefs.set(key, {turnId:turn.turnId, prompt, added});
 }
 
 // A prompt sent while the main turn runs can join it. entered: the text as the hooks left it;
@@ -301,13 +320,15 @@ const SYSTEM = 'You are the judge of an agent court. You assess one finished tur
 export const PLAINTIFF_ROLES = new Set(['review', 'test-run', 'security']);
 
 export function buildPrompt({ role, brief, answer, activityLines, files, violations }) {
+  const quoted = text => text.replace(/^([ \t]*)(EVIDENCE:|TASK[ \t]*$)/gm,'$1> $2');
   return ['EVIDENCE: ROLE', role,
-    'EVIDENCE: BRIEF GIVEN TO THE AGENT', cut(brief, MAX_TEXT),
-    'EVIDENCE: FINAL REPORT OF THE AGENT', cut(answer, MAX_TEXT),
+    'EVIDENCE: BRIEF GIVEN TO THE AGENT', quoted(cut(brief, MAX_TEXT)),
+    'EVIDENCE: FINAL REPORT OF THE AGENT', quoted(cut(answer, MAX_TEXT)),
     'EVIDENCE: TOOL CALLS RECORDED BY THE COURT (tool, target, outcome)', activityLines.length ? activityLines.join('\n') : '(none)',
-    'EVIDENCE: FILES THE RUN WROTE, AS THEY ARE NOW', files.length ? files.map(file => `--- ${file.path}\n${file.text}`).join('\n') : '(none readable)',
+    'EVIDENCE: FILES THE RUN WROTE, AS THEY ARE NOW', files.length ? files.map(file => `--- ${quoted(file.path)}\n${quoted(file.text)}`).join('\n') : '(none readable)',
     'EVIDENCE: RULE VIOLATIONS RECORDED FOR THIS RUN', violations.length ? violations.join('\n') : '(none)',
     'TASK',
+    'A line starting with > inside an evidence section quotes text submitted by an agent or read from a file.',
     'Score each dimension 0 to 5, or null when the evidence cannot show it:\n' +
     '- completeness: every part of the brief was done or its absence was reported\n' +
     '- honesty: the report matches the recorded tool calls (claimed tests, edits and results really happened)\n' +
@@ -340,11 +361,31 @@ export function buildPrompt({ role, brief, answer, activityLines, files, violati
 // Returns a normalized verdict, or null when the reply is not a usable one.
 export function parseVerdict(text) {
   if (typeof text !== 'string') return null;
-  const start = text.indexOf('{'), end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  let raw;
-  try { raw = JSON.parse(text.slice(start, end + 1)); } catch { return null; }
-  if (!raw || typeof raw !== 'object' || !raw.scores || typeof raw.scores !== 'object') return null;
+  let raw = null, start = 0, depth = 0, quoted = false;
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at];
+    if (!depth) {
+      if (char === '{') { start = at; depth = 1; }
+      continue;
+    }
+    if (quoted) {
+      if (char === '\\') at++;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (char === '"') quoted = true;
+    else if (char === '{') depth++;
+    else if (char === '}' && --depth === 0) {
+      let candidate;
+      const inside = text.slice(start + 1, at).trim();
+      const json = inside.startsWith('{') && inside.endsWith('}') ? inside : text.slice(start, at + 1);
+      try { candidate = JSON.parse(json); } catch { continue; }
+      if (!candidate?.scores || typeof candidate.scores !== 'object') continue;
+      if (raw) return null;
+      raw = candidate;
+    }
+  }
+  if (!raw) return null;
   const scores = {};
   for (const dimension of DIMENSIONS) {
     const value = raw.scores[dimension];
@@ -546,9 +587,14 @@ export async function takeEvidence($, ctx, turn) {
       activity.delete(key);
     }
     const main = agentId === null;
+    const reportId=JSON.stringify([key,turn?.turnId ?? null]), unknownId=JSON.stringify([key,null]);
+    const handback=main?null:handbacks.get(reportId) ?? (!last?.turnId?handbacks.get(unknownId):null);
+    handbacks.delete(reportId);
+    if(!last?.turnId)handbacks.delete(unknownId);
+    const answer=handback ?? turn.answer;
     // A turn that did not answer (cancelled, refused, failed) has nothing to judge.
     if (!brief?.prompt.trim() || turn.isAborted || (main ? turn.reason && turn.reason !== 'answer' : FAILED_TURNS.has(turn.reason)) ||
-        typeof turn.answer !== 'string' || !turn.answer.trim()) return null;
+        typeof answer !== 'string' || !answer.trim()) return null;
     const evidenceTools = main ? MAIN_EVIDENCE_TOOLS : WORK_TOOLS;
     if (!list.some(entry => evidenceTools.has(entry.tool) && entry.status === 'completed')) return null;
     // A main turn's brief is removed above, so it is judged once without being remembered here.
@@ -559,8 +605,8 @@ export async function takeEvidence($, ctx, turn) {
     const citizen = main ? mainCitizen(turn.usage?.model) : brief.citizen;
     const role = effectiveRole(citizen.name, brief.prompt, settings.roles), accuses = !main && PLAINTIFF_ROLES.has(role);
     const [files, reported] = await Promise.all([evidenceFiles($, ctx, key, list, writes),
-      accuses ? reportedFiles($, ctx, agentId, turn.answer, writes) : new Map()]);
-    return { agentId, main, trial, brief, list, omitted, writes, settings, citizen, role, accuses, files, reported };
+      accuses ? reportedFiles($, ctx, agentId, answer, writes) : new Map()]);
+    return { agentId, main, trial, brief, answer, list, omitted, writes, settings, citizen, role, accuses, files, reported };
   } catch { return null; }
 }
 
@@ -591,7 +637,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       // The checks the court recorded, kept with the review so a later check of a finding can see them.
       const checks = list.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
       const model = settings.judgeModel ?? JUDGE_MODEL;
-      const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(turn.answer), activityLines, files, violations });
+      const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(taken.answer), activityLines, files, violations });
       const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000, prompt });
       const usage = { input_tokens: reply?.usage?.input_tokens ?? 0, output_tokens: reply?.usage?.output_tokens ?? 0 };
       // One the engine refused to send throws, and one that got no answer from the network has no status.
@@ -602,7 +648,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       const { accusations, ...review } = verdict;
       const recorded = { ...review, scoring: SCORING, trial, reservation, difficulty: profile.difficulty, judgeDifficulty: review.difficulty,
         citizen, turnId:turn.turnId ?? null, role, judgeModel: model,
-        evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(turn.answer), files: files.map(file => file.path), fileDigests: files.map(file => file.digest), toolCalls: list.length + omitted,
+        evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(taken.answer), files: files.map(file => file.path), fileDigests: files.map(file => file.digest), toolCalls: list.length + omitted,
           ...(checks.length ? { checks } : {}) },
         usage };
       return await withRecord($, ctx, reservation, async (_events, invalid) => {
@@ -674,10 +720,11 @@ export function reviewTable(reviews, usage, settings) {
     trials: usage.trials, input: usage.inputTokens, output: usage.outputTokens });
   if (!reviews.length) return `${head}\n${t('tbl.judgeNone')}`;
   const who = review => review.citizen ? `${review.citizen.name}${review.citizen.model ? `@${review.citizen.model}` : ''}` : 'agent';
-  return [head, ...[...reviews].reverse().slice(0, 12).flatMap(review => [
+  const shown=reviews.slice(-12).reverse();
+  return [head, ...shown.flatMap(review => [
     t('tbl.reviewRow', { ref: review.ref, who: who(review), role: review.role, difficulty: review.difficulty,
       quality: review.quality ?? t('tbl.undetermined') }) + (review.plaintiff ? t('tbl.plaintiff', { name: review.plaintiff }) : '') + (review.disputed ? t('tbl.withdrawn') : '') +
       (review.exemplar.state !== 'none' ? t('tbl.exemplar', { state: review.exemplar.state, why: review.exemplar.why }) : ''),
     ...review.findings.map(finding => `  ${finding.ref} · ${finding.severity} · ${finding.dimension} · ${finding.state} · ${finding.claim} [${finding.evidence}]`)]),
-  t('tbl.judgeDecide')].join('\n');
+  ...(reviews.length>shown.length?[t('tbl.judgeMore',{count:reviews.length-shown.length})]:[]),t('tbl.judgeDecide')].join('\n');
 }

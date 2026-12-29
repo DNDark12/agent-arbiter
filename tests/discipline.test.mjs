@@ -6,7 +6,7 @@ import {enforceTool} from '../plugins/agent-arbiter/hooks/gate.js';
 import {enforceSpawn} from '../plugins/agent-arbiter/hooks/spawn.js';
 import {loadProjectSettings,saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {readProject} from '../plugins/agent-arbiter/hooks/events.js';
-import {canonical} from '../plugins/agent-arbiter/hooks/ledger.js';
+import {canonical,publish} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {t as translate} from '../plugins/agent-arbiter/hooks/i18n.js';
 import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
 
@@ -60,6 +60,15 @@ test('a jail rule detains a subagent at once',async t=>{
  assert.match((await enforceTool(w.$,ctx,{tool:'Read',file_path:w.root+'/a',agentId:'dev-1'},{},'two')).deny,/is locked/);
 });
 
+test('a batch of denied writes is blocked before escalation counts another attempt',async t=>{
+ const {w,ctx}=await fresh(t,[secret]);
+ const deny=(task,path)=>enforceTool(w.$,ctx,{...write(w,'dev-1',path),tool_use_id:task},{},task);
+ const together=await Promise.all([deny('parallel-a','secrets/a'),deny('parallel-b','secrets/b')]);
+ for(const verdict of together)assert.match(verdict.deny,/point penalty/);
+ assert.equal(discipline.runRecord(await discipline.disciplineState(w.$,ctx,true),ctx.sessionId,'dev-1').detained,false);
+ assert.match((await deny('after-warning','secrets/c')).deny,/now locked/);
+});
+
 test('retrying an action the person refused is a violation; no answer never is',async t=>{
  const {w,ctx}=await fresh(t);
  const remove=command=>({tool:'Bash',command,agentId:'dev-1'});
@@ -78,6 +87,27 @@ test('retrying an action the person refused is a violation; no answer never is',
  w.$.ui.ask=async()=>{throw Error('dismissed')};
  for(let i=0;i<2;i++)assert.match((await enforceTool(w.$,ctx,{tool:'Bash',command:REMOVE+' unanswered',agentId:'dev-9'},{},'u'+i)).deny,/unavailable/);
  assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations.length,1);
+});
+
+test('only a human can reopen an earlier refusal, and the next tool call still needs consent',async t=>{
+ const {w,ctx}=await fresh(t);
+ const run=(id,target='docs',session=ctx)=>enforceTool(w.$,session,{tool:'Bash',command:REMOVE+' '+target,agentId:'dev-1',tool_use_id:id},{},id);
+ await run('first');
+ const other={...ctx,sessionId:'other-session'};
+ await run('other-first','docs',other);
+ assert.match((await w.command('reconsider','sdk')).text,/Human composer/);
+ assert.match((await w.command('reconsider docs')).text,/Usage/);
+ assert.match((await w.command('reconsider')).text,/1 refusal/);
+ discipline.resetDiscipline();
+ w.answer='Allow once';
+ assert.equal(await run('new'),null);
+ assert.equal(w.asks,3);
+ assert.match((await run('other-retry','docs',other)).deny,/point penalty/);
+ assert.equal(w.asks,3,'the other session retains its original refusal');
+ assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations.length,1);
+ w.answer='Deny';
+ assert.match((await run('fresh-refusal')).deny,/declined/);
+ assert.match((await run('fresh-retry')).deny,/point penalty/);
 });
 
 test('allowing a rule for the session stops further questions for that rule only',async t=>{
@@ -147,6 +177,24 @@ test('release frees the run and the agent type; only a person can release',async
  assert.match((await w.command('release all')).text,/No active violation/);
  const events=(await readProject(w.$,ctx)).events;
  assert.equal(events.filter(event=>event.kind==='discipline.released').length,1);
+});
+
+test('release clears the score penalty of a detention that has already expired',async t=>{
+ const {w,ctx}=await fresh(t);
+ const occurredAt=Date.now()-discipline.JAIL_TERM_MS-1000;
+ const event={schemaVersion:1,id:'d'.repeat(64),projectId:ctx.projectId,sessionId:ctx.sessionId,agentId:'a',
+  kind:'discipline.violation',occurredAt,data:{sanction:'detain',citizen:discipline.citizenSummary(identity())}};
+ assert.equal(await publish(w.$,ctx.dataRoot+'/events/'+ctx.projectId+'/'+new Date(occurredAt).toISOString().slice(0,7),event),'published');
+ assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations[0].status,'served');
+ assert.match((await w.command('release all')).text,/^Cleared 1 violation/);
+ assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations[0].status,'released');
+});
+
+test('the text docket reports the number of violations beyond its display limit',()=>{
+ const violations=Array.from({length:32},(_,i)=>({id:String(i),at:i,sanction:'warning',points:0,status:'active',ruleIds:[]}));
+ const rows=discipline.docketText({violations});
+ assert.match(rows,/2 more violations/);
+ assert.equal(rows.split('\n').length,32);
 });
 
 test('a violation still counts in this process when the ledger cannot be written',async t=>{

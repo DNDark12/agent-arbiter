@@ -338,18 +338,20 @@ async function globalEntry($, ctx) {
   };
   return { ...await inspectFile($, target), recheck, linked: true };
 }
-function markdownLines(text, select = line => line) {
+const UNCLOSED_MARKDOWN='ARBITER_UNCLOSED_MARKDOWN';
+function markdownLines(text, select = line => line, skipped = null) {
   const ordinary = [];
   let fence = '', comment = false;
   for (const [index, line] of text.split(/\r?\n/).entries()) {
     const boundary = /^ {0,3}(```+|~~~+)(.*)$/.exec(line);
     if (fence) {
       if (boundary && boundary[1].startsWith(fence) && !boundary[2].trim()) fence = '';
+      else if(line.trim())skipped?.();
     } else if (comment || /^ {0,3}<!--/.test(line)) comment = !line.includes('-->');
     else if (boundary) fence = boundary[1];
     else ordinary.push(select(oneMarker(line), index, line));
   }
-  if (fence || comment) throw new Error('Close the unclosed Markdown block before adding rules.');
+  if (fence || comment) throw Object.assign(new Error('Close the unclosed Markdown block before adding rules.'),{code:UNCLOSED_MARKDOWN});
   return ordinary;
 }
 function appendLines(text, lines, heading = '') {
@@ -1036,24 +1038,28 @@ async function ruleDocuments($, ctx, readGlobal = true) {
   const warnings = [];
   async function readRuleFile(path, read = inspectFile($, path)) {
     const file = await read;
-    return { ...file, lines: markdownLines(file.text), written: markdownLines(file.text, (_, __, line) => line) };
+    const lines=[];
+    let codeLines=0;
+    const written=markdownLines(file.text,(line,_,raw)=>{lines.push(line);return raw;},()=>{codeLines++;});
+    return { ...file,lines,written,codeLines };
   }
-  let project, global;
-  try { project = await readRuleFile(repoFile(ctx), inspectRepo($, ctx)); }
-  catch { warnings.push('Repository ARBITER.md could not be read. Using project memory if available.'); }
+  let project, global, hasRepo=false;
+  const problem=(error,path,fallback)=>warnings.push(error?.code===UNCLOSED_MARKDOWN?t('pane.ruleUnclosed',{path}):fallback);
+  try { project = await readRuleFile(repoFile(ctx), inspectRepo($, ctx));hasRepo=project.exists; }
+  catch(error) { problem(error,repoFile(ctx),'Repository ARBITER.md could not be read. Using project memory if available.'); }
   if (!project?.exists) {
     try {
       const memory = await declaredMemory($, ctx);
       if (memory) project = await readRuleFile(`${await verifyMemoryPath($,ctx,memory)}/${RULE_FILE}`);
-    } catch { warnings.push('Project memory ARBITER.md could not be read.'); }
+    } catch(error) { problem(error,RULE_FILE,'Project memory ARBITER.md could not be read.'); }
   }
   if (readGlobal) {
     try {
       const entry = await globalEntry($, ctx);
       if (hasGlobalImport(entry.text, ctx)) global = await readRuleFile(globalFile(ctx));
-    } catch { warnings.push('Global Arbiter rule files could not be read.'); }
+    } catch(error) { problem(error,globalFile(ctx),'Global Arbiter rule files could not be read.'); }
   }
-  return { project, global, warnings };
+  return { project, global, warnings, hasRepo };
 }
 
 export async function activeRuleCatalogs($, ctx, catalogs) {
@@ -1158,6 +1164,10 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
   const kept = project.rules.filter(rule => !withheld.has(rule.id)), leaving = new Set(project.rules.filter(rule => withheld.has(rule.id)).flatMap(linesOf));
   if (file?.exists) {
     const managed = new Map(kept.flatMap(rule => linesOf(rule).map(line => [line, rule])));
+    const manual=file.lines.filter(line=>line.trim() && line!==HEADING && !managed.has(line) && !leaving.has(line));
+    const tooLong=manual.filter(line=>size(line)+1>CONTEXT_LIMIT).length, duplicates=manual.length-new Set(manual).size;
+    if(tooLong)docs.warnings.push(t('pane.ruleLongLines',{count:tooLong}));
+    if(duplicates || file.codeLines)docs.warnings.push(t('pane.ruleSkippedLines',{duplicates,code:file.codeLines}));
     const reviewed = await reviewedLines(file.lines, { ...project, rules: kept }, file.written), pending = reviewed.pending.filter(line => !leaving.has(line));
     available = reviewed.approved;
     if (pending.length && !unreadable) unapproved = { path: file.path, lines: pending };
@@ -1201,5 +1211,5 @@ export async function rulesForPrompt($, ctx, prompt, role, includeGlobal = false
     ...global.rules.filter(rule => overrides.has(rule.id)).map(rule => ['global',rule.id,rule.revision]),
   ]);
   return { signature, text: lines.length ? 'Agent Arbiter rules for this work. Apply these within the current permissions.\n' + lines.map(withoutMarker).join('\n') : '',
-    lines, available, managedRules, receipts, unapproved, leftOut, warnings: docs.warnings };
+    lines, available, managedRules, receipts, unapproved, leftOut, warnings: docs.warnings, repoRules:docs.hasRepo };
 }

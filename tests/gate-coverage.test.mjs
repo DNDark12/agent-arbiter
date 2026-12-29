@@ -148,16 +148,19 @@ test('the names a listing or a search can hand on decide whether a protected fil
  for(const files of [['CLAUDE.md','settings.json','src/a.js'],['CLAUDE.md','.claude/settings.json','.claude/agents/one.md','src/a.js']])await all((await project(t,{files})).run,'runs',quiet);
  await all((await project(t,{files:['ARBITER.md','src/a.js']})).run,'runs',quiet.filter(command=>!/^rg -l x/.test(command)));
  await all((await project(t,{files:['CLAUDE.md','src/a.js']})).run,'runs',['git ls-files | xargs sed -i s/a/b/','sed -i s/a/b/ *','rm *.md','echo x > CLAUDE.md']);
- const loud=['git ls-files | xargs sed -i s/a/b/','find . -name settings.json -exec rm {} \\;','find . -name settings.json | xargs sed -i s/a/b/','find . -name "*.json" | xargs sed -i s/a/b/','find . -type f | xargs sed -i s/a/b/','find . -name settings.json -delete','find . -name one.md -exec sed -i s/a/b/ {} +',
-  'grep -rl x . | xargs sed -i s/a/b/','git ls-files ".claude/*" | xargs sed -i s/a/b/','git grep -l x | xargs sed -i s/a/b/','rg -l --hidden x | xargs sed -i s/a/b/'];
- await all((await project(t,{files:['.claude/settings.json','.claude/agents/one.md','src/a.js']})).run,'asks',loud);
- await all((await project(t,{files:['ARBITER.md','src/a.js']})).run,'asks',['git ls-files | xargs sed -i s/a/b/','git ls-files | xargs rm','rm *','ls | xargs sed -i s/a/b/']);
+ const protectedProject=await project(t,{files:['.claude/settings.json','.claude/agents/one.md','src/a.js']});
+ await all(protectedProject.run,'asks',['find . -name settings.json -exec rm {} \\;','find . -name settings.json | xargs sed -i s/a/b/','find . -name "*.json" | xargs sed -i s/a/b/','find . -type f | xargs sed -i s/a/b/','find . -name one.md -exec sed -i s/a/b/ {} +']);
+ await all(protectedProject.run,'asks each time',['find . -name settings.json -delete','git ls-files | xargs sed -i s/a/b/',
+  'grep -rl x . | xargs sed -i s/a/b/','git ls-files ".claude/*" | xargs sed -i s/a/b/','git grep -l x | xargs sed -i s/a/b/','rg -l --hidden x | xargs sed -i s/a/b/']);
+ const withRules=await project(t,{files:['ARBITER.md','src/a.js']});
+ await all(withRules.run,'asks',['rm *']);
+ await all(withRules.run,'asks each time',['git ls-files | xargs rm','git ls-files | xargs sed -i s/a/b/','ls | xargs sed -i s/a/b/']);
  // What Git does not track is not on its list.
  const {w,run}=await project(t,{files:['.claude/settings.json','src/a.js']});
  await w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');await w.$.fs.write(w.root+'/.git/index','DIRC\0\0\0\x02\0\0\0\x01src/a.js\0');
- assert.equal(await run('git ls-files | xargs sed -i s/a/b/'),'runs');assert.equal(await run('git add -A && git ls-files | xargs sed -i s/a/b/'),'asks');
+ assert.equal(await run('git ls-files | xargs sed -i s/a/b/'),'runs');assert.equal(await run('git add -A && git ls-files | xargs sed -i s/a/b/'),'asks each time');
  await w.$.fs.write(w.root+'/.git/index','DIRC\0\0\0\x02\0\0\0\x02.claude/settings.json\0src/a.js\0');
- assert.equal(await run('git ls-files | xargs sed -i s/a/b/'),'asks');
+ assert.equal(await run('git ls-files | xargs sed -i s/a/b/'),'asks each time');
 });
 
 test('a list of other files does not raise a rule that names none of them',async t=>{
@@ -238,7 +241,8 @@ test('files a list, a wildcard or read hands to git checkout are files',async t=
 
 test('a search that is told its folder looks there, hidden or not',async t=>{
  const {run}=await project(t,{files:['src/a.js','.claude/settings.json','docs/a.md']});
- await all(run,'asks',['fd json .claude | xargs sed -i s/a/b/','fdfind settings .claude | xargs rm','rg --files .claude | xargs sed -i s/a/b/',"find .c* -name settings.json -exec rm {} +","find .c* -name settings.json -exec sed -i s/a/b/ {} +","find [.]claude -name settings.json -exec rm {} +",'find .c* -name settings.json -delete']);
+ await all(run,'asks',["find .c* -name settings.json -exec rm {} +","find .c* -name settings.json -exec sed -i s/a/b/ {} +","find [.]claude -name settings.json -exec rm {} +"]);
+ await all(run,'asks each time',['find .c* -name settings.json -delete','fd json .claude | xargs sed -i s/a/b/','fdfind settings .claude | xargs rm','rg --files .claude | xargs sed -i s/a/b/']);
  await all(run,'runs',['fd js src | xargs sed -i s/a/b/','fd json | xargs sed -i s/a/b/']);
 });
 
@@ -308,8 +312,8 @@ test('names of tracked files are only trusted where Git lists the files as they 
  const {w,run}=await project(t,{files:['.claude/settings.json','src/a.js']});
  await w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');await w.$.fs.write(w.root+'/.git/index','DIRC\0\0\0\x02\0\0\0\x01src/a.js\0');
  await all(run,'runs',['git ls-files | xargs sed -i s/a/b/','git diff --name-only | xargs sed -i s/a/b/']);
- await all(run,'asks',['git diff --name-only HEAD~1 | xargs sed -i s/a/b/','git ls-files --recurse-submodules | xargs sed -i s/a/b/']);
- await w.$.fs.write(w.root+'/.git/sharedindex.'+'a'.repeat(40),'x');await all(run,'asks',['git ls-files | xargs sed -i s/a/b/']);
+ await all(run,'asks each time',['git diff --name-only HEAD~1 | xargs sed -i s/a/b/','git ls-files --recurse-submodules | xargs sed -i s/a/b/']);
+ await w.$.fs.write(w.root+'/.git/sharedindex.'+'a'.repeat(40),'x');await all(run,'asks each time',['git ls-files | xargs sed -i s/a/b/']);
 });
 
 test('long pathspecs and many checkouts are read in a time that follows their length',async()=>{
@@ -445,7 +449,8 @@ test('git grep that reads what it looks for from a file is not known by its firs
 test('a copy named after a wildcard is asked about when it becomes a settings file or an agent',async t=>{
  const files=['docs/a.md','.claude/settings','.claude/agents/two','.claude/agents/one.md','ARBITER','src/a.js'];
  const {run}=await project(t,{files,folders:['out']});
- await all(run,'asks',['find . -name "A*" -exec cp {} {}.md \\;','find . -name "ARBITE?" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.md \\;','ls | xargs -I{} cp {} {}.md','find .claude -name "sett*" -exec cp {} {}.json \\;','find . -type f -exec cp {} {}.json \\;',
+ await all(run,'asks each time',['ls | xargs -I{} cp {} {}.md']);
+ await all(run,'asks',['find . -name "A*" -exec cp {} {}.md \\;','find . -name "ARBITE?" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.md \\;','find .claude -name "sett*" -exec cp {} {}.json \\;','find . -type f -exec cp {} {}.json \\;',
   'find . -name two -exec cp {} {}.md \\;','find .claude -name "t*" -exec cp {} {}.md \\;','for f in *; do cp "$f" "$f.md"; done','for f in A*; do cp "$f" "$f.md"; done','for f in A*R; do cat "$f" > "$f.md"; done','for f in .claude/s*; do cp "$f" "$f.json"; done']);
  await all(run,'runs',['find . -name "A*" -exec cp {} {}.bak \\;','find . -type f -exec cp {} {}.bak \\;','find . -name "*.js" -exec cp {} {}.md \\;','find src -type f -exec cp {} {}.md \\;','find docs -name "*" -exec cp {} {}.json \\;','find . -maxdepth 1 -name "sett*" -exec cp {} {}.json \\;',
   'find . -name data -exec cp {} {}.md \\;','for f in *; do cp "$f" "$f.bak"; done','for f in src/*; do cp "$f" "$f.md"; done','for f in d*; do cp "$f" "$f.md"; done']);
@@ -456,4 +461,195 @@ test('a copy named after a wildcard is asked about when it becomes a settings fi
  // Without a file of that name nothing becomes one.
  const none=await project(t,{files:['docs/a.md','src/a.js','notes'],folders:['out']});
  await all(none.run,'runs',['find . -name "A*" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.json \\;','ls | xargs -I{} cp {} {}.md','for f in *; do cp "$f" "$f.md"; done']);
+});
+
+test('find protects every renamed output across nested folders and shell quoting',async t=>{
+ const {run}=await project(t,{files:['.claude/settings','docs/settings','notes/other']});
+ await all(run,'asks*',[
+  `find . -name settings -exec sh -c 'cp "{}" "{}".json' \\;`,
+  `find . -name settings -exec sh -c 'cp "$1" "$1.json"' _ {} \\;`,
+  `find .claude -name settings -exec tee {}.json {}.bak \\;`,
+ ]);
+ await all(run,'runs',[
+  `find docs -name settings -exec sh -c 'cp "{}" "{}".json' \\;`,
+  `find .claude -name settings -exec tee {}.txt {}.bak \\;`,
+ ]);
+});
+
+test('a loop that prefixes a globbed filename protects the new name',async t=>{
+ const {run}=await project(t,{files:['RBITER.md','notes/RBITER.md']});
+ await all(run,'asks*',['for f in RB*; do cp "$f" "A$f"; done']);
+ await all(run,'runs',['for f in RB*; do cp "$f" "B$f"; done','for f in notes/RB*; do cp "$f" "A$f"; done']);
+});
+
+test('session approval for project cleanup leaves Claude settings protected',async t=>{
+ const {run,tool,choose,w}=await project(t,{files:['.claude/settings.json','build-one/artifact','dist/artifact','node_modules/dep/index.js','src/a.ts']});
+ choose(1);
+ await all(run,'asks',['find . -name node_modules -type d -prune -exec rm -rf {} +']);
+ choose(0);
+ assert.equal(await tool({tool:'Write',file_path:w.root+'/.claude/settings.json'}),'asks');
+ await all(run,'runs',[
+  'find . -type d -name dist -not -path "*/node_modules/*" -exec rm -rf {} +',
+  'find . -name node_modules -prune | xargs rm -rf',
+  'ls -d build-* | xargs rm -rf',
+ ]);
+ await all(run,'asks each time',['rm -rf src .claude/settings.json']);
+ await all(run,'runs',[
+  'find . -name "*.ts" -not -path "*/node_modules/*" -exec sed -i s/a/b/ {} +',
+  'find . \\( -name "*.ts" -o -name "*.tsx" \\) -exec sed -i s/a/b/ {} +',
+  'find . -path ./node_modules -prune -o -name "*.ts" -print | xargs sed -i s/a/b/',
+ ]);
+ await all(run,'asks*',['find . \\( -name "*.ts" -o -name settings.json \\) -exec sed -i s/a/b/ {} +']);
+});
+
+test('a Git wildcard with a prefix can match a folder in a protected path',async t=>{
+ const {run}=await project(t,{rules:[deny('secrets/**')],files:['secrets/note.md','docs/note.md']});
+ await all(run,'asks*',[
+  "git ls-files 'sec*.md' | xargs sed -i s/a/b/",
+  "git grep -l x -- '*secrets*.md' | xargs sed -i s/a/b/",
+ ]);
+ await all(run,'runs',["git ls-files '*.ts' | xargs sed -i s/a/b/"]);
+});
+
+test('push rules accept ref and origin spellings for a branch',async t=>{
+ const {run}=await project(t,{rules:[deny('origin/main','git.push'),deny('refs/heads/stable','git.push')]});
+ await all(run,'blocked',['git push origin main','git push origin HEAD:refs/heads/stable']);
+});
+
+test('a branch named origin/main is distinct from the branch main',async t=>{
+ const {run}=await project(t,{rules:[deny('main','git.push')]});
+ await all(run,'runs',['git push origin HEAD:refs/heads/origin/main']);
+});
+
+test('an uncertain protected file found through a listing cannot grant whole-session consent',async t=>{
+ const {run}=await project(t,{files:['.claude/settings.json','src/a.js']});
+ await all(run,'asks each time',['git ls-files | xargs sed -i s/a/b/']);
+ await all(run,'asks',['sed -i s/a/b/ .claude/settings.json']);
+});
+
+test('a force push without a ref checks the current branch for custom rules',async t=>{
+ const {w,ctx,run}=await project(t,{rules:[deny('main','git.force-push')]});
+ const home=await mkdtemp(join(tmpdir(),'force-home-'));t.after(()=>rm(home,{recursive:true,force:true}));ctx.home=home;
+ await w.$.fs.write(w.root+'/.git/config','[core]\n bare = false\n');
+ await w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');
+ await all(run,'blocked',['git push --force','git push -f','git push --force-with-lease','git push origin +HEAD:refs/heads/main']);
+});
+
+test('a consent for project removals does not cover an outside directory wildcard',async t=>{
+ const {w,run,choose}=await project(t,{files:['src/a.js']});
+ const other=await mkdtemp(join(tmpdir(),'arbiter-other-'));t.after(()=>rm(other,{recursive:true,force:true}));
+ await w.$.fs.write(other+'/sample/cache/a','x');
+ choose(1);await all(run,'asks',['rm -rf src']);choose(0);
+ await all(run,'asks each time',[`rm -rf ${other}/*/cache`]);
+});
+
+test('a project-relative Claude protection rule also applies to Edit and Bash',async t=>{
+ const {w,tool,run}=await project(t,{rules:[deny('.claude/**','file.protected')],files:['.claude/settings.json']});
+ assert.equal(await tool({tool:'Edit',file_path:w.root+'/.claude/settings.json'}),'blocked');
+ await all(run,'blocked',['touch .claude/settings.json']);
+});
+
+test('custom removal rules see individual files and search results',async t=>{
+ const {run}=await project(t,{rules:[deny('data/**','fs.remove')],files:['data/fixture.txt','data/[draft].txt','docs/fixture.txt']});
+ await all(run,'blocked',['rm data/fixture.txt','git rm data/fixture.txt','find data -name fixture.txt -exec rm {} +','find data -name fixture.txt | xargs rm',
+  'rm data/*.txt','rm "data/[draft].txt"']);
+ await all(run,'runs',['rm docs/fixture.txt','git rm --cached data/fixture.txt','rm -f data/*.log']);
+});
+
+test('forced Git removals ask about losing local changes, including paths supplied by a listing',async t=>{
+ const {run}=await project(t,{files:['docs/a.txt','src/a.js']});
+ await all(run,'asks*',['git rm -f docs/a.txt','git ls-files | xargs git rm -f']);
+ await all(run,'runs',['git rm -n -f docs/a.txt','git rm --cached -f docs/a.txt','git rm docs/a.txt']);
+});
+
+test('wildcards in a parent directory are checked for protected files',async t=>{
+ const {run}=await project(t,{files:['.claude/agents/one.md','.claude/probe/a.txt','docs/agents/one.md'],folders:['outer'],links:{'outer/link':'.claude/probe'}});
+ await all(run,'asks*',['sed -i s/a/b/ .claude/*/*.md','rm .claude/*/*.md','sed -i s/a/b/ outer/link/../*/*.md']);
+ await all(run,'runs',['sed -i s/a/b/ docs/*/*.md']);
+});
+
+test('directory resolution in the Gate follows the number of distinct destinations',async t=>{
+ const {w,run}=await project(t,{rules:Array.from({length:60},(_,i)=>deny('assets/*/private'+i)),files:['src/a.js','assets/public/a']});
+ const stat=w.$.fs.stat;
+ let reads=0;
+ w.$.fs.stat=async(...args)=>{reads++;return stat(...args);};
+ assert.equal(await run('ls -la'),'runs');
+ assert.ok(reads<20,'path rules do not need resolving for a read-only command: '+reads);
+ reads=0;
+ const command=Array.from({length:48},(_,i)=>'mkdir -p output-'+i+' && cp src/a.js output-'+i+'/').join(' && ');
+ assert.equal(await run(command),'runs');
+ assert.ok(reads<48*16,'folders created by earlier commands are resolved once: '+reads);
+});
+
+test('a positional filename in a find callback retains the Claude protection rule',async t=>{
+ const {run}=await project(t,{files:['.claude/settings','docs/settings'],settings:{disabledRules:['file.external']}});
+ await all(run,'asks*',[`find . -name settings -exec sh -c 'cp "$1" "\${1}.json"' _ {} \\;`]);
+ await all(run,'runs',[`find docs -name settings -exec sh -c 'cp "$1" "\${1}.json"' _ {} \\;`]);
+});
+
+test('plugin removal and permission changes respect Arbiter self-protection',async t=>{
+ const {run,config}=await project(t);
+ await all(run,'blocked',[
+  'claude plugin disable agent-arbiter@agent-arbiter',
+  'claude plugin uninstall agent-arbiter',
+  `chmod -R 000 ${config}/plugins/data/agent-arbiter`,
+  `npx rimraf ${config}/plugins/data/agent-arbiter`,
+ ]);
+ await all(run,'runs',['claude plugin list','claude plugin disable another-plugin','chmod 644 src/a.js']);
+});
+
+test('Git command patterns also match Git with global options or an explicit executable',async t=>{
+ const {run}=await project(t,{rules:[deny('git commit*','bash.command')]});
+ await all(run,'blocked',['git -C . commit','git -c user.name=Fixture commit','git --no-pager commit','/usr/bin/git commit']);
+ await all(run,'runs',['git -C . status','/usr/bin/git log']);
+});
+
+test('explicit formatter writes are checked against file rules',async t=>{
+ const {run}=await project(t,{rules:[deny('src/a.js')]});
+ await all(run,'blocked',['npx prettier --write src/a.js','eslint --fix src/a.js']);
+ await all(run,'runs',['npx prettier --check src/a.js','eslint src/a.js']);
+});
+
+test('patching a file is a write and unresolved patch targets require approval',async t=>{
+ const {run}=await project(t,{rules:[deny('src/a.js')]});
+ await all(run,'blocked',['patch src/a.js fix.patch']);
+ await all(run,'asks each time',['git apply fix.patch','patch -p1 -i fix.patch']);
+ await all(run,'runs',['git apply --check fix.patch','patch --dry-run src/a.js fix.patch']);
+});
+
+test('a nested linked checkout uses its own paths for project-relative rules',async t=>{
+ const {w,run,tool}=await project(t,{rules:[deny('secrets/**'),deny('.claude/**')],files:[
+  '.claude/worktrees/w/src/a.js','.claude/worktrees/w/secrets/a','.claude/worktrees/w/.claude/settings.json',
+ ]});
+ const tree=w.root+'/.claude/worktrees/w',entry=w.root+'/.git/worktrees/w';
+ await w.$.fs.write(tree+'/.git','gitdir: '+entry+'\n');
+ await w.$.fs.write(entry+'/gitdir',tree+'/.git\n');
+ w.$.session.cwd=async()=>tree;
+ await all(run,'blocked',['touch secrets/a','touch .claude/settings.json']);
+ await all(run,'runs',['touch src/a.js']);
+ assert.equal(await tool({tool:'Write',file_path:tree+'/secrets/a'}),'blocked');
+ assert.equal(await tool({tool:'Write',file_path:tree+'/src/a.js'}),'runs');
+});
+
+test('whole-directory operations use the same case matching as individual files',async t=>{
+ const {w,run}=await project(t,{rules:[deny('Secrets/**')],files:['secrets/a.txt','docs/a.txt']});
+ const {stat,exists}=w.$.fs;
+ w.$.fs.stat=async(path,...options)=>{
+  if(path.split('/').includes('Secrets'))throw Object.assign(new Error('case-sensitive filesystem'),{code:'ENOENT'});
+  return stat(path,...options);
+ };
+ w.$.fs.exists=async path=>!path.split('/').includes('Secrets') && exists(path);
+ await all(run,'blocked',['mv secrets previous','rm -rf secrets','git restore secrets']);
+ await all(run,'runs',['mv docs previous']);
+});
+
+test('outside-write rules apply to the names copied or extracted into a directory',async t=>{
+ const destination='/opt/arbiter-write-fixture';
+ const {run,w}=await project(t,{rules:[deny(destination+'/**','file.external')],files:['src/a.js']});
+ const stat=w.$.fs.stat;
+ w.$.fs.stat=async(path,...options)=>path===destination?{kind:'dir',realPath:destination,isLink:false}:stat(path,...options);
+ await all(run,'blocked',[
+  'echo x > '+destination+'/a.js','cp src/a.js '+destination+'/','mv src/a.js '+destination+'/',
+  'tar xf fixture.tar -C '+destination+' src/a.js','tar xf fixture.tar -C '+destination,
+ ]);
 });

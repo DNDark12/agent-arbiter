@@ -329,7 +329,7 @@ test('an unreadable lock stays bounded when publishing a batch',async t=>{
     if(++tries>65)throw new Error('fixture retry limit exceeded');
     return {exitCode:1};
   };
-  await assert.rejects(withProjectLock(w.$,w.ctx,()=>assert.fail('no lock obtained')),/try again/);
+  await assert.rejects(withProjectLock(w.$,w.ctx,()=>assert.fail('no lock obtained')),{code:'ARBITER_PROJECT_LOCK_BUSY'});
 });
 
 test('two review sessions cannot turn the same unanswered finding into opposite decisions',async t=>{
@@ -2484,6 +2484,15 @@ test('a secret option is named only before a whole word, never before a value th
   for(const given of ['Log in with --password this.is.my.secret now.','Log in with --password as;dlkfj9X now.','Log in with --token to:k8Jd93hs in the shell.','Log in with --password a.Secret9x in the shell.','Log in with --password on)Zq8 then.'])
     assert.equal(safeRuleText(given,'project'),'',given);
   assert.equal(safeRuleText('Never pass --password on.','project'),'Never pass `--password` on.');
+});
+
+test('an empty code label can be named without disclosing a quoted credential value',async()=>{
+ const {redact}=await import('../plugins/agent-arbiter/hooks/privacy.js');
+ const code=String.fromCharCode(96);
+ const text='Treat '+code+'password:'+code+' as a sensitive field.';
+ assert.equal(redact(text),text);
+ assert.equal(safeRuleText(text,'project'),text);
+ assert.doesNotMatch(redact('password: '+code+'fixture-SECRET42'+code),/fixture-SECRET42/);
 });
 
 test('an approved hand-written line that ends twice in an unknown marker stays approved',async t=>{

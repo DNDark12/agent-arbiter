@@ -198,7 +198,13 @@ test('a session that lost its lock neither writes nor frees the lock of the one 
   if(!meanwhile && file.endsWith('.part')){const old=new Date(Date.now()-60000);await fs.utimes(lock,old,old);meanwhile=updateProjectSettings($,ctx,latest=>({...latest,judge:true}));await meanwhile;}
   return write(file,...rest);
  };
- await assert.rejects(updateProjectSettings($,ctx,latest=>({...latest,lessons:false})),{code:'ARBITER_PROJECT_LOCK_BUSY'});$.fs.write=write;
+ const {setLanguage}=await import('../plugins/agent-arbiter/hooks/i18n.js');
+ setLanguage('vi');
+ try{
+  await assert.rejects(updateProjectSettings($,ctx,latest=>({...latest,lessons:false})),{
+   code:'ARBITER_PROJECT_LOCK_BUSY',message:/phiên khác đang sửa quy tắc/i,
+  });
+ }finally{setLanguage('en');$.fs.write=write;}
  assert.deepEqual([(await loadProjectSettings($,ctx)).judge,(await loadProjectSettings($,ctx)).lessons],[true,true],'the change made meanwhile stands');
  // A lock that is merely old, and whose holder is at work, is waited for.
  const first=withProjectLock($,ctx,async()=>{const old=new Date(Date.now()-60000);await fs.utimes(lock,old,old);await inside();});

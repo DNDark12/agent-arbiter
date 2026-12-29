@@ -2,7 +2,11 @@
 export const modes = new Map();
 export const enforcedSessions = new Map();
 let emergencyOff = false, masterEnabled = true;
-export function setMasterEnabled(value) { masterEnabled = value !== false; }
+export function setMasterEnabled(value) {
+  const enabled = value !== false;
+  if (enabled !== masterEnabled) sessionAllows.clear();
+  masterEnabled = enabled;
+}
 export function masterIsEnabled() { return masterEnabled; }
 export function emergencyStopped() { return emergencyOff; }
 export function setEmergencyOff(value) { emergencyOff = value === true; }
@@ -15,7 +19,6 @@ export function enforcementArmed() { return enforcedSessions.size > 0 && !emerge
 export const sessionAllows = new Map();
 export const consentScope = ctx => ctx.projectId + ':' + ctx.sessionId;
 export function resetEnforcement(ctx) {
-  emergencyOff = false;
   if (ctx) sessionAllows.delete(consentScope(ctx)); else sessionAllows.clear();
   if (ctx) { enforcedSessions.delete(ctx.sessionId); modes.delete(`${ctx.projectId}:${ctx.sessionId}`); }
   else { enforcedSessions.clear(); modes.clear(); }

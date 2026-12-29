@@ -6,6 +6,8 @@ import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {prunable,pruneProject,maintain,RETENTION_DAYS} from '../plugins/agent-arbiter/hooks/retention.js';
+import {sessionTimeline} from '../plugins/agent-arbiter/hooks/history.js';
+import {runFacts} from '../plugins/agent-arbiter/hooks/history-view.js';
 import * as judge from '../plugins/agent-arbiter/hooks/judge.js';
 
 const DAY=24*60*60*1000;
@@ -43,6 +45,25 @@ test('only routine records older than the retention window are removed; decision
  assert.deepEqual(await kinds(w,ctx),['discipline.violation','judge.decision','judge.review','session.start','some.future.kind','spawn.result','tool.background','tool.request','tool.request']);
  assert.ok((await readProject(w.$,ctx)).events.some(event=>event.id===cited),'evidence a violation cites is kept');
  assert.deepEqual((await pruneProject(w.$,ctx)).removed,0,'nothing left to remove');
+});
+
+test('pruning keeps a subagent’s task and outcome without presenting absent tool details as zero calls',()=>{
+ const now=Date.now(),start=now-(RETENTION_DAYS+1)*DAY,projectId='p';
+ const event=(id,kind,agentId,data)=>({id:String(id),kind,projectId,sessionId:'s',agentId,occurredAt:start+id,data});
+ const events=[
+  event(1,'spawn.request',null,{spawnAttemptId:'initial',task:'Run fixture checks'}),
+  event(2,'spawn.result',null,{spawnAttemptId:'initial',childAgentId:'child',status:'started'}),
+  event(3,'tool.request','child',{tool:'Bash',toolCallId:'call'}),
+  event(4,'tool.result','child',{tool:'Bash',toolCallId:'call',status:'completed'}),
+  event(5,'turn.complete','child',{reason:'answer',durationMs:4}),
+ ];
+ const removed=new Set(prunable(events,now).map(event=>event.id));
+ assert.deepEqual([...removed],['3','4']);
+ const [run]=sessionTimeline(events.filter(event=>!removed.has(event.id)),projectId,'s',{now}).agents;
+ assert.equal(run.task,'Run fixture checks');
+ assert.equal(run.status,'done');
+ assert.match(runFacts(run),/tool details unavailable/i);
+ assert.doesNotMatch(runFacts(run),/0 tool call/);
 });
 
 test('upkeep runs at most once a day, never touches a hardened ledger, and cleanup reports what it removed',async t=>{
@@ -95,6 +116,20 @@ test('projects nobody opens are pruned too, a few a day, under the same rules',a
  await maintain(w.$,ctx,Date.now()+DAY+1);
  for(const n of [3,4,5,6,7])assert.equal(await count(n),2,'the rest the next day');
  assert.equal(await count(1),3);
+});
+
+test('maintenance of other projects waits before starting and pauses between projects',async t=>{
+ const {w,ctx}=await fresh(t);
+ for(const projectId of ['1'.repeat(64),'2'.repeat(64)])
+  await put(w,{...ctx,projectId,mark:undefined},'tool.request',60,{},projectId);
+ const calls=[],run=w.$.process.run;
+ w.$.clock.sleep=async ms=>{calls.push(ms);};
+ w.$.process.run=async argv=>{
+  if(argv[0]==='/bin/rm')calls.push('prune');
+  return run(argv);
+ };
+ await maintain(w.$,ctx);
+ assert.deepEqual(calls.map(entry=>typeof entry==='number'?'pause':entry),['pause','prune','pause','prune']);
 });
 
 test('a project deleted while another is pruned gets nothing written back',async t=>{

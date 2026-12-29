@@ -1,6 +1,6 @@
 import {analyzeBash} from './bash-risk.js';
 import {gateSettings,matchRules,ruleApplies,COMMAND_ACTION,PATH_ACTIONS,trustableFolder,trustFolder,updateProjectSettings} from './project-rules.js';
-import {disciplineState,runRecord,recordViolation,rememberRefusal,refusedBefore,actionKeys,takeReport,citizenOf,REPORT_LIMIT,replacementHeld,replacementPending} from './discipline.js';
+import {beginDisciplineCall,disciplineState,runRecord,recordViolation,rememberRefusal,refusedBefore,actionKeys,takeReport,citizenOf,REPORT_LIMIT,replacementHeld,replacementPending} from './discipline.js';
 import {t,ruleLabel} from './i18n.js';
 import {refreshStatus} from './status.js';
 import {redact} from './privacy.js';
@@ -52,15 +52,19 @@ async function askUnknown($,ctx,event){
   return null;
 }
 
-export async function enforceTool($,ctx,event,data,requestId){
-  const key=ctx.sessionId+':'+(event.agentId || 'main');
+export async function enforceTool($,ctx,event,data,requestId,arrival=null){
+  const received=arrival ?? beginDisciplineCall();
+  const key=JSON.stringify([ctx.projectId,ctx.sessionId,event.agentId ?? null]);
   const previous=pendingActors.get(key) || Promise.resolve();
   const pending=previous.catch(()=>{}).then(async()=>{
     const state=await currentEnforcement($,ctx);
-    return state.hardened?enforceToolOne($,ctx,event,data,requestId):enforceDefault($,ctx,event,state,requestId);
+    return state.hardened?enforceToolOne($,ctx,event,data,requestId):enforceDefault($,ctx,event,state,requestId,received);
   });
   pendingActors.set(key,pending);
-  try{return await pending;}finally{if(pendingActors.get(key)===pending)pendingActors.delete(key);}
+  try{return await pending;}finally{
+    if(!arrival)received.delivered();
+    if(pendingActors.get(key)===pending)pendingActors.delete(key);
+  }
 }
 
 async function enforceToolOne($,ctx,event,data,requestId){
@@ -268,6 +272,7 @@ function touches(path,target,subtree,patterns){
 function copiedNames(name){
   return PATTERN.test(name)?PROTECTED_NAMES.filter(item=>nameMatches(name,item)):[name];
 }
+const protection=(kind,target,base)=>({action:kind==='court'?'file.arbiter':'file.protected',target,...beside(target,base)});
 // The names a wildcard in the last part of a path stands for now, or null when that is not certain.
 async function listedNames($,ctx,path,earlier){
   const at=absolutePath(path,ctx.root),cut=at.lastIndexOf('/'),folder=at.slice(0,cut) || '/',pattern=at.slice(cut+1);
@@ -314,8 +319,9 @@ async function placeOf($,ctx,input,{subtree=false,patterns=true,trees}){
   let base=within(resolved,ctx.root)?ctx.root:null;
   // Another checkout of the same repository (a git worktree) is the same project;
   // its own Claude settings and agent definitions stay protected.
-  if(!base){
-    const tree=(await trees()).find(root=>root!==ctx.root && within(resolved,root));
+  if(!base || resolved.startsWith((ctx.projectRoot || ctx.root)+'/.claude/worktrees/')){
+    const tree=(await trees()).filter(root=>within(resolved,root) && (!base || root.length>base.length))
+      .reduce((closest,root)=>root.length>(closest?.length ?? 0)?root:closest,null);
     if(tree){base=tree;kind||=protectedKind(resolved,{...ctx,root:tree,projectRoot:tree},subtree,patterns);}
   }
   return {resolved,kind,base};
@@ -323,7 +329,7 @@ async function placeOf($,ctx,input,{subtree=false,patterns=true,trees}){
 // The protected files rm or mv takes. A wildcard takes only names that are there, and a
 // plain * leaves dotfiles; in a protected folder, or over Arbiter's data, it counts as it stands.
 // written: it is written to, where a loop can make the name of one that is there: cp $f $f.md.
-async function takenAway($,ctx,input,written=false){
+async function takenAway($,ctx,input,written=false,renamed){
   const cut=input.lastIndexOf('/'),name=input.slice(cut+1),folder=input.slice(0,cut) || '/';
   // The folder may be written with .. or lead through a link.
   const real=PATTERN.test(name) && await resolvedPath($,folder,ctx.root) || folder,either=test=>test(folder) || real!==folder && test(real);
@@ -332,6 +338,13 @@ async function takenAway($,ctx,input,written=false){
   for(const item of PROTECTED_NAMES){
     if(!wildcardMatches(name,item) || !either(place=>protectedKind(place+'/'+item,ctx,true,false)))continue;
     let there=await $.fs.exists(folder+'/'+item);
+    if(!there && renamed){
+      const before=fold(renamed.before),after=fold(renamed.after),destination=fold(item);
+      if(destination.startsWith(before) && destination.endsWith(after) && item.length>before.length+after.length){
+        const source=item.slice(before.length,item.length-after.length),cut=renamed.source.lastIndexOf('/');
+        there=wildcardMatches(renamed.source.slice(cut+1),source) && await isPlainFile($,renamed.source.slice(0,cut+1)+source);
+      }
+    }
     const tail=written && !there?/[^*?\]}]*$/.exec(name)[0].length:0;
     for(let cut=1;cut<=tail && cut<item.length && !there;cut++)
       there=fold(item).endsWith(fold(name.slice(-cut))) && wildcardMatches(name.slice(0,-cut),item.slice(0,-cut)) && await isPlainFile($,folder+'/'+item.slice(0,-cut));
@@ -416,7 +429,7 @@ async function protectedFound($,ctx,folder,only,folders=false,copy=null){
 // The paths that are there for a pattern with a wildcard in a folder part, as the shell lists them.
 // null where a folder cannot be listed, or there is more than is searched.
 async function spreadPaths($,pattern,budget){
-  const {listed,counted}=budget;
+  const {listed,counted,folders}=budget;
   const parts=pattern.split('/').filter(part=>part && part!=='.'),wild=parts.findIndex(part=>PATTERN.test(part));
   // In zsh, and in bash with globstar, this stands for folders at any depth.
   if(parts.some(part=>/^\*{2,}$/.test(part)))return null;
@@ -426,10 +439,16 @@ async function spreadPaths($,pattern,budget){
     const next=[],last=index===parts.length-1;
     for(const path of paths){
       if(part==='..'){next.push(path+'/..');continue;}
-      const entries=await folderEntries($,path || '/',listed);
+      let folder=path || '/';
+      if(folder.split('/').includes('..')){
+        if(!folders.has(folder))folders.set(folder,await resolvedPath($,folder,'/'));
+        folder=folders.get(folder);
+        if(!folder)return null;
+      }
+      const entries=await folderEntries($,folder,listed);
       // A file, or nothing, has nothing in it.
-      if(!entries){if(await lookFolder($,path || '/'))return null;continue;}
-      if(!counted.has(path)){counted.add(path);budget.seen+=entries.length;}
+      if(!entries){if(await lookFolder($,folder))return null;continue;}
+      if(!counted.has(folder)){counted.add(folder);budget.seen+=entries.length;}
       if(budget.seen>SEARCH_LIMIT)return null;
       const exact=!PATTERN.test(part) && (entries.find(entry=>entry.name===part) ?? entries.find(entry=>fold(entry.name)===fold(part)));
       for(const entry of PATTERN.test(part)?entries.filter(entry=>wildcardMatches(part,entry.name)):exact?[exact]:[]){
@@ -469,19 +488,33 @@ async function listedFile($,ctx,path,{files,folders}){
   const resolved=folders.get(folder);
   return resolved && within(resolved,ctx.root)?{resolved:(resolved==='/'?'':resolved)+path.slice(cut),base:ctx.root}:null;
 }
+async function protectedSpread($,ctx,pattern){
+  const prefix=pattern.slice(0,pattern.search(PATTERN)).replace(/\/[^/]*$/,'') || '/';
+  if(protectedKind(absolutePath(prefix,'/'),ctx,true,false))return true;
+  const real=await resolvedPath($,prefix,'/');
+  return real!==null && (protectedKind(real,ctx,true,false) || !within(real,ctx.root) && !TEMP_ROOTS.some(root=>within(real,root)));
+}
 // What a command writes or takes at each of those paths.
-async function spreadTakes($,ctx,patterns,{removal,own=false,removes,unlinks,entered,only},unseen,trees,budget){
+async function spreadTakes($,ctx,patterns,{removal,own=false,removes,unlinks,entered,only,guard=false},unseen,trees,budget){
   const result=[];
   for(const {path,unsure,last} of await spreadAll($,patterns,budget)){
-    const plain=await listedFile($,ctx,path,budget),{resolved,base}=plain ?? await placeOf($,ctx,path,{subtree:true,trees});
+    const plain=await listedFile($,ctx,path,budget);
+    const {resolved,base,kind}=!plain || plain.resolved.startsWith((ctx.projectRoot || ctx.root)+'/.claude/worktrees/') ?
+      await placeOf($,ctx,path,{subtree:removal,trees}) : {...plain,kind:guard && (protectedKind(path,ctx) || protectedKind(plain.resolved,ctx))};
     if(!resolved){result.push(...unplaced(ctx,path,removal?unseen:{keeps:true,...unseen}));continue;}
+    if(!removal && removes===true && !unsure && !plain && await isFolder($,resolved))continue;
+    if(guard && kind)result.push({...protection(kind,resolved,base),...(unsure && {unshown:true})});
+    if(guard && !removal && base===null && !TEMP_ROOTS.some(root=>within(resolved,root)))result.push({action:'file.external',target:resolved});
     // Only rm -r takes what lies below a name that fits; the others take the name itself.
     const how=unsure?{unread:true,...(last && !removal && {name:{pattern:last,fold:false}})}:only;
     // rm takes a link by itself, as a removal does.
-    if(removal || unlinks && !plain && await isLink($,path))result.push(await leaving($,ctx,path,entered,{resolved,base},{only:how,...(removal && {routine:rebuilt(resolved,base)}),...(own && {removal:true}),...unseen},trees,Boolean(plain)));
-    // rm without -d takes no folder.
-    else if(!(removes===true && !unsure && !plain && await isFolder($,resolved)))result.push(how?takes(resolved,base,{keeps:true,only:how,...unseen}):
-      {action:'file.write',target:resolved,...(base!==null && {relativeTarget:resolved.slice(base.length+1) || '.'})});
+    if(removal || unlinks && !plain && await isLink($,path))result.push(await leaving($,ctx,path,entered,{resolved,base},{only:how,...(removal && {routine:rebuilt(resolved,base)}),...(own && {removal:true}),...(unlinks && {singleRemoval:true}),...unseen},trees,Boolean(plain)));
+    else result.push(how?takes(resolved,base,{keeps:true,only:how,...(unlinks && {removal:true,singleRemoval:true}),...unseen}):
+      {action:'file.write',target:resolved,...beside(resolved,base)});
+    if(unlinks && !removal && !how){
+      const written=plain?.resolved ?? await standing($,path,ctx.root);
+      if(written)result.push({action:'fs.remove',target:written,...beside(written,within(written,base)?base:null),safe:true});
+    }
   }
   return result;
 }
@@ -534,11 +567,13 @@ async function leaving($,ctx,input,entered,{resolved,base},how,trees,plain=false
 const shellTool=event=>['Bash','Monitor'].includes(event.tool);
 // The other paths by which the person's rules name the same places (of: the rule): ~/ and $HOME/ written out,
 // ../ and a path of the repository where a folder inside it was opened, and where a link in the path leads.
-async function ruleAliases($,ctx,settings){
+async function ruleAliases($,ctx,settings,actions){
+  if(!actions.some(item=>PATH_ACTIONS.has(item.action)))return [];
   const own=(settings.rules ?? []).filter(rule=>PATH_ACTIONS.has(rule.action));
   if(!own.length)return [];
   // The top of the checkout that is open: a worktree has its own, and may lie in a folder a rule names.
   const top=ctx && (await repositoryRoot($,ctx.root).catch(()=>null) ?? (ctx.root.startsWith(ctx.projectRoot+'/.claude/worktrees/')?ctx.root:ctx.projectRoot) ?? ctx.root);
+  const resolved=new Map();
   // In the order of the rules: what is asked and what is looked at after the answer must compare.
   return (await Promise.all(own.map(async rule=>{
     const below=/^(?:~|\$HOME|\$\{HOME\})(\/[^]*)$/.exec(rule.target)?.[1],places=new Set();
@@ -548,7 +583,8 @@ async function ruleAliases($,ctx,settings){
     for(const place of [...places]){
       // A rule that names a link itself is about the link, not about what it leads to.
       const parts=place.split('/'),wild=parts.findIndex(part=>part.includes('*')),cut=wild<0?-1:wild,head=parts.slice(0,cut).join('/');
-      const real=head && await resolvedPath($,head,'/');
+      if(head && !resolved.has(head))resolved.set(head,resolvedPath($,head,'/'));
+      const real=head && await resolved.get(head);
       if(real && real!==head)places.add([real,...parts.slice(cut)].join('/'));
     }
     places.delete(rule.target);places.delete(ctx?.root+'/'+rule.target);
@@ -576,6 +612,7 @@ async function pushedBranch($,{head,switched}){
 
 async function defaultActions($,ctx,event,settings){
   const customPaths=settings.rules?.some(rule=>rule.action==='file.write'),customRemovals=settings.rules?.some(rule=>rule.action==='fs.remove');
+  const customExternal=settings.rules?.some(rule=>rule.action==='file.external');
   const spreadBudget={listed:new Map(),counted:new Set(),files:new Set(),folders:new Map(),seen:0};
   let actions=[];
   const shell=shellTool(event);
@@ -598,10 +635,14 @@ async function defaultActions($,ctx,event,settings){
   for(const item of linking)if(actions.some(other=>other!==item && other.action==='file.write'))result.push(...await linkedPlaces($,ctx,item,trees));
   // Removing a path below a new link empties the folder it leads to.
   const throughLink=path=>linking.length>0 && (path.split('/').includes('..') || actions.some(item=>item.from?.length) || linking.some(item=>fold(path).startsWith(fold(item.target)+'/')));
-  const madeIn=async made=>made && await Promise.all(made.map(async path=>await resolvedPath($,path,'/') ?? path));
-  for(const [index,{pathHint,into:names=[],tree,from=[],spreadFrom,perhaps,moved,archiveMembers,brings,listing,links:_,swept,taken,open,rest='',remote,entered=false,hard=false,untracked=false,replaces=false,only=null,removes=false,unlinks=false,spread,found:handed,stirred,made,...item}] of actions.entries()){
+  const madeFolders=new Map();
+  const madeIn=made=>Promise.all(made.map(path=>{
+    if(!madeFolders.has(path))madeFolders.set(path,resolvedPath($,path,'/').then(real=>real ?? path));
+    return madeFolders.get(path);
+  }));
+  for(const [index,{pathHint,into:names=[],tree,from=[],spreadFrom,perhaps,moved,archiveMembers,brings,listing,links:_,swept,taken,open,rest='',remote,entered=false,hard=false,untracked=false,replaces=false,only=null,removes=false,unlinks=false,literalName,spread,found:handed,stirred,made,renamed,...item}] of actions.entries()){
     // What the command may have changed by then, which the disk does not show yet.
-    const unseen={...(stirred && {stirred}),...(made && {made:await madeIn(made)})};
+    const unseen={...(stirred && {stirred}),...(made && (customPaths || customExternal || customRemovals) && {made:await madeIn(made)})};
     if(item.action==='git.discard' && item.target.startsWith('/')){
       if(item.top!==undefined){
         const root=await repositoryRoot($,item.target).catch(()=>null) ?? ctx.root;
@@ -649,7 +690,7 @@ async function defaultActions($,ctx,event,settings){
         const {resolved,base}=await placeOf($,ctx,path,{trees});
         const hit=resolved && (wild || !protectedKind(resolved,ctx)) && await protectedFound($,base?{...ctx,root:base}:ctx,resolved,
           only,Boolean(item.recursiveFind),item.written?{name:item.written,around:item.around}:null);
-        if(hit)result.push({action:'file.protected',target:hit});
+        if(hit)result.push({...protection('claude',hit,base),...(only.unread && {unshown:true})});
       }
       if(!customPaths && !(customRemovals && item.removal))continue;
       // A path of Git's that counts from the top of the repository.
@@ -661,7 +702,7 @@ async function defaultActions($,ctx,event,settings){
         // taken by itself, as find enters none.
         const searched=only && resolved && (PATTERN.test(resolved) || await isLink($,await standing($,path,ctx.root)) || await mayExist($,resolved));
         if(only && !resolved && path!=='*')result.push(...unplaced(ctx,path,{found:true,...unseen}));
-        result.push(searched?await leaving($,ctx,path,entered,{resolved,base},{only:unsure?{...only,unread:true}:only,found:true,recursiveFind:item.recursiveFind,...(item.removal && {removal:true}),routine:rebuilt(resolved,base),...unseen},trees):
+        result.push(searched?await leaving($,ctx,path,entered,{resolved,base},{only:unsure?{...only,unread:true}:only,found:true,recursiveFind:item.recursiveFind,...(item.removal && {removal:true,singleRemoval:item.singleRemoval}),routine:rebuilt(resolved,base),...unseen},trees):
           // A link that goes was in the folder it lies in, not in the one it leads to.
           resolved?await leaving($,ctx,unlinks && !plain?await standing($,path,ctx.root):path,!unlinks,{resolved,base},{loses:true,deep:item.deep===true},trees,Boolean(plain)):takes('*',null,{loses:true,deep:item.deep===true}));
       }
@@ -669,10 +710,14 @@ async function defaultActions($,ctx,event,settings){
     }
     // A wildcard in a folder part: for the person's own rules each path it stands for now is judged
     // as if spelled out, and the pattern itself is not.
-    if(spread && !swept && (customPaths && item.action==='file.write' || (customPaths || customRemovals) && item.action==='fs.remove'))
-      result.push(...await spreadTakes($,ctx,spread,{removal:item.action==='fs.remove',own:item.action==='fs.remove',removes,unlinks,entered,only},unseen,trees,spreadBudget));
-    if(item.action==='git.push' && (item.head!==undefined || item.unnamed)){
-      const own=settings.rules?.some(rule=>rule.action==='git.push'),branch=item.unnamed?item.target:item.head && own?await pushedBranch($,item):null;
+    if(spread && !swept && ['file.write','fs.remove'].includes(item.action)){
+      const removal=item.action==='fs.remove';
+      const guarded=claudeRest(rest,[],removal) || (await Promise.all(spread.map(pattern=>protectedSpread($,ctx,pattern)))).some(Boolean);
+      if(guarded || customPaths || customExternal || customRemovals && (removal || unlinks))
+        result.push(...await spreadTakes($,ctx,spread,{removal,own:removal,removes,unlinks,entered,only,guard:true},unseen,trees,spreadBudget));
+    }
+    if(['git.push','git.force-push'].includes(item.action) && (item.head!==undefined || item.unnamed)){
+      const own=settings.rules?.some(rule=>rule.action===item.action),branch=item.unnamed?item.target:item.head && own?await pushedBranch($,item):null;
       const folder=item.unnamed?item.folder:item.head,plain=own && branch && folder && !item.told && await pushesByName($,folder,ctx.home,branch);
       result.push({action:item.action,target:branch ?? '*',...(!plain && {unnamed:true})});
       continue;
@@ -721,14 +766,14 @@ async function defaultActions($,ctx,event,settings){
           if(customPaths && wide)result.push(...await spreadTakes($,ctx,wide,{removal:!hard,entered:entered && entered.includes(path),only:perhaps?{unread:true}:null},unseen,trees,spreadBudget));
         }else if(path===source)result.push(...unplaced(ctx,path,unseen));
         // A wildcard that takes none of the protected files is judged by its place alone.
-        if(kind && taking.includes(path))result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved ?? path});
+        if(kind && taking.includes(path))result.push(protection(kind,resolved ?? path,base));
         else if(!base && !TEMP_ROOTS.some(root=>(resolved ?? '').startsWith(root+'/')))result.push({action:'file.external',target:resolved ?? '*'});
       }
     }
     // Nothing in the command says where this goes. In a container or on another host it is
     // not this machine's file; here the person decides, as for an outside write.
     if(item.target==='*'){
-      result.push({...item,...(spread && {searched:true}),...(removal && !remote && !spread && {unshown:true})});
+      result.push({...item,...(spread && {searched:true}),...(removal && !remote && {unshown:true})});
       if(!removal && !remote)result.push({action:claudeRest(rest,names,tree)?'file.protected':'file.external',target:'*'});
       continue;
     }
@@ -749,10 +794,10 @@ async function defaultActions($,ctx,event,settings){
     // find -name: Arbiter's files below this folder stay when none can have that name.
     if(kind==='court' && removal && only && foreignName(only) && resolved && protectedKind(resolved,ctx)!=='court')kind=null;
     if(kind && resolved && shell && !open && !removal && !arrives && /[*?]/.test(input) && !input.includes('{') &&
-      !(await takenAway($,base?{...ctx,root:base}:ctx,resolved,true)).length)kind=null;
+      !(await takenAway($,base?{...ctx,root:base}:ctx,resolved,true,renamed)).length)kind=null;
     if(!resolved){
       result.push({...item,target:'*'});
-      if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:item.target});
+      if(kind)result.push(protection(kind,item.target,base));
       else if(!removal)result.push({action:'file.external',target:'*'});
       result.push(...unplaced(ctx,input,{...(!removal && {keeps:true}),...unseen}));
       continue;
@@ -780,16 +825,21 @@ async function defaultActions($,ctx,event,settings){
     const searched=Boolean(spread) || Boolean(swept) || Boolean(handed) && (PATTERN.test(folder) || await mayExist($,folder || '/')) ||
       unlinks && await isLink($,await standing($,input,ctx.root));
     result.push({...item,...(only && {some:true}),...(routine?{safe:true}:{}),...(searched && {searched})});
+    if(customRemovals && unlinks && !handed && !spread && (literalName || !PATTERN.test(name))){
+      const written=await standing($,input,ctx.root);
+      if(written)result.push({action:'fs.remove',target:written,...beside(written,within(written,base)?base:null),safe:true});
+    }
     if(removal)result.push(await leaving($,ctx,input,entered,{resolved,base},{removal:true,routine:routine || !kind && rebuilt(resolved,base),only,...(searched && {searched}),...unseen},trees));
     else if(unlinks && searched && !spread && !handed)result.push(await leaving($,ctx,await standing($,input,ctx.root),false,{resolved,base},unseen,trees));
     // The shell writes to, or removes, each file its wildcard stands for, but no folder.
-    else if(shell && PATTERN.test(name))result.push(takes(resolved,base,{flat:true,routine:removes && !kind && rebuilt(resolved,base),...(removes===true && {keepsFolders:true}),...(searched && {searched})}));
+    else if(shell && !literalName && PATTERN.test(name))result.push(takes(resolved,base,{flat:true,routine:removes && !kind && rebuilt(resolved,base),
+      ...(removes===true && {keepsFolders:true}),...(searched && {searched}),...(customRemovals && unlinks && {removal:true,singleRemoval:true})}));
     // Copied into the folder, which rmdir may then find no longer empty.
     // One place of a wildcard: whichever it is lies below the folder before it.
     if(!removal && (names.length || archiveMembers)){
       result.push(takes(open?folder || '/':resolved,base,{arrival:true,deep:open===true}));
       const movedEarlier=actions.slice(0,index).some(other=>other.from?.includes(input));
-      if(customPaths && !movedEarlier && (open || await isFolder($,resolved) || unseen.made?.includes(resolved))){
+      if((customPaths || customExternal) && !movedEarlier && (open || await isFolder($,resolved) || unseen.made?.includes(resolved))){
         const destination=open?folder || '/':resolved;
         const bare=await Promise.all((brings ?? []).map(async path=>path===false || path!==null && await isPlainFile($,path)));
         // Where the names a wildcard stands for were read, each of them arrives.
@@ -806,20 +856,23 @@ async function defaultActions($,ctx,event,settings){
             ...(base!==null && {relativeTarget:path.slice(base.length+1) || '.'})});
           if(landing?.resolved)result.push({action:'file.write',target:landing.resolved,
             ...(landing.base!==null && {relativeTarget:landing.resolved.slice(landing.base.length+1) || '.'})});
-          if(!landing?.resolved || tree && !plain)result.push(takes(landing?.resolved ?? destination,landing?.base ?? base,{incoming:true}));
+          if(customExternal && landing?.resolved && landing.base===null && !TEMP_ROOTS.some(root=>within(landing.resolved,root)))
+            result.push({action:'file.external',target:landing.resolved});
+          if(!landing?.resolved || tree && !plain)result.push(takes(landing?.resolved ?? destination,landing?.base ?? base,{incoming:true,
+            ...(customExternal && !inside && !temporary && {external:true})}));
         }
       }
     }
     // A folder copied to a name nothing has yet brings what it holds there.
     if(customPaths && !removal && tree && !open && !from.length && !item.moved && !moved && brings?.some(path=>path!==false) && !unseen.made?.includes(resolved) && !await $.fs.exists(resolved))
       result.push(takes(resolved,base,{incoming:true}));
-    if(kind)result.push({action:kind==='court'?'file.arbiter':'file.protected',target:resolved});
+    if(kind)result.push(protection(kind,resolved,base));
     if(!inside && !temporary && (!kind || kind==='claude' && settings.disabledRules?.includes('file.protected')))result.push({action:'file.external',target:resolved,
       // A copy can bring one of these folders by name into a folder that is trusted.
       ...(names.some(name=>!PATTERN.test(name) && RUNS_CODE.test('/'+name)) && {runsCode:true})});
     if(!kind)for(const target of into){
       const named=protectedKind(target,there,Boolean(tree));
-      if(named)result.push({action:named==='court'?'file.arbiter':'file.protected',target});
+      if(named)result.push(protection(named,target,base));
     }
   }
   return result;
@@ -853,8 +906,8 @@ function reachesBelow(parts,folder){
 }
 // Whether find's -name, or -iname, takes this name. Its patterns hold no set of letters or braces.
 function named(only,name){
-  if(!only?.name)return true;
-  return globbed(only.name.pattern,name,only.name.fold);
+  const fits=({pattern,fold})=>globbed(pattern,name,fold);
+  return (!only?.name || fits(only.name)) && (!only?.names || only.names.some(fits));
 }
 // A folder, and no link to one; PERHAPS where something is there that cannot be looked at. Where
 // nothing was looked up (guessed), nothing is known to be one.
@@ -1020,9 +1073,10 @@ async function diskName($,path,listed){
 }
 // Whether find -name passes over the path a rule spells out. It goes by the name on the disk.
 async function passedOver($,only,path,listed){
-  if(!only?.name)return false;
+  if(!only?.name && !only?.names)return false;
   const name=await diskName($,path,listed);
-  return name===null?!named({name:{...only.name,fold:true}},path.slice(path.lastIndexOf('/')+1)):!named(only,name);
+  const folded={name:only.name && {...only.name,fold:true},names:only.names?.map(item=>({...item,fold:true}))};
+  return name===null?!named(folded,path.slice(path.lastIndexOf('/')+1)):!named(only,name);
 }
 const ruleParts=(rule,base)=>(rule.target.startsWith('/')?rule.target:(base ?? '')+'/'+rule.target).split('/');
 // A file below what is taken that this rule names, or null. A place the rule spells out is looked up;
@@ -1034,12 +1088,12 @@ async function takenFile($,item,rule,listed,others,whole=false){
   if(itself)return null;
   if(!rule.target.startsWith('/') && base===null && !rule.target.startsWith('**'))return null;
   const parts=ruleParts(rule,base),wild=parts.findIndex(part=>part.includes('*'));
-  const head=(wild<0?parts:parts.slice(0,wild)).join('/') || '/',inside=within(target,head);
+  const head=(wild<0?parts:parts.slice(0,wild)).join('/') || '/',inside=within(fold(target),fold(head));
   const spelled=head!=='/' && head!==base;
   // Git touches only files it tracks and a rebuildable folder holds nothing of the person's own:
   // there only a place the rule spells out counts, and for Git not when it is told to go over everything.
   const everything=discard && (base===null || within(base,target));
-  if(!inside && (everything || !touches(target,head,true,true)) || (discard || routine) && !spelled && !whole)return null;
+  if(!inside && (everything || !touches(fold(target),fold(head),true,true)) || (discard || routine) && !spelled && !whole)return null;
   if(!inside && flat && (wild>=0 || head.split('/').length!==target.split('/').length))return null;
   // git clean leaves what Git tracks, so what a rule names may well stay.
   // Judged by words no empty folder is looked at, nor what find hands on: for those a failed look must
@@ -1064,7 +1118,7 @@ async function takenFile($,item,rule,listed,others,whole=false){
     const goes=await takenWhole($,item,head,listed,count,others);
     return goes===true?head:goes || null;
   }
-  if(!only?.name && !sweep && !item.gone.found && below<2 && (!inside || target===head || whole) && parts.slice(wild).join('/')==='**')return parts.join('/');
+  if(!only?.name && !only?.names && !sweep && !item.gone.found && below<2 && (!inside || fold(target)===fold(head) || whole) && parts.slice(wild).join('/')==='**')return parts.join('/');
   const cut=target.lastIndexOf('/'),pattern=target.slice(cut+1),some=inside && PATTERN.test(pattern);
   const folders=[inside?some?target.slice(0,cut) || '/':target:head],first=folders[0];
   if(!reachesBelow(parts,first))return null;
@@ -1097,6 +1151,7 @@ async function takenFile($,item,rule,listed,others,whole=false){
 // names counts as written.
 async function customWrites($,actions,settings,aliases,listed=new Map(),byWords=false){
   const known=[...settings.rules ?? [],...aliases],rules=known.filter(rule=>rule.action==='file.write'),removing=byWords?[]:known.filter(rule=>rule.action==='fs.remove'),result=[],unsearched=[];
+  const external=known.filter(rule=>rule.action==='file.external');
   // What the command takes away, which may empty a folder before it is come to.
   const takers=actions.flatMap(({action,target,gone,searched})=>{
     if(gone?.searched || gone?.arrival)return [];
@@ -1123,9 +1178,13 @@ async function customWrites($,actions,settings,aliases,listed=new Map(),byWords=
       continue;
     }
     if(item.gone.incoming){
-      for(const rule of rules)if((item.gone.base!==null || rule.target.startsWith('/')) &&
-        reachesBelow(ruleParts(rule,item.gone.base),item.target))
-        unsearched.push({action:item.action,target:item.target,...(item.relativeTarget!==undefined && {relativeTarget:item.relativeTarget}),rule,brought:true});
+      for(const rule of item.gone.external?[...rules,...external]:rules)if((item.gone.base!==null || rule.target.startsWith('/')) &&
+        reachesBelow(ruleParts(rule,item.gone.base),item.target)){
+        const own={action:rule.action,target:item.target,...beside(item.target,item.gone.base)};
+        if(rule.action==='file.external' && rule.target.endsWith('/**') && ruleApplies({...rule,target:rule.target.slice(0,-3)},own))
+          result.push({...own,hits:[(rule.of ?? rule).id]});
+        else unsearched.push({...own,rule,brought:true});
+      }
       continue;
     }
     if(!rules.length && !(item.gone.removal && removing.length) || item.gone.loses || item.gone.arrival || (byWords?item.gone.found:item.gone.searched))continue;
@@ -1160,7 +1219,7 @@ async function customWrites($,actions,settings,aliases,listed=new Map(),byWords=
     // Judged by words no folder is searched, so -mindepth leaves nothing out.
     const searched=byWords && only?.below?{...item,gone:{...gone,only:{...only,below:0}}}:item;
     // A rule about removals is looked for the same way, in what a removal takes.
-    const removed=gone.removal?removing.filter(rule=>gone.found || !ruleApplies(rule,{...own,action:rule.action})):[];
+    const removed=gone.removal?removing.filter(rule=>gone.found || gone.flat || !ruleApplies(rule,{...own,action:rule.action})):[];
     for(const mine of [...rules.filter(rule=>!kept.includes(rule) && !perhaps.includes(rule)),...removed]){
       const rule=mine.action==='file.write'?mine:{...mine,action:'file.write'};
       const whole=(stays || only?.more) && naming.includes(rule);
@@ -1171,7 +1230,7 @@ async function customWrites($,actions,settings,aliases,listed=new Map(),byWords=
       if(target===null && gone.recursiveFind && reachesBelow(ruleParts(rule,gone.base),item.target))target=await foundFolder($,searched,rule,listed,others,byWords);
       if(target===null && (stays===PERHAPS || stays===TOO_MANY) && naming.includes(rule))target=stays;
       if(target===TOO_MANY || target===PERHAPS || target!==null && !sure)unsure.push({...own,action:mine.action,rule:mine,...(target!==TOO_MANY && {filtered:true})});
-      else if(target!==null)found.push({action:mine.action,target,...(gone.base===null?{}:{relativeTarget:target.slice(gone.base.length+1) || '.'})});
+      else if(target!==null)found.push({action:mine.action,target,...beside(target,gone.base),...(gone.singleRemoval && mine.action==='fs.remove' && {safe:true})});
     }
     if(!stays && !perhaps.length)result.push(own);
     result.push(...found);unsearched.push(...unsure);
@@ -1181,7 +1240,8 @@ async function customWrites($,actions,settings,aliases,listed=new Map(),byWords=
     const covered=item.action==='fs.remove' && !byWords?[]:coveredRules(known,item),sure=covered.map(({rule})=>rule).filter(rule=>item.action==='fs.remove' || ruleApplies(rule,{action:item.action,target:item.target+'/x',...(item.relativeTarget!==undefined && {relativeTarget:item.relativeTarget+'/x'})}));
     // Git may have nothing to put back or clean in the one folder of several the rule is about.
     if(!byWords)for(const {rule,head} of covered)if(!sure.includes(rule) && await mayExist($,head))unsearched.push({action:item.action,target:item.target,...(item.relativeTarget!==undefined && {relativeTarget:item.relativeTarget}),rule,filtered:true});
-    const hits=[...new Set([...aliases.filter(rule=>ruleApplies(rule,item)),...sure].map(rule=>(rule.of ?? rule).id))];
+    const matched=[...aliases.filter(rule=>ruleApplies(rule,item)),...sure].map(rule=>(rule.of ?? rule).id);
+    const hits=[...new Set([...(item.hits ?? []),...matched])];
     if(hits.length)result[at]={...item,hits};
   }
   return {actions:result,unsearched:unsearched.map(item=>item.rule.of?{...item,rule:item.rule.of}:item)};
@@ -1290,6 +1350,9 @@ function sessionAllowed(ctx,rules){
   const allowed=sessionAllows.get(consentScope(ctx));
   return !!allowed && rules.every(rule=>allowed.has(consentRule(rule)));
 }
+// A session answer applies to entire rules. Mixing ordinary work with a
+// protected write must never grant future changes to Claude's configuration.
+const mixedProtection=rules=>rules.length>1 && rules.some(rule=>rule.action==='file.protected');
 const FILE_ACTION=/^(?:fs|file)\./;
 // What lies outside the project comes first: that must not be the part left out.
 const outside=item=>FILE_ACTION.test(item.action) && item.relativeTarget===undefined?1:0;
@@ -1308,12 +1371,12 @@ function sanctionMessage(record,rules){
   if(record.sanction==='fine')return block(`blocked by rule: ${ids}. Violation recorded (point penalty, -${record.points} points). Do not retry or work around it: a second violation locks this agent. If the task needs this action, report that to the lead.`);
   return block(`blocked by rule: ${ids}. Warning recorded. The person can change rules in /arbiter rules.`);
 }
-async function violate($,ctx,event,decision,receipt,reason,requestId){
-  const record=await recordViolation($,ctx,event,{ruleIds:receipt.ruleIds,reason,severe:decision.severe,detail:receipt.detail,requestId});
+async function violate($,ctx,event,decision,receipt,reason,requestId,arrival){
+  const record=await recordViolation($,ctx,event,{ruleIds:receipt.ruleIds,reason,severe:decision.severe,detail:receipt.detail,requestId,arrival});
   void refreshStatus($,ctx);
   return sanctionMessage(record,decision.rules);
 }
-async function enforceDefault($,ctx,event,state,requestId){
+async function enforceDefault($,ctx,event,state,requestId,arrival){
   if(state.mode!=='enforce')return null;
   const actor=event.agentId || null;
   let discipline=null;
@@ -1329,7 +1392,7 @@ async function enforceDefault($,ctx,event,state,requestId){
   const {settings:stored,problem}=await gateSettings($,ctx),settings=stored;
   const found=await defaultActions($,ctx,event,settings);
   if(!found.length)return null;
-  const aliases=await ruleAliases($,ctx,settings),custom=await customWrites($,found,settings,aliases);
+  const aliases=await ruleAliases($,ctx,settings,found),custom=await customWrites($,found,settings,aliases);
   const consent=await sessionFolders($,ctx);
   const decision=decide(custom,settings,trustWaiver(ctx,settings,consent));
   if(decision.effect==='allow')return null;
@@ -1340,18 +1403,18 @@ async function enforceDefault($,ctx,event,state,requestId){
   const receipt={effect:decision.effect,ruleIds:decision.rules.map(r=>r.id),detail:describe(decision.matched,true),actionKeys:keys};
   if(decision.effect==='deny'){
     await recordDecision($,ctx,event,receipt,'denied-by-rule');
-    return violate($,ctx,event,decision,receipt,decision.severe?'severe-rule':'deny-rule',requestId);
+    return violate($,ctx,event,decision,receipt,decision.severe?'severe-rule':'deny-rule',requestId,arrival);
   }
   // The person already said no to this action in this run: trying again, or
   // reaching the same target another way, is a violation rather than a question.
-  if(actor && discipline && refusedBefore(discipline,ctx,actor,keys)){
+  if(actor && discipline && refusedBefore(discipline,ctx,actor,keys) && refusedBefore(await disciplineState($,ctx,true),ctx,actor,keys)){
     await recordDecision($,ctx,event,receipt,'retry-after-refusal');
-    return violate($,ctx,event,decision,receipt,'retry-after-refusal',requestId);
+    return violate($,ctx,event,decision,receipt,'retry-after-refusal',requestId,arrival);
   }
   // An answer for the session covers places the person could see. A write whose place
   // nothing shows is asked about each time, and so is a folder that may hold what a rule blocks.
   const unseen=decision.matched.some(item=>item.unshown || item.target==='*' && ['file.external','file.protected'].includes(item.action)) ||
-    decision.unsearched.some(item=>item.rule.effect!=='ask');
+    decision.unsearched.some(item=>item.rule.effect!=='ask') || mixedProtection(decision.rules);
   if(!unseen && sessionAllowed(ctx,decision.rules)){await recordDecision($,ctx,event,receipt,'session-allow');return null;}
   if(!await hasApprovalSurface($)){
     await recordDecision($,ctx,event,receipt,'unanswered');
@@ -1372,18 +1435,20 @@ async function enforceDefault($,ctx,event,state,requestId){
   finally{await settle();}
   if(answer!==labels.once && !(labels.session && answer===labels.session) && !(labels.folder && answer===labels.folder)){
     const refused=answer===labels.deny;
-    if(refused && actor)rememberRefusal(ctx,actor,keys);
-    await recordDecision($,ctx,event,receipt,refused?'refused':'unanswered');
+    const id=await recordDecision($,ctx,event,receipt,refused?'refused':'unanswered');
+    if(refused && actor)rememberRefusal(ctx,actor,keys,id);
     return block('approval declined or unavailable; no penalty recorded.');
   }
   const current=await currentEnforcement($,ctx);
   const {settings:freshSettings}=await gateSettings($,ctx);
   // Under the rules of the question, only a change of what the command touches makes a difference.
   const freshFound=await defaultActions($,ctx,event,settings),listed=new Map();
-  if(canonical(await customWrites($,freshFound,settings,await ruleAliases($,ctx,settings),listed))!==canonical(custom))return block('action target changed while approval was pending; retry.');
-  const pathsChanged=Boolean(settings.rules?.some(rule=>rule.action==='file.write'))!==Boolean(freshSettings.rules?.some(rule=>rule.action==='file.write')) ||
+  if(canonical(await customWrites($,freshFound,settings,await ruleAliases($,ctx,settings,freshFound),listed))!==canonical(custom))return block('action target changed while approval was pending; retry.');
+  const pathsChanged=['file.write','file.external','fs.remove','git.push','git.force-push'].some(action=>
+    Boolean(settings.rules?.some(rule=>rule.action===action))!==Boolean(freshSettings.rules?.some(rule=>rule.action===action))) ||
     settings.disabledRules?.includes('git.discard')!==freshSettings.disabledRules?.includes('git.discard');
-  const fresh=decide(await customWrites($,pathsChanged?await defaultActions($,ctx,event,freshSettings):freshFound,freshSettings,await ruleAliases($,ctx,freshSettings),listed),
+  const updated=pathsChanged?await defaultActions($,ctx,event,freshSettings):freshFound;
+  const fresh=decide(await customWrites($,updated,freshSettings,await ruleAliases($,ctx,freshSettings,updated),listed),
     freshSettings,trustWaiver(ctx,freshSettings,await sessionFolders($,ctx)));
   const asked=new Set(decision.unsearched.map(canonical)),unasked=fresh.unsearched.some(item=>item.rule.effect!=='ask' && !asked.has(canonical(item)));
   if(current.mode==='enforce' && (current.hardened || fresh.effect==='deny' || unasked))return block('rule or mode changed while approval was pending; retry.');
@@ -1412,17 +1477,20 @@ export async function fallbackTool(event,ctx=null){
   let decision;
   try{
     const host=lexicalHost(place.root);
-    let {actions,unsearched}=await customWrites(host,await defaultActions(host,place,event,settings),settings,await ruleAliases(host,ctx,settings),new Map(),true);
+    const found=await defaultActions(host,place,event,settings);
+    let {actions,unsearched}=await customWrites(host,found,settings,await ruleAliases(host,ctx,settings,found),new Map(),true);
     if(!ctx)actions=actions.flatMap(item=>item.action!=='file.external' || item.target==='*'?[item]:
       /\/plugins\/data\/agent-arbiter(?:\/|$)/i.test(item.target)?[{...item,action:'file.arbiter'}]:CLAUDE_REST.test(item.target)?[{...item,action:'file.protected'}]:[]);
     decision=decide({actions,unsearched:unsearched.filter(item=>item.unnamed)},settings,trustWaiver(place,settings));
   }catch{return null;} // A command that cannot be read is no reason to stop it.
-  if(decision.effect==='allow' || decision.effect==='ask' && ctx && !decision.unsearched.length && sessionAllowed(ctx,decision.rules))return null;
+  if(decision.effect==='allow' || decision.effect==='ask' && ctx && !decision.unsearched.length &&
+    !mixedProtection(decision.rules) && !decision.matched.some(item=>item.unshown || item.target==='*' && ['fs.remove','file.external','file.protected'].includes(item.action)) &&
+    sessionAllowed(ctx,decision.rules))return null;
   return block(shellTool(event)?'sensitive command could not be checked; retry after inspecting Arbiter status.':'sensitive write could not be checked.');
 }
 
 async function recordDecision($,ctx,event,receipt,outcome){
   noteDecision(event.tool_use_id,receipt.ruleIds,outcome);
-  try{await emit($,ctx,event.agentId || null,'rule.decision',event.tool_use_id || crypto.randomUUID(),{...receipt,outcome,allowed:outcome==='approved' || outcome==='session-allow'});}
+  try{return await emit($,ctx,event.agentId || null,'rule.decision',event.tool_use_id || crypto.randomUUID(),{...receipt,outcome,allowed:outcome==='approved' || outcome==='session-allow'});}
   catch{ /* Evidence failure never substitutes for consent or penalizes a normal tool. */ }
 }

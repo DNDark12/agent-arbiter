@@ -5,7 +5,7 @@ import { observationContext } from './context.js';
 import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
-import { bandAgents, bandSnapshot, hideBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
+import { bandAgents, bandSnapshot, hideBand, showBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
 import { backgroundCommands, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
 import { cellsOf as lengthOf, clipCells, COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, svgOf, textWidth } from './visuals.js';
@@ -13,7 +13,7 @@ import { durationText } from './history.js';
 import { checklistTaskRows, runState } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
 import { readProjectShared } from './events.js';
-import { releaseViolations } from './discipline.js';
+import { disciplineState, releaseViolations, runRecord } from './discipline.js';
 import { withdrawShared } from './lessons.js';
 import { checklistSummary } from './checklist.js';
 
@@ -58,16 +58,22 @@ function decideInBand($, ctx, ref, decision) {
   });
 }
 
+const detentionKey=record=>'release:'+record.sessionId+':'+record.agentId;
 // Releasing lets the agent be sent again, so the person says so once more.
 function releaseInBand($, ctx, id) {
   const record = bandSnapshot(ctx)?.detainedRecords?.find(item => item.id === id);
   if (!record) return;
-  return act($, ctx, id, async () => {
+  return act($, ctx, detentionKey(record), async () => {
+    const detentions = async () => runRecord(await disciplineState($, ctx, true), record.sessionId, record.agentId)
+      .violations.filter(item => item.sanction === 'detain' && item.status === 'active').map(item => item.id);
+    const ids = await detentions();
+    if (!ids.includes(id)) return;
     let answer = '';
-    try { answer = await $.ui.ask(t('band.releaseAsk', { name: record.citizen?.name ?? t('pane.agentKind.subagent') }), [t('band.releaseNo'), t('band.releaseYes')]); }
+    const name = record.citizen?.name ?? t('pane.agentKind.subagent');
+    try { answer = await $.ui.ask(t(ids.length===1?'band.releaseAsk':'band.releaseAllAsk', { name, count: ids.length }), [t('band.releaseNo'), t('band.releaseYes')]); }
     catch { /* No answer releases nothing. */ }
     if (answer !== t('band.releaseYes')) return;
-    await releaseViolations($, ctx, [id], uiSource());
+    await releaseViolations($, ctx, (await detentions()).filter(item => ids.includes(item)), uiSource());
   });
 }
 
@@ -75,7 +81,7 @@ function releaseInBand($, ctx, id) {
 async function openAtWaiting($) {
   try {
     const ctx = await contextOf($);
-    await openRulesPane($, ctx, 'inbox');
+    await openRulesPane($, ctx, 'inbox', { kind: 'project-inbox' });
   } catch { /* The panel opens from /arbiter as well. */ }
 }
 
@@ -250,7 +256,7 @@ function tick($, on) {
     else { ticker?.cancel?.(); ticker = null; }
   } catch { ticker = null; }
 }
-// One redraw at the moment a finished checklist closes.
+// One redraw when a timer changes which rows are shown or how they are labeled.
 let closing = null;
 function redrawAt($, at) {
   if ((closing?.at ?? null) === at) return;
@@ -395,10 +401,11 @@ function sessionRows(snapshot, ctx, now) {
         pill: label, alt: t('progress.checklist') + ' · ' + label, value: tasks.completed, max: tasks.truncated ? null : tasks.total, endedAt: tasks.endedAt });
     }
   }
-  for (const { id, label, startedAt } of backgroundCommands(ctx)) {
+  for (const { id, label, startedAt, uncertain, changesAt } of backgroundCommands(ctx,now)) {
     const name = label || t('band.background');
-    rows.push({ key: 'background:' + id, command: true, pill: name, alt: name, running: true, role: 'main', color: COLORS.clean,
-      startedAt, time: durationText(Math.max(0, now - startedAt)), more: 0 });
+    const shown=uncertain?t('band.backgroundUnknown',{name}):name;
+    rows.push({ key: 'background:' + id, command: true, pill: shown, alt: shown, running: !uncertain, role: 'main', color: COLORS.clean,
+      startedAt, changesAt, time: durationText(Math.max(0, now - startedAt)), more: 0 });
   }
   return rows;
 }
@@ -443,11 +450,12 @@ export function registerBand(on) {
     const commands = rows.filter(row => row.command);
     const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && !row.command) ??
       (commands.length ? { ...commands[0], more: commands.length - 1 } : rows.find(row => row.live));
-    if (!compact) { tick($, false); return next(e); }
+    if (!compact) { tick($, false); redrawAt($, null); return next(e); }
     const h = $.ui.resolve(e);
     tick($, !h.Client && (commands.length > 0 || agents.some(agent => agent.status === 'running')));
     const ended = ctx.preferences.autoCloseChecklist === true ? rows.find(row => row.key === 'checklist')?.endedAt ?? null : null;
-    redrawAt($, ended === null ? null : ended + CHECKLIST_CLOSE_MS);
+    const nextChange = Math.min(ended === null ? Infinity : ended + CHECKLIST_CLOSE_MS, ...commands.map(row => row.changesAt));
+    redrawAt($, Number.isFinite(nextChange) ? nextChange : null);
     const expanded = Boolean(snapshot.expanded);
     const selected = rows.find(row => row.key === snapshot.selected);
     const Svg = svgOf(h, e.surface);
@@ -469,7 +477,7 @@ export function registerBand(on) {
       if (selected.key === 'checklist') return openChecklist();
       if (selected.key === 'agents') return openRun(null);
       // Where each one can be unlocked.
-      if (selected.key === 'jail') return void openRulesPane($, ctx, 'violations', 'jail').catch(() => {});
+      if (selected.key === 'jail') return void openRulesPane($, ctx, 'violations', { kind: 'project-jail' }).catch(() => {});
       void openRulesPane($, ctx, 'progress', { kind: 'progress', key: selected.key });
     };
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
@@ -527,7 +535,8 @@ export function registerBand(on) {
     }
     if (selected.key === 'waits') return h.Box({ flexDirection: 'column', children: bars });
     const detail = bandDetail(h, selected.key, bandDetailModel(snapshot, selected.key), room, {
-      busy, more: showDetails,
+      busy: selected.key==='jail'?new Set((snapshot.detainedRecords ?? []).filter(record=>busy.has(detentionKey(record))).map(record=>record.id)):busy,
+      more: showDetails,
       decide: (ref, decision) => void decideInBand($, ctx, ref, decision),
       release: id => void releaseInBand($, ctx, id),
     });
@@ -572,6 +581,7 @@ export function registerBand(on) {
     const waiting = count ? t('menu.waiting', { count }) : t('menu.hint');
     return h.Box({ flexDirection: 'column', children: [
       h.Button({ key: 'arbiter-open', onPress: () => void openAtWaiting($), children: ['Agent Arbiter ', h.Text({ dimColor: true, children: waiting })] }),
+      ...(ctx && bandSnapshot(ctx)?.hidden?[h.Button({key:'arbiter-show-band',onPress:()=>showBand($,ctx),children:h.Text({children:t('band.restore')})})]:[]),
     ] });
   });
 }

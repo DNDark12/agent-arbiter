@@ -35,7 +35,7 @@ The activity log stays on your machine. Reviews are on by default and send parts
 
 ## Install
 
-Use Claude Code 2.1.325 or later on macOS or Linux. The panel in Claude Desktop needs a newer version and is tested on 2.1.352 and later. A standard system installation already has the tools Arbiter needs. Use your existing Claude Code sign-in.
+Use Claude Code 2.1.325 or later on macOS or Linux. Editing an existing rule file such as `ARBITER.md` requires 2.1.333 or later. The panel in Claude Desktop needs a newer version and is tested on 2.1.352 and later. A standard system installation already has the tools Arbiter needs. Use your existing Claude Code sign-in.
 
 Open Claude Code and run these two commands in order.
 
@@ -98,6 +98,7 @@ Choose a mode under **Settings → Project**.
 | `/arbiter rules` | Opens the protection rules. |
 | `/arbiter rules text [page]` | Lists rules as text. Omit the page number to start at page 1. |
 | `/arbiter mode observe` | Switches this project to Observe. Use `/arbiter mode enforce` to turn enforcement back on. |
+| `/arbiter reconsider` | Reopens refusals in the current project and session. Arbiter asks again when the agent retries a matching action. |
 | `/arbiter off` | Turns Arbiter off for this project. |
 | `/arbiter update` | Updates the plugin from its marketplace. |
 | `/arbiter help commands` | Lists the text commands. |
@@ -106,7 +107,7 @@ Choose a mode under **Settings → Project**.
 
 ### Progress band
 
-The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each agent appears with the title of the task it was given. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped.
+The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each agent appears with the title of the task it was given. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped. If Claude provides no terminal status, the band marks the status unavailable after 30 minutes and hides the entry after 24 hours.
 
 Turn on **Session tasks** in **Settings → Project** to also show a task list. The list stays available in **Session history** after the run ends.
 
@@ -145,7 +146,7 @@ An agent breaks the law when it tries something you have blocked. For a helper a
 |---|---|
 | The main agent breaks a rule | A warning, but no jail. |
 | A helper agent breaks a rule for the first time in a run | It loses points from its trust score. |
-| It breaks a rule again in the same run, or breaks one you set to **Block and lock agent** | It loses more points and goes to jail for 7 days. |
+| It breaks a rule again in the same run after Arbiter returned an earlier warning, or breaks one you set to **Block and lock agent** | It loses more points and goes to jail for 7 days. |
 
 While an agent is locked, new agents of that type run on another model. They can't start if every model is already locked, or if Arbiter can't tell which model the locked agent used. To pardon an agent, clear its penalty in the **Violations** tab.
 

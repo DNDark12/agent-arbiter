@@ -117,6 +117,8 @@ test('an editor without a pane reads what waits first, with line breaks and comm
  const help=(await w.command('help commands')).text;
  assert.match(help,/^- `\/arbiter release <[^`]+`$/m,'a placeholder in angle brackets is not read as a tag');
  assert.doesNotMatch(help.replace(/`[^`]*`/g,''),/</);
+ const placeholders=asMarkdown('Run /arbiter release <id> or /arbiter finding <ref> confirm.');
+ assert.doesNotMatch(placeholders,/<(?:id|ref)>/);
  w.$.session.surfaces=async()=>['terminal'];
  assert.match((await w.command('help commands')).text,/ \| off \| /,'a terminal gets the plain usage');
 });
@@ -201,6 +203,67 @@ test('the inbox scopes findings and detentions to this thread and honors decisio
  assert.match(p.text(),/You’re all caught up/);
  await p.select('panel-scope','project');
  assert.match(p.text(),/Other finding/);
+});
+
+test('a corrupt rule catalog leaves the Agents section navigation available',async t=>{
+ const p=await pane(t,'citizens'),catalog=p.ctx.archiveRoot+'/projects/'+p.ctx.projectId+'/rules.json';
+ await p.$.fs.write(catalog,'broken json');
+ await p.press('agent-section-ruleBatches');
+ assert.ok(p.find('agent-sections'));
+ await p.press('agent-section-scores');
+ assert.ok(p.find('agent-view-scores'));
+ assert.equal(await fs.readFile(catalog,'utf8'),'broken json');
+});
+
+test('the rules pane explains an unclosed Markdown block and a line too long for review',async t=>{
+ const p=await pane(t,'citizens'),file=p.root+'/ARBITER.md';
+ await p.press('agent-section-ruleBatches');
+ await p.$.fs.write(file,'- Use the formatter.\n'+String.fromCharCode(96).repeat(3)+'js\nexample()');
+ await p.press('refresh-rules');
+ assert.match(p.text(),/unclosed Markdown block/i);
+ assert.doesNotMatch(p.text(),/takes priority/i);
+ await p.$.fs.write(file,'- '+ 'a'.repeat(1250)+'\n- Keep tests focused.\n');
+ await p.press('refresh-rules');
+ assert.match(p.text(),/1 line.*too long/i);
+ assert.ok(p.find('review-rule-lines'));
+});
+
+test('an update check leaves the other tabs usable until the result comes back',async t=>{
+ const p=await pane(t),started=Promise.withResolvers(),reply=Promise.withResolvers();
+ await p.$.fs.write(p.ctx.configRoot+'/plugins/installed_plugins.json',JSON.stringify({plugins:{
+  'agent-arbiter@agent-arbiter':[{scope:'user',installPath:p.$.plugin.root,version:'1.7.19'}],
+ }}));
+ p.$.http={fetch:async()=>{started.resolve();return reply.promise;}};
+ await p.press('settings-system');
+ const pending=p.find('progress-check-now').props.onPress();
+ try{
+  await Promise.race([started.promise,new Promise((_,reject)=>setTimeout(()=>reject(new Error('update check did not start')),500))]);await p.draw();
+  assert.match(p.text(),/Checking for updates/i);
+  await p.press('tab-rules');
+  assert.ok(p.find('new-rule'));
+ }finally{reply.resolve({ok:true,text:'{"name":"agent-arbiter","version":"99.0.0"}'});}
+ await pending;
+});
+
+test('the rule editor explains the target for the selected action',async t=>{
+ const p=await pane(t,'rules');
+ await p.press('new-rule');
+ assert.equal(p.find('rule-target').props.label,'File or path pattern');
+ await p.select('rule-action','git.push');
+ assert.equal(p.find('rule-target').props.label,'Branch or tag pattern');
+ assert.equal(p.find('rule-target').props.placeholder,'main');
+ await p.select('rule-action','system.sudo');
+ assert.equal(p.find('rule-target').props.placeholder,'**');
+ assert.match(p.text(),/Command pattern/);
+});
+
+test('project-wide progress links show violations outside the selected thread',async t=>{
+ const p=await pane(t,'inbox'),other={...p.ctx,sessionId:'other-thread'};
+ await recordViolation(p.$,other,{agentId:'remote',tool_use_id:'other-v'},{ruleIds:['git.push'],severe:true,reason:'fixture'});
+ await p.press('refresh-rules');await p.select('panel-scope','thread');
+ await openRulesPane(p.$,p.ctx,'violations',{kind:'project-jail'});await p.draw();
+ assert.equal(p.find('panel-scope').props.value,'project');
+ assert.ok(p.first('violation:'));
 });
 
 test('pin is project-bound, reopens on Desktop and honors a manual close within the session',async t=>{
@@ -1746,6 +1809,15 @@ test('/arbiter taken from the list of commands opens the panel, by click or by T
  assert.equal(quick.box.text,'/arbiter off');assert.equal(quick.opened.length,0);
  const terminal=await messageBox(t,{surfaces:['terminal']});await terminal.type('/arb');terminal.tab('/arbiter ');await terminal.settle();
  assert.equal(terminal.box.text,'/arbiter');assert.equal(terminal.opened.length,0);
+});
+
+test('typing a new request immediately after selecting Arbiter leaves it in the composer',async t=>{
+ for(const typed of ['fix the login bug','review these notes','help me find the style rules']){
+  const b=await messageBox(t);
+  await b.type('/arb');b.tab('/arbiter ');await b.until(()=>b.opened.length);
+  await b.type(typed);
+  assert.equal(b.send(),typed);
+ }
 });
 
 test('a command with words after /arbiter can still be typed, quickly or slowly',async t=>{

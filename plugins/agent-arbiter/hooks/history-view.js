@@ -11,7 +11,10 @@ const shortModel = model => typeof model === 'string' ? model.replace(/^claude-/
 
 // The facts after the name, most telling first: how it ended, how long, how much it did.
 export function runFacts(agent) {
-  return [t('history.status.' + runState(agent)), durationText(agent.durationMs), t('history.calls', { count: agent.calls }),
+  const calls = agent.toolDetailsMayBePruned
+    ? t(agent.calls ? 'history.toolsRetained' : 'history.toolsArchived', { count: agent.calls })
+    : t('history.calls', { count: agent.calls });
+  return [t('history.status.' + runState(agent)), durationText(agent.durationMs), calls,
     ...(agent.violations.length ? [t('history.violations', { count: agent.violations.length })] : []),
     ...(agent.quality !== null ? [t('history.quality', { value: agent.quality })] : []),
     ...(agent.withdrawn ? [t('history.qualityWithdrawn')] : [])].filter(Boolean).join(' · ');

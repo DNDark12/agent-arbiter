@@ -472,8 +472,8 @@ test('what the command may put into an empty folder unseen makes rmdir a questio
  await each(t,'nest/n1',{ask:['mkdir nest/n1/n2/z; rmdir nest/n1/n2 nest/n1','cp a.md nest/n1/n2; rmdir nest/n1/n2 nest/n1']},files,empty);
 });
 test('what may empty a folder unseen makes a question of rmdir and of find -name',async t=>{
- await each(t,'full',{allow:['echo hi; ls full; rmdir full','rmdir full; trash full/k'],
-  ask:['python3 -c "import os;os.remove(\'full/k\')"; rmdir full','perl -e \'unlink "full/k"\'; rmdir full','rsync -a --remove-source-files full/ other/; rmdir full','trash full/k; rmdir full','trash full/k; find . -name full -delete']},['full/k']);
+ await each(t,'full',{allow:['echo hi; ls full; rmdir full','rmdir full; node cleanup.js'],
+  ask:['python3 -c "import os;os.remove(\'full/k\')"; rmdir full','perl -e \'unlink "full/k"\'; rmdir full','rsync -a --remove-source-files full/ other/; rmdir full','node cleanup.js; rmdir full','node cleanup.js; find . -name full -delete']},['full/k']);
 });
 test('a wildcard in a folder part is judged by the paths it stands for',async t=>{
  const files=['full/k','a.md','logs/a/app.log','logs/x.log','packages/app/secrets/k'];

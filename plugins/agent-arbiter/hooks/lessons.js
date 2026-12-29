@@ -94,9 +94,10 @@ export function mainLessons(lessons, library, limit = MAX_LESSONS) {
 function pick(sources, limit) {
   const seen = new Set(), picked = [];
   for (const [origin, list] of sources) {
-    for (const lesson of list) {
-      if (picked.length >= limit || seen.has(lesson.text)) continue;
-      seen.add(lesson.text);
+    for (const lesson of [...list].sort((left,right)=>(right.lastAt ?? 0)-(left.lastAt ?? 0) || (right.count ?? 0)-(left.count ?? 0))) {
+      const wording=lesson.text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+      if (picked.length >= limit || seen.has(wording)) continue;
+      seen.add(wording);
       picked.push({ ...lesson, origin });
     }
   }

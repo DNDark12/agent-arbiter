@@ -1,4 +1,5 @@
 import { ROLES } from './roles.js';
+import { t } from './i18n.js';
 
 // The models the judge may use, cheapest first. Aliases the session's own client resolves.
 export const JUDGE_MODELS = Object.freeze(['haiku', 'sonnet', 'opus']);
@@ -298,7 +299,7 @@ const LOCK_STALE_MS = 10000;
 const LOCK_TRIES = 60;
 const LOCK_STALE_LOOKS = 20;
 export const PROJECT_LOCK_BUSY = 'ARBITER_PROJECT_LOCK_BUSY';
-const lockBusy = () => Object.assign(new Error('Rules are being changed in another session; try again.'), { code: PROJECT_LOCK_BUSY });
+const lockBusy = () => Object.assign(new Error(t('settings.projectLockBusy')), { code: PROJECT_LOCK_BUSY });
 async function pause($, ms) {
   try { await $.clock.sleep(ms); } catch { /* Without a clock the next try follows at once. */ }
 }
@@ -436,6 +437,12 @@ export function ruleApplies(rule, action) {
   if (action?.action !== rule.action) return false;
   const target = typeof action.target === 'string' ? action.target : '';
   if (rule.action === COMMAND_ACTION) return matchesCommand(rule.target, target);
+  if (['git.push','git.force-push'].includes(rule.action)) {
+    const branch = target.replace(/^(?:refs\/)?heads\//, '');
+    const pattern = rule.target.replace(/^(?:(?:refs\/)?heads\/|refs\/remotes\/origin\/|origin\/)/, '');
+    return matches(rule.target, target, false) || matches(pattern, branch, false) ||
+      (typeof action.relativeTarget === 'string' && matches(rule.target, action.relativeTarget, false));
+  }
   const path = PATH_ACTIONS.has(rule.action);
   // hits: the rules the gate has found to name this place by another path.
   return Boolean(action.hits?.includes(rule.id)) || matches(rule.target, target, path) ||

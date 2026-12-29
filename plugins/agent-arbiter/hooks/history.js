@@ -5,6 +5,7 @@ import { roleOf } from './roles.js';
 import { digest } from './ledger.js';
 import { redact } from './privacy.js';
 import { analyzeBash, andChain, literalCommandWords } from './bash-risk.js';
+import { RETENTION_DAYS } from './retention.js';
 
 // A run with no recorded end this long after its last sign of life is not
 // shown as running: its session most likely ended without saying so.
@@ -331,7 +332,7 @@ function mainPeriods(main, currentModel) {
 
 // discipline: the reduced discipline state (or null); reviews: reduceReviews output.
 // currentModel: the main agent's model now, for the session that is open.
-export function sessionTimeline(events, projectId, sessionId, { discipline = null, reviews = [], now = Date.now(), includeProgress = true, currentModel = null } = {}) {
+export function sessionTimeline(events, projectId, sessionId, { discipline = null, reviews = [], now = Date.now(), includeProgress = true, currentModel = null, runningAgents = new Set() } = {}) {
   const list = (Array.isArray(events) ? events : []).filter(event => event?.projectId === projectId && event.sessionId === sessionId && event.data).sort(byTime);
   if (!list.length) return null;
   const requests = new Map(list.filter(event => event.kind === 'spawn.request').map(event => [event.data.spawnAttemptId, event]));
@@ -345,6 +346,11 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
     }
   }
   const { periods, periodOf } = mainPeriods(byAgent.get(null) ?? [], currentModel);
+  const working=new Set(runningAgents);
+  for(const agentId of working){
+    const parent=spawns.get(agentId)?.first.agentId;
+    if(parent)working.add(parent);
+  }
   // Each launch has its own outcome, even when a resumed agent reuses the same task ID.
   const ended = new Map(list.filter(event => event.kind === 'tool.background').map(event => [event.data.toolCallId, event.data.status]));
   const statuses = new Map(list.filter(event => event.kind === 'tool.result' && event.data.toolCallId)
@@ -367,7 +373,7 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       ?? agentReviews.findLast(item => !item.plaintiff && (!end?.data.turnId || !item.turnId)) ?? null;
     const startedAt = request?.occurredAt ?? first.occurredAt, lastSeen = Math.max(own.at(-1)?.occurredAt ?? 0, latest.occurredAt);
     const status = end ? (end.data.isAborted || (end.data.reason && end.data.reason !== 'answer') ? 'stopped' : 'done')
-      : now - lastSeen < STALE_MS ? 'running' : 'unfinished';
+      : working.has(agentId) || now - lastSeen < STALE_MS ? 'running' : 'unfinished';
     return {
       agentId, parentAgentId: request && request.agentId !== first.agentId ? undefined : first.agentId,
       period: periodOf.get(request ?? first) ?? null,
@@ -378,6 +384,7 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       role: first.data.profile?.runRole ?? roleOf(name), difficulty: first.data.profile?.difficulty ?? null,
       durationMs: Number.isFinite(end?.data.durationMs) ? end.data.durationMs : end ? end.occurredAt - startedAt : null,
       calls: calls.length, tools: toolUse(calls, statuses),
+      toolDetailsMayBePruned: now - startedAt > RETENTION_DAYS * 86400_000,
       files: [...new Set(calls.map(event => event.data.file?.path).filter(path => typeof path === 'string'))].length,
       violations: violations.map(record => ({ id: record.id, sanction: record.sanction, status: record.status, ruleIds: record.ruleIds ?? [] })),
       detained: violations.some(record => record.sanction === 'detain' && record.status === 'active'),

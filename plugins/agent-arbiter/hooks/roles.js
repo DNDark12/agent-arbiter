@@ -52,6 +52,9 @@ export function briefProfile(prompt) {
     const count = (text.match(pattern) ?? []).length;
     if (count > best) { best = count; runRole = role; }
   }
+  // The opening assignment takes precedence over its subject and follow-up checks.
+  if(/^\s*(?:please\s+)?(?:fix|implement|refactor|build)\b/.test(text))runRole='dev';
+  else if(/^\s*(?:please\s+)?(?:run|execute)\s+(?:the\s+)?(?:tests?|test suite|specs?)\b/.test(text))runRole='test-run';
   const files = new Set(text.match(/[\w./-]+\.[a-z]{1,5}\b/g) ?? []).size;
   const hard = new Set((text.match(HARD) ?? []).map(word => word.toLowerCase())).size;
   const points = (text.length > 1500 ? 1 : 0) + (text.length > 4000 ? 1 : 0) + (files > 3 ? 1 : 0) + Math.min(hard, 2);

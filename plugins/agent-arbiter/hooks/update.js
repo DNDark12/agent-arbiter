@@ -1,7 +1,7 @@
 // /arbiter update: refresh the marketplace this copy was installed from, then
 // update it with the Claude Code CLI. The new version loads after a restart.
 import { t } from './i18n.js';
-import { configRoot } from './context.js';
+import { configRoot, realPath } from './context.js';
 import { repositoryRoot, sameRepository } from './forensics.js';
 
 const TIMEOUT_MS = 120000;
@@ -48,12 +48,19 @@ export async function currentInstall($) {
   const found = [...running, ...beside];
   const own = found.filter(entry => ['local', 'project'].includes(entry.scope) && trim(entry.projectPath));
   let scoped = own.filter(entry => (project + '/').startsWith(trim(entry.projectPath) + '/'));
+  const resolved = new Map();
+  if(project && !scoped.length && own.length){
+    const here=trim(await realPath($,project));
+    await Promise.all(own.map(async entry => resolved.set(entry, trim(await realPath($,entry.projectPath)))));
+    scoped = own.filter(entry => (here + '/').startsWith(resolved.get(entry) + '/'));
+  }
   const personal = found.find(entry => entry.scope === 'user') ?? found.find(entry => entry.scope === 'managed');
   // A linked worktree can lie beside its project.
   const elsewhere = !scoped.length && !personal && project;
   if (elsewhere) for (const entry of own) if (await otherCheckout($, project, trim(entry.projectPath))) scoped.push(entry);
   const runs = entry => Number(Boolean(elsewhere) && running.includes(entry));
-  scoped.sort((left, right) => runs(right) - runs(left) || trim(right.projectPath).length - trim(left.projectPath).length ||
+  const depth = entry => (resolved.get(entry) ?? trim(entry.projectPath)).length;
+  scoped.sort((left, right) => runs(right) - runs(left) || depth(right) - depth(left) ||
     Number(right.scope === 'local') - Number(left.scope === 'local'));
   return scoped[0] ?? personal ?? null;
 }

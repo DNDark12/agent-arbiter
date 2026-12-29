@@ -71,7 +71,8 @@ function citedIds(events) {
 // The routine events old enough to remove, given every event of the project.
 export function prunable(events, now = Date.now(), days = RETENTION_DAYS) {
   const cutoff = now - days * DAY_MS, cited = citedIds(events), turns = citedMainTurns(events, cited);
-  const obsolete = events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) &&
+  const history=agentHistoryRecords(events);
+  const obsolete = events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) && !history.has(event.id) &&
     !(event.kind === 'turn.complete' && event.agentId === null && turns.has(`${event.sessionId}:${event.data?.turnId}`)));
   const ids = new Set(obsolete.map(event => event.id)), retained = new Set(), starts = new Map();
   for (const event of events) {
@@ -82,6 +83,34 @@ export function prunable(events, now = Date.now(), days = RETENTION_DAYS) {
   }
   const first = new Set([...retained].map(session => starts.get(session)?.id).filter(Boolean));
   return obsolete.filter(event => !first.has(event.id));
+}
+
+// Spawn results are durable. Preserve the task and latest outcome they refer
+// to, plus the last sign of later work if the run resumed without completing.
+function agentHistoryRecords(events){
+  const key=(session,value)=>JSON.stringify([session,value]);
+  const requests=new Map(),completed=new Map(),used=new Map(),spawns=[];
+  const latest=(map,id,event)=>{
+    if(!map.has(id) || map.get(id).occurredAt<event.occurredAt)map.set(id,event);
+  };
+  for(const event of events){
+    if(event.kind==='spawn.request' && event.data?.spawnAttemptId)
+      requests.set(key(event.sessionId,event.data.spawnAttemptId),event.id);
+    if(event.kind==='spawn.result' && event.data?.status==='started' && event.data.childAgentId)spawns.push(event);
+    if(!event.agentId)continue;
+    const actor=key(event.sessionId,event.agentId);
+    if(event.kind==='turn.complete')latest(completed,actor,event);
+    if(event.kind==='tool.request')latest(used,actor,event);
+  }
+  const keep=new Set();
+  for(const spawn of spawns){
+    const {sessionId,data}=spawn,actor=key(sessionId,data.childAgentId);
+    const request=requests.get(key(sessionId,data.spawnAttemptId)),end=completed.get(actor),last=used.get(actor);
+    if(request)keep.add(request);
+    if(end)keep.add(end.id);
+    if(end && last?.occurredAt>end.occurredAt)keep.add(last.id);
+  }
+  return keep;
 }
 
 // A main-agent turn is cited by its turn id: by a review of it, or by a kept
@@ -126,6 +155,8 @@ async function dueUpkeep($, ctx, marker, now) {
 // session starts, the longest unpruned first. A hardened project is left, as is one whose
 // settings cannot tell that it is not.
 const OTHERS_A_DAY = 3;
+const OTHERS_DELAY_MS = 1500;
+const BETWEEN_PROJECTS_MS = 250;
 async function maintainOthers($, ctx, now) {
   try {
     if (ctx.signer || ctx.authConfigured || ctx.authError) return;
@@ -138,6 +169,7 @@ async function maintainOthers($, ctx, now) {
       // The mark as it is now: a deletion that comes while others are pruned takes or changes it.
       if (now - last >= DAY_MS) waiting.push({ projectId: entry.name, last, mark: await storeMark($, { ...ctx, projectId: entry.name }).catch(() => undefined) });
     }
+    if (waiting.length) await $.clock.sleep(OTHERS_DELAY_MS);
     let pruned = 0;
     for (const { projectId, mark } of waiting.sort((left, right) => left.last - right.last)) {
       if (pruned === OTHERS_A_DAY) return;
@@ -152,6 +184,7 @@ async function maintainOthers($, ctx, now) {
         if (!await noteUpkeep($, other, `${folder}/${projectId}/.maintained`, String(now))) continue;
         pruned += 1;
         await pruneProject($, other, now);
+        if (pruned < OTHERS_A_DAY && waiting.at(-1)?.projectId !== projectId) await $.clock.sleep(BETWEEN_PROJECTS_MS);
       } catch { /* The others are still pruned. */ }
     }
   } catch { /* As for the opened project. */ }

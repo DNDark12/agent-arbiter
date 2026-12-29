@@ -30,6 +30,8 @@ const readings = new Map(); // What the gate is reading right now, by project.
 const doubts = new Map(); // Changes when the shared list knew better than a snapshot.
 const localViolations = new Map();
 const localRefusals = new Map();
+const warningDelivery = new Map();
+let warningOrder = 0;
 const localReleases = new Map();
 const citizens = new Map();
 const reported = new Set();
@@ -44,7 +46,14 @@ const byTime = (left, right) => left.occurredAt - right.occurredAt ||
 export function forgetProject(projectId) { snapshots.delete(projectId); localViolations.delete(projectId); localRefusals.delete(projectId); }
 
 export function resetDiscipline() {
-  for (const store of [snapshots, readings, doubts, localViolations, localRefusals, localReleases, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements]) store.clear();
+  for (const store of [snapshots, readings, doubts, localViolations, localRefusals, localReleases, warningDelivery, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements]) store.clear();
+}
+
+export function beginDisciplineCall() {
+  const order=++warningOrder, at=Date.now(), warnings=[];
+  return {order,at,warnings,delivered(){
+    for(const id of warnings)warningDelivery.set(id,++warningOrder);
+  }};
 }
 
 // The same agent type and definition is one lineage whatever model it runs on. A built-in type is
@@ -81,7 +90,7 @@ export function reduceDiscipline(events, projectId, now = Date.now()) {
   const list = (Array.isArray(events) ? events : []).filter(event => event && event.projectId === projectId &&
     event.data && typeof event.data === 'object').sort(byTime);
   // Releasing is how the person pardons or overturns a violation; the reason is kept.
-  const released = new Map(), bindings = new Map(), refused = [], rejected = new Set();
+  const released = new Map(), bindings = new Map(), refused = [], rejected = new Set(), reopened = new Map();
   for (const event of list) {
     if (event.kind === 'discipline.released' && RELEASERS.has(event.data.source?.origin) &&
         Array.isArray(event.data.violationIds)) {
@@ -93,12 +102,16 @@ export function reduceDiscipline(events, projectId, now = Date.now()) {
       if (summary) bindings.set(runKey(event.sessionId, event.data.childAgentId), summary);
     } else if (event.kind === 'rule.decision' && event.data.outcome === 'refused' &&
         Array.isArray(event.data.actionKeys)) {
-      refused.push({ sessionId: event.sessionId, agentId: event.agentId, keys: event.data.actionKeys });
+      refused.push({ id:event.id,sessionId: event.sessionId, agentId: event.agentId, keys: event.data.actionKeys });
+    } else if(event.kind==='rule.reopened' && RELEASERS.has(event.data.source?.origin) && Array.isArray(event.data.refusalIds)){
+      const ids=reopened.get(event.sessionId) ?? new Set();
+      for(const id of event.data.refusalIds)ids.add(id);
+      reopened.set(event.sessionId,ids);
     }
   }
   const violations = list.filter(event => event.kind === 'discipline.violation' && SANCTIONS.includes(event.data.sanction))
     .map(event => violationRecord(event.id, event.occurredAt, event.sessionId, event.agentId, event.data, released, now));
-  return { violations, bindings, refused, rejected };
+  return { violations, bindings, refused:refused.filter(entry=>!reopened.get(entry.sessionId)?.has(entry.id)), rejected, reopened };
 }
 
 export function runRecord(state, sessionId, agentId) {
@@ -163,7 +176,9 @@ async function countState($, ctx, shared, projectEvents) {
     if (!state.violations.some(known => known.id === record.id)) state.violations.push({ ...record });
   }
   for (const record of state.violations) if (localReleases.has(record.id)) { record.status = 'released'; record.releaseReason = localReleases.get(record.id) ?? record.releaseReason; }
-  state.refused.push(...(localRefusals.get(ctx.projectId) ?? []));
+  const knownRefusals=new Set(state.refused.map(entry=>entry.id));
+  state.refused.push(...(localRefusals.get(ctx.projectId) ?? []).filter(entry=>
+    !knownRefusals.has(entry.id) && !state.reopened.get(entry.sessionId)?.has(entry.id)));
   for (const [key, summary] of citizens) if (!state.bindings.has(key)) state.bindings.set(key, summary);
   if (shared) {
     const known = snapshots.get(ctx.projectId);
@@ -182,10 +197,21 @@ export function citizenOf(state, ctx, agentId) {
   return citizens.get(runKey(ctx.sessionId, agentId)) ?? state.bindings.get(runKey(ctx.sessionId, agentId)) ?? null;
 }
 
-export function rememberRefusal(ctx, agentId, keys) {
+export function rememberRefusal(ctx, agentId, keys, id = 'local:'+crypto.randomUUID()) {
   if (!localRefusals.has(ctx.projectId)) localRefusals.set(ctx.projectId, []);
-  localRefusals.get(ctx.projectId).push({ sessionId: ctx.sessionId, agentId, keys });
+  localRefusals.get(ctx.projectId).push({ id,sessionId: ctx.sessionId, agentId, keys });
   snapshots.delete(ctx.projectId);
+}
+
+// Reopen exactly the refusals that exist when the person asks. A refusal
+// recorded after this read still applies even if the writes finish out of order.
+export async function reopenRefusals($,ctx,source){
+  const state=await disciplineState($,ctx,true),ids=new Set(state.refused.filter(entry=>entry.sessionId===ctx.sessionId && entry.agentId).map(entry=>entry.id));
+  if(!ids.size)return 0;
+  await emit($,ctx,null,'rule.reopened',source.id,{source,refusalIds:[...ids]});
+  localRefusals.set(ctx.projectId,(localRefusals.get(ctx.projectId) ?? []).filter(entry=>entry.sessionId!==ctx.sessionId || !ids.has(entry.id)));
+  snapshots.delete(ctx.projectId);
+  return ids.size;
 }
 
 export function refusedBefore(state, ctx, agentId, keys) {
@@ -202,8 +228,13 @@ export async function recordViolation($, ctx, event, input) {
   const repeat = toolCallId && state.violations.find(record => record.sessionId === ctx.sessionId &&
     record.agentId === actor && record.toolCallId === toolCallId);
   if (repeat) return repeat;
-  const strikes = actor ? runRecord(state, ctx.sessionId, actor).strikes : 0;
-  const sanction = !actor ? 'warning' : input.severe || strikes > 0 ? 'detain' : 'fine';
+  const arrival=input.arrival;
+  const warned=actor && runRecord(state,ctx.sessionId,actor).violations.some(record=>{
+    if(!arrival)return true;
+    const delivery=warningDelivery.get(record.id);
+    return delivery===undefined?record.at<=arrival.at:delivery<arrival.order;
+  });
+  const sanction = !actor ? 'warning' : input.severe || warned ? 'detain' : 'fine';
   const data = { ruleIds: input.ruleIds, reason: input.reason, sanction, points: POINTS[sanction],
     detail: input.detail, requestId: input.requestId ?? null, toolCallId,
     citizen: actor ? citizenOf(state, ctx, actor) : null };
@@ -211,6 +242,7 @@ export async function recordViolation($, ctx, event, input) {
   try { id = await emit($, ctx, actor, 'discipline.violation', toolCallId || crypto.randomUUID(), data); }
   catch { id = `local:${crypto.randomUUID()}`; invalidateProjectScan(ctx); }
   const record = violationRecord(id, Date.now(), ctx.sessionId, actor, data, new Map(), Date.now());
+  if(actor && arrival){warningDelivery.set(id,Infinity);arrival.warnings.push(id);}
   if (!localViolations.has(ctx.projectId)) localViolations.set(ctx.projectId, []);
   localViolations.get(ctx.projectId).push(record);
   snapshots.delete(ctx.projectId);
@@ -333,8 +365,10 @@ export function replacementPending(ctx){return !!pendingReplacements.get(pending
 export function docketText(state, rules = [], limit = 30) {
   const records = docket(state, limit);
   if (!records.length) return t('cmd.docketNone');
+  const more=state.violations.length-records.length;
   return [t('cmd.docketHead'), ...records.map(record => t('cmd.docketLine', { id: record.id.slice(0, 12),
     when: localTime(record.at), who: record.who, sanction: t(`sanction.${record.sanction}`),
     points: record.points, rules: ruleNames(record.ruleIds, rules),
-    status: record.status === 'released' && record.releaseReason ? t('cmd.releasedReason', { reason: record.releaseReason }) : t(`status.${record.status}`) }))].join('\n');
+    status: record.status === 'released' && record.releaseReason ? t('cmd.releasedReason', { reason: record.releaseReason }) : t(`status.${record.status}`) })),
+    ...(more>0?[t('cmd.docketMore',{count:more})]:[])].join('\n');
 }

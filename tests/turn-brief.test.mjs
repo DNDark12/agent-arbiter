@@ -55,6 +55,40 @@ test('a continued turn and one a task notification woke keep the request they se
  }
 });
 
+test('a background wake-up uses the previous main-agent request',async t=>{
+ const h=await fresh(t), notice='<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>';
+ await h.start(null,'m1','MAIN REQUEST');await h.call(null,'ls');await h.done(null,'m1');
+ await h.start(null,'m2',notice);await h.call(null,'pwd');
+ assert.deepEqual(await h.done(null,'m2'),{brief:'MAIN REQUEST',calls:1});
+});
+
+test('a background wake-up does not judge the previous subagent work again',async t=>{
+ const h=await fresh(t), notice='<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>';
+ await parked(h);
+ await h.start('a1','a1-2',notice);await h.call('a1','pwd');
+ assert.deepEqual(await h.done('a1','a1-2'),{brief:'OLD REQUEST a1',calls:1});
+ await h.start('a1','a1-3',notice);await h.complete('a1','a1-3');
+ await new Promise(resolve=>setTimeout(resolve,150));
+ assert.equal(await h.reviews(),2,'a notification without new work earns no duplicate review');
+});
+
+test('the judge uses a successful SubagentHandback as the final report for its turn',async t=>{
+ const h=await fresh(t);
+ await h.spawn('Read and verify the fixture',{id:'a1'});await h.start('a1','one','Read and verify the fixture');
+ await h.call('a1','ls');
+ const handback=async (message,error=false)=>h.on('tool.call',{tool:'SubagentHandback',tool_use_id:crypto.randomUUID(),agentId:'a1',message},
+  async()=>error?{isError:true}:{result:'ok'});
+ await handback('Checked the fixture and confirmed its contents. password=EXAMPLESECRET');
+ await handback('Failed follow-up',true);
+ await h.on('turn.complete',{turnId:'one',agentId:'a1',reason:'tool',answer:''});
+ for(let i=0;i<200 && !h.asked.length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+ assert.match(h.asked[0] ?? '',/Checked the fixture and confirmed its contents/);
+ assert.doesNotMatch(h.asked[0],/EXAMPLESECRET|Failed follow-up/);
+ await h.start('a1','two','Run a different check');await h.call('a1','pwd');
+ await h.done('a1','two');
+ assert.doesNotMatch(h.asked.at(-1),/Checked the fixture/);
+});
+
 test('a resume that is refused or fails leaves the running turn as it was',async t=>{
  for(const refusal of [async()=>({deny:'refused by another hook'}),async()=>{throw new Error('still running');}]){
   const h=await fresh(t);

@@ -35,6 +35,13 @@ test('session history accounts for the main thread and each agent’s own activi
   assert.equal(timelineGutterText({lane:9,lanes:9}),'├─────── ','deep lanes share the last shown one');
 });
 
+test('an old unresolved run stays active when the host still has its tool or child in progress',()=>{
+  const events=[...spawn('parent','coder',100,null),...spawn('child','reviewer',200,null).map(item=>
+    item.kind.startsWith('spawn.')?{...item,agentId:'parent'}:item)];
+  const history=sessionTimeline(events,'p','s1',{now:60*60*1000,runningAgents:new Set(['child'])});
+  assert.deepEqual(history.agents.map(({agentId,status})=>[agentId,status]),[['parent','running'],['child','running']]);
+});
+
 test('the tree follows spawn parents through grandchildren, resumes and missing parents',()=>{
   const started=(child,parent,at)=>event('spawn.result',parent,at,{childAgentId:child,status:'started'});
   const events=[started('builder',null,100),started('reviewer','builder',120),started('tester','reviewer',150),

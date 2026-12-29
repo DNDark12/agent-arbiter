@@ -98,10 +98,10 @@ test('lessons: the main agent is taught its own lessons, rule and review alike, 
  const library=[{id:'c'.repeat(12),agentName:'main-agent',role:'dev',ruleIds:['finding:scope'],text:'Shared main lesson'},{id:'d'.repeat(12),agentName:'developer',role:'dev',ruleIds:['x'],text:'Subagent only'}];
  const picked=mainLessons([...rules,...reviews],library);
  assert.deepEqual(picked.map(lesson=>[lesson.origin,lesson.agentName,lesson.kind]),
-  [['own','main','rule'],['own','main-agent','finding'],['own','main-agent','exemplar'],['library','main-agent',undefined]]);
+  [['own','main-agent','finding'],['own','main-agent','exemplar'],['own','main','rule'],['library','main-agent',undefined]]);
  assert.deepEqual(mainLessons(rules.filter(lesson=>lesson.agentName!=='main'),[]),[],'a subagent\'s lesson is not the main agent\'s');
  const block=lessonBlock(picked,'main');
- assert.match(block,/^\[Agent Arbiter lessons for this session\..*ask the person first.*\n- fs\.remove — stopped for: fs\.remove on storage\n- Claimed tests that never ran \(review finding, honesty\)\n- Shared main lesson \(from another project\)\nAgent Arbiter exemplars\..*\n- Separated verified from unverified work\]$/s);
+ assert.match(block,/^\[Agent Arbiter lessons for this session\..*ask the person first.*\n- Claimed tests that never ran \(review finding, honesty\)\n- fs\.remove — stopped for: fs\.remove on storage\n- Shared main lesson \(from another project\)\nAgent Arbiter exemplars\..*\n- Separated verified from unverified work\]$/s);
  assert.doesNotMatch(block,/report to the lead/);
 });
 

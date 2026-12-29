@@ -3,8 +3,9 @@ import { digest } from './ledger.js';
 // Masking is best effort: it catches common secret shapes, not every secret.
 const SECRET_NAME = String.raw`(?:api|access|private|secret|app|encryption|signing|jwt|master|auth|account|storage|service)[_-]?key|client[_-]?secret|secret|password|passwd|pwd|passphrase|[_-]pass|token|auth(?:orization)?|credentials?`;
 // A value in quotes is masked up to the closing one, whatever it holds.
-const QUOTED_SECRET = new RegExp(String.raw`((?:${SECRET_NAME})["']?\s*(?:=>|[=:])\s*)(?:"(?:[^"\\]|\\.)+"|'[^']+')`, 'gi');
-const PLAIN_SECRET = new RegExp(String.raw`((?:${SECRET_NAME})["']?\s*(?:=>|[=:])\s*["']?)[^\s,;"'&]+`, 'gi');
+const FIELD_REFERENCE = String.raw`\x60(?:${SECRET_NAME}):\x60`;
+const QUOTED_SECRET = new RegExp(String.raw`${FIELD_REFERENCE}|((?:${SECRET_NAME})["']?\s*(?:=>|[=:])\s*)(?:"(?:[^"\\]|\\.)+"|'[^']+'|\x60[^\x60\n]+\x60)`, 'gi');
+const PLAIN_SECRET = new RegExp(String.raw`${FIELD_REFERENCE}|((?:${SECRET_NAME})["']?\s*(?:=>|[=:])\s*["']?)[^\s,;"'&]+`, 'gi');
 // An option of a tool with its value in the next word: --password x.
 const OPTION_SECRET = new RegExp(String.raw`((?<![\w-])--[\w-]{0,40}?(?:${SECRET_NAME})\s+)(?!-)(?:"(?:[^"\\]|\\.)+"|'[^']+'|[^\s"']+)`, 'gi');
 function maskLine(text) {
@@ -19,8 +20,8 @@ function maskLine(text) {
     .replace(/(\b(?:curl|https?|xh|wget)\s(?:[^|;&\n]*?\s)?(?:-[a-zA-Z#]{0,12}[uU]|--user|--proxy-user)(?:\s+|=)?)(?:("[^\s:"']+:)(?:[^"\\]|\\.)+|('[^\s:"']+:)[^']+|([^\s:"']+:)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'])+)/g, (_, tool, double = '', single = '', bare = '') => tool + double + single + bare + '[REDACTED]')
     .replace(/(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\s(?:[^|;&\n]*?\s)?-p)(?!\s)(?:"[^"]+"|'[^']+'|[^\s"']+)/g, '$1[REDACTED]')
     .replace(/(\bsshpass\s+-p\s*)(?:"[^"]+"|'[^']+'|[^\s"']+)/g, '$1[REDACTED]')
-    .replace(QUOTED_SECRET, (all, name) => { const quote = all.at(-1); return `${name}${quote}[REDACTED]${quote}`; })
-    .replace(PLAIN_SECRET, (all, name) => all.slice(name.length).startsWith('[REDACTED') ? all : name + '[REDACTED]')
+    .replace(QUOTED_SECRET, (all, name) => { const quote = all.at(-1); return name?`${name}${quote}[REDACTED]${quote}`:all; })
+    .replace(PLAIN_SECRET, (all, name) => !name || /^\x60?\[REDACTED/.test(all.slice(name.length)) ? all : name + '[REDACTED]')
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED]')
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|sk-[A-Za-z0-9_-]{12,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b/g, '[REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]');

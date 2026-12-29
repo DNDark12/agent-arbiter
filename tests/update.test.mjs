@@ -81,6 +81,34 @@ test('a local install is updated from its project folder', async () => {
   assert.ok(runs.every(run => run.init.cwd === '/work/app'));
 });
 
+test('a non-Git project opened through a symlink keeps its own local installation',async ()=>{
+ const {$,runs}=host({scope:'local',projectPath:'/work/actual'});
+ $.session={root:async()=>'/work/alias'};
+ const stat=$.fs.stat;
+ $.fs.stat=async path=>path==='/work/alias'?{kind:'dir',realPath:'/work/actual'}:stat(path);
+ await updatePlugin($);
+ assert.equal(runs[1]?.init.cwd,'/work/actual');
+});
+
+test('linked project scopes prefer the deepest real directory and then the local install',async ()=>{
+ const {$}=host();
+ const roots = new Map([
+  ['/open','/work/app/src'],
+  ['/long-alias-to-work','/work'],
+  ['/app','/work/app'],
+  ['/same-app','/work/app'],
+ ]);
+ $.session={root:async()=>'/open'};
+ $.fs.stat=async path=>({kind:'dir',realPath:roots.get(path)});
+ const installs=[
+  {scope:'local',projectPath:'/long-alias-to-work'},
+  {scope:'project',projectPath:'/same-app'},
+  {scope:'local',projectPath:'/app'},
+ ].map(entry=>({...entry,installPath:ROOT,version:'1.2.0'}));
+ $.fs.read=async()=>JSON.stringify({plugins:{'agent-arbiter@agent-arbiter':installs}});
+ assert.equal((await currentInstall($))?.projectPath,'/app');
+});
+
 test('a failed marketplace refresh stops before the plugin is touched', async () => {
   setLanguage('en');
   const { $, runs } = host({ exit: { 'plugin marketplace': 1 } });

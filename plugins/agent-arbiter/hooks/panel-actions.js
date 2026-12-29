@@ -4,7 +4,7 @@ import {updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUS
 import {forgetCaches} from './events.js';
 import {resetDiscipline} from './discipline.js';
 import {resetJudge} from './judge.js';
-import {resetEnforcement,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
+import {resetEnforcement,setEmergencyOff,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
 import {forgetSnapshots,refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
 import {checkRuleIndex,purgeManagedRuleFiles,withRuleLock} from './rule-files.js';
@@ -14,6 +14,7 @@ export async function changeProjectMode($,ctx,mode) {
   if (!['enforce','observe','off'].includes(mode)) throw new Error('Invalid project mode');
   const saved = await updateProjectSettings($,ctx,latest=>({...latest,mode,hardened:false}));
   resetEnforcement(ctx);
+  if (mode!=='off') setEmergencyOff(false);
   await refreshStatus($,ctx);
   return saved;
 }
@@ -41,7 +42,7 @@ export async function changeGlobalConfig($,key,value) {
   if (row.isLocked) throw new Error(t('settings.locked'));
   const result = await $.config.set({key,value});
   if (result.deny) throw new Error(result.deny);
-  if (key==='agent-arbiter.enabled') { setMasterEnabled(result.value); sessionAllows.clear(); }
+  if (key==='agent-arbiter.enabled') setMasterEnabled(result.value);
   else if (key==='agent-arbiter.sounds') setSounds(result.value);
   else setLanguage(result.value,await $.env.get('LC_ALL') || await $.env.get('LANG') || '');
   return result.value;
