@@ -88,13 +88,15 @@ Choose a mode under **Settings → Project**.
 
 ### Progress band
 
-The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped.
+The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each agent appears with the title of the task it was given. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped.
 
 Turn on **Session tasks** in **Settings → Project** to also show a task list. The list stays available in **Session history** after the run ends.
 
 ### Session history
 
 Open **Agents → Session history** to see which agents Claude used and which tools each one called. History shows how many calls succeeded, failed or were blocked, and whether background work finished, failed or was stopped. For shell commands, it shows recognized program names in place of the full command line. The newest runs appear first.
+
+Each run is named by the title of its task, with the agent type beside it. Arbiter stores that title but not the full instructions or the agent's answer, which you can read in Claude Code itself.
 
 ### Reviews and lessons
 
@@ -119,7 +121,7 @@ Arbiter normally asks first for the actions below. For example, it can pause bef
 
 | Action | Examples |
 |---|---|
-| Discard local Git work or overwrite shared history | Hard reset, forced push, deleting a branch, or restoring a file with uncommitted edits. |
+| Discard local Git work or overwrite shared history | Hard reset, forced push, deleting a branch locally or on the remote, or restoring a file with uncommitted edits. |
 | Delete files or folders | Deleting a folder and its contents, or deleting files found by a search command. |
 | Reset or empty a database | Recreating tables or dropping a database. |
 | Change project dependencies | Adding, removing or updating packages with tools such as npm or pip. |
@@ -131,16 +133,16 @@ The plugin blocks ordinary attempts to modify its own files and data. Rules for 
 
 ### Customize protection
 
-In **Safety rules**, choose which rules to enable. Add your own rule for a file, a folder or a command. A custom rule can ask for approval, block an action, or block it and temporarily lock the helper agent that tried it. The **Violations** tab explains what happened and lets you lift a penalty.
+In **Safety rules**, choose which rules to enable. Add your own rule for a file, a folder or a command. A custom rule can ask for approval, block an action, or block it and temporarily lock the helper agent that tried it. Paths in a rule match in any letter case and count from the project or repository root; `~/` and `$HOME/` stand for your home folder. The **Violations** tab explains what happened and lets you lift a penalty.
 
-If a particular folder is part of your normal work, choose **Always allow writing in … for this project** in the approval dialog. **Allow this rule for the session** lasts until the session ends, the project mode changes, or you reset the rules.
+If a particular folder is part of your normal work, choose **Always allow writing in … for this project** in the approval dialog. **Allow this rule for the session** lasts until the session ends, the project mode changes, you change that rule, or you reset the rules.
 
 <details>
 <summary>Common exceptions and limits for commands</summary>
 
 - Common temporary and build folders have fewer prompts. A removal can still need approval if the command moves files there first or Arbiter cannot determine the paths.
 - Installing packages already listed by the project and supported preview runs with `--dry-run` usually proceed without a prompt.
-- Arbiter may ask about another protected branch if a push leaves the destination to Git's configuration.
+- With your own rule for pushes to a branch, Arbiter asks about a push whose destination it cannot determine, for example when Git's configuration sends branches to another name or when an earlier step in the same command, such as a script, may switch branches.
 - The plugin checks the paths it can read from a command. It may ask when the destination is unclear, even if you previously allowed the rule for the session.
 - Use permissions on the target system for writes made inside containers or over SSH. Arbiter inspects recognizable commands but cannot determine where those remote writes land.
 
