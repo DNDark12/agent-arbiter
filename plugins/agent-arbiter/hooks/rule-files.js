@@ -20,8 +20,9 @@ async function inspectRepo($, ctx) {
 const globalFile = ctx => `${ctx.configRoot}/${RULE_FILE}`;
 // references tells a new catalog from one that version 1.7.13 or earlier saved without it.
 const emptyCatalog = () => ({ rules: [], references: {} });
+export const RULE_LOCK_PROJECT = 'arbiter-global-rules';
 export function withRuleLock($, ctx, apply) {
-  return withProjectLock($, { ...ctx, projectId: 'arbiter-global-rules' }, ({ held }) => apply({ ...ctx, held }));
+  return withProjectLock($, { ...ctx, projectId: RULE_LOCK_PROJECT }, ({ held }) => apply({ ...ctx, held }));
 }
 
 async function inspectFile($, path) {

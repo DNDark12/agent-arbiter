@@ -1820,6 +1820,20 @@ test('typing a new request immediately after selecting Arbiter leaves it in the 
  }
 });
 
+test('every command can be typed on after /arbiter was taken, and an ordinary message is left alone',async t=>{
+ const typed=async words=>{const b=await messageBox(t);await b.type('/arb');b.tab('/arbiter ');await b.until(()=>b.opened.length);await b.type(words);return b.send();};
+ const id='1234abcd-0',long='0a'.repeat(32);
+ for(const words of ['findings','rules text 2','status','mode off','mode enforce','mode hardened {"a": 1}','docket','docket cases','release '+long.slice(0,12)+' my own mistake','release local:1a2b3c','release local:'+crypto.randomUUID()+' my own mistake','release all','reconsider','citizens all','role my-coder dev','role my-coder auto',
+  'lessons','lessons on','lessons share all','lessons unshare '+long.slice(0,12),'lessons library','lessons experiment off','judge on','finding '+id+' confirm','exemplar '+id+' approve','cleanup','purge all','update','quarantine','verify','evidence '+long,
+  'open panel','help advanced','runtime status','runtime profile {"a": 1}','laws approve {"a": 1}','grant {"a": 1}','revoke '+crypto.randomUUID(),'record '+long,'appeal '+long+' not my fault','pardon '+long])assert.equal(await typed(words),'/arbiter '+words);
+ for(const words of ['mode switching is broken','mode of the build','findings are wrong','finding a bug in it','release the new version','release a build','release local changes','release locks','role of the tester','lessons learned so far','lessons on testing','judge this code','open the file','rules of the project',
+  'evidence for that','purge the cache','docket the ticket','record this meeting','revoke the token','appeal to users','citizens of the world','help commands are missing','constructor is unused','verify the build','mode off by one'])assert.equal(await typed(words),words);
+ // What the help names is known here, and the other way round.
+ const named=new Set(['en','vi'].flatMap(language=>{setLanguage(language);return [...translate('cmd.usage').matchAll(/(?:\/arbiter|\|) ([a-z]+)/g)].map(match=>match[1]);}));setLanguage('en');
+ for(const name of named)assert.equal(await typed(name),'/arbiter '+name);
+ assert.ok(named.has('findings'));
+});
+
 test('a command with words after /arbiter can still be typed, quickly or slowly',async t=>{
  // At a steady pace: the space comes to an empty box.
  const b=await messageBox(t);

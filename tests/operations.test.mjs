@@ -13,7 +13,9 @@ import {mainCitizen} from '../plugins/agent-arbiter/hooks/citizens.js';
 import {currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {allProjectScoreRows} from '../plugins/agent-arbiter/hooks/scoring.js';
 import {register} from '../plugins/agent-arbiter/hooks/register.js';
+import {backgroundCommands,startBackgroundCommand} from '../plugins/agent-arbiter/hooks/notes.js';
 import * as discipline from '../plugins/agent-arbiter/hooks/discipline.js';
+import {anotherSession} from './memory-host.mjs';
 
 const identity=(name='developer',model='claude-sonnet-5-5')=>({id:'c'.repeat(64),name,source:'userSettings',provider:null,
  definitionHash:'d'.repeat(64),resolvedModel:model,engineVersion:'2.1.325'});
@@ -274,4 +276,128 @@ test('/arbiter off holds for this project only once it is saved',async t=>{
   await saveProjectSettings(w.$,ctx,{mode:'enforce'});
   assert.equal((await currentEnforcement(w.$,ctx)).mode,'enforce');
  }
+});
+
+test('a purge in a project that is off leaves only that project off, until its mode is saved again',async t=>{
+ for(const [command,purge] of [['mode off','purge'],['off','purge'],['off','purge all']]){
+  const {w,ctx}=await fresh(t),other={...ctx,projectId:'c'.repeat(64)},mode=async at=>(await currentEnforcement(w.$,at)).mode;
+  await w.command('mode enforce');await w.command(command);
+  w.$.ui.ask=async(_question,options)=>options[1];
+  assert.match((await w.command(purge)).text,/^Deleted/);
+  await saveProjectSettings(w.$,other,{mode:'enforce'});
+  assert.equal(await mode(ctx),'off');assert.equal(await mode(other),'enforce');
+  // Another setting keeps it off; a mode another session saved counts, and then nothing is remembered.
+  await updateProjectSettings(w.$,ctx,latest=>({...latest,judge:false}));
+  assert.equal(await mode(ctx),'off');
+  await saveProjectSettings(w.$,ctx,{mode:'enforce'});
+  assert.equal(await mode(ctx),'enforce');
+  assert.match((await w.command('purge')).text,/^Deleted/);
+  assert.equal(await mode(ctx),'enforce');
+ }
+});
+
+test('projects that were off are off in later sessions too after a purge, and nothing else of them is left',async t=>{
+ for(const [purge,said] of [['purge',/stays off here/],['purge all',/stays off in projects where it was off \(2\)/]]){
+  const {w,ctx}=await fresh(t),all=purge==='purge all',projects=ctx.archiveRoot+'/projects/';
+  const at=letter=>({...ctx,projectId:letter.repeat(64)}),second=at('c'),third=at('d');
+  await emit(w.$,ctx,null,'turn.complete','r',{turnId:'r'});await emit(w.$,second,null,'turn.complete','r',{turnId:'r'});
+  for(const other of [second,third])await saveProjectSettings(w.$,other,{mode:other===second?'off':'observe',judge:false});
+  await updateProjectSettings(w.$,ctx,latest=>({...latest,mode:'off',judge:false,autoReviews:false}));
+  w.$.ui.ask=async(_question,options)=>options[1];
+  assert.match((await w.command(purge)).text,said);
+  const {loadProjectSettings:loadLater}=await (await anotherSession(t))('project-rules.js');
+  const later=async other=>(await loadLater(w.$,other)).mode;
+  assert.deepEqual([await later(ctx),await later(second),await later(third)],['off','off',all?'enforce':'observe']);
+  assert.equal((await loadProjectSettings(w.$,second)).mode,'off');
+  assert.equal(await fs.readFile(projects+ctx.projectId+'/preferences.json','utf8'),'{"mode":"off"}\n');
+  assert.deepEqual(await fs.readdir(projects+ctx.projectId),['preferences.json']);
+  if(all){
+   assert.deepEqual((await fs.readdir(projects)).sort(),[ctx.projectId,second.projectId].sort());assert.deepEqual(await fs.readdir(ctx.archiveRoot),['projects']);
+   assert.deepEqual(await fs.readdir(projects+second.projectId),['preferences.json']);
+  }else assert.equal((await loadProjectSettings(w.$,second)).judge,false,'another project keeps its settings');
+  // Turned on again, a purge leaves nothing.
+  await saveProjectSettings(w.$,ctx,{mode:'enforce'});await saveProjectSettings(w.$,second,{mode:'enforce'});
+  assert.doesNotMatch((await w.command('purge all')).text,/stays off/);
+  await assert.rejects(fs.access(ctx.archiveRoot));
+ }
+});
+
+test('a purge that fails halfway leaves every project that was off as it was',async t=>{
+ const {w,ctx}=await fresh(t),second={...ctx,projectId:'c'.repeat(64)};
+ for(const other of [ctx,second])await saveProjectSettings(w.$,other,{mode:'off'});
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const run=w.$.process.run;
+ for(let stop=1,done=false;!done;stop+=1){
+  let removals=0;
+  w.$.process.run=async(argv,...rest)=>argv[3]==='sh' && ++removals===stop?{exitCode:1,stdout:'',stderr:''}:run(argv,...rest);
+  done=/^Deleted/.test((await w.command('purge all')).text);w.$.process.run=run;
+  const {loadProjectSettings:loadLater}=await (await anotherSession(t))('project-rules.js');
+  for(const other of [ctx,second])for(const load of [loadProjectSettings,loadLater])assert.equal((await load(w.$,other)).mode,'off','removal '+stop);
+  assert.ok(stop<30);
+ }
+});
+
+test('a purge deletes nothing while it cannot read whether a project is off',async t=>{
+ const {w,ctx}=await fresh(t),second={...ctx,projectId:'c'.repeat(64)},path=at=>`${ctx.archiveRoot}/projects/${at.projectId}/preferences.json`;
+ await emit(w.$,ctx,null,'turn.complete','r',{turnId:'r'});
+ for(const other of [ctx,second])await saveProjectSettings(w.$,other,{mode:'off'});
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const {read,exists}=w.$.fs,failing=async(call,at,command)=>{
+  w.$.fs[call]=async(file,...rest)=>{if(file===path(at))throw Object.assign(new Error('EIO: i/o error'),{code:'EIO'});return (call==='read'?read:exists)(file,...rest);};
+  try{return (await w.command(command)).text;}finally{Object.assign(w.$.fs,{read,exists});}
+ };
+ for(const call of ['read','exists'])for(const [at,command] of [[second,'purge all'],[ctx,'purge all'],[ctx,'purge']]){
+  const text=await failing(call,at,command);
+  assert.ok(text.includes(path(at)) && /could not be read/.test(text) && !/^Deleted/.test(text),text);
+  const {loadProjectSettings:loadLater}=await (await anotherSession(t))('project-rules.js');
+  for(const other of [ctx,second])assert.equal((await loadLater(w.$,other)).mode,'off',`${call} ${command}`);
+  assert.equal((await readProject(w.$,ctx)).events.length,1);
+ }
+ // A project that is deleted along with nothing else does not wait for another one.
+ assert.match(await failing('read',second,'purge'),/^Deleted/);
+ // Damaged for good, a file does not stand in the way: the Gate went by the defaults there too.
+ await fs.writeFile(path(second),'not JSON');
+ assert.match((await w.command('purge all')).text,/^Deleted/);
+ assert.equal((await loadProjectSettings(w.$,ctx)).mode,'off');
+});
+
+test('a project turned off while a purge of all waits for its locks stays off',async t=>{
+ const {w,ctx}=await fresh(t),late={...ctx,projectId:'e'.repeat(64)},run=w.$.process.run;
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const {saveProjectSettings:saveElsewhere,loadProjectSettings:loadLater}=await (await anotherSession(t))('project-rules.js');
+ let waited=false;
+ w.$.process.run=async(argv,...rest)=>{if(!waited && argv[0]==='/bin/ln'){waited=true;await saveElsewhere(w.$,late,{mode:'off'});}return run(argv,...rest);};
+ assert.match((await w.command('purge all')).text,/^Deleted[^]*\(1\)/);assert.ok(waited);
+ assert.equal((await loadLater(w.$,late)).mode,'off');assert.equal((await loadLater(w.$,ctx)).mode,'enforce');
+});
+
+test('purge all keeps a new project that is turned off after deletion begins',async t=>{
+ const {w,ctx}=await fresh(t),late={...ctx,projectId:'e'.repeat(64)};
+ const working={...ctx,projectId:'f'.repeat(64),sessionId:'new-project'};
+ const elsewhere=await anotherSession(t),settings=await elsewhere('project-rules.js');
+ await emit(w.$,ctx,null,'turn.complete','old',{turnId:'old'});
+ startBackgroundCommand(w.$,ctx,'old-job');
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const run=w.$.process.run;
+ let saved=false;
+ w.$.process.run=async(argv,...rest)=>{
+  if(!saved && argv[0]==='/bin/sh' && argv[3]==='sh'){
+   saved=true;
+   await settings.updateProjectSettings(w.$,late,latest=>({...latest,mode:'off',judge:false}));
+   await emit(w.$,late,null,'turn.complete','new',{turnId:'new'});
+   await settings.saveProjectSettings(w.$,working,{mode:'observe'});
+   startBackgroundCommand(w.$,working,'new-job');
+  }
+  return run(argv,...rest);
+ };
+ const answer=await w.command('purge all');
+ assert.ok(saved);
+ assert.match(answer.text,/^Deleted/);
+ assert.equal((await settings.loadProjectSettings(w.$,late)).mode,'off');
+ assert.equal((await settings.loadProjectSettings(w.$,late)).judge,false);
+ assert.deepEqual((await readProject(w.$,late)).events.map(event=>event.data.turnId),['new']);
+ assert.equal((await readProject(w.$,ctx)).events.length,0);
+ assert.match(answer.text,/Data left in place for projects that appeared during deletion \(2\)/);
+ assert.deepEqual(backgroundCommands(ctx),[]);
+ assert.deepEqual(backgroundCommands(working).map(job=>job.id),['new-job']);
 });

@@ -109,6 +109,22 @@ test('cleanup preserves the earliest start of a session with retained agent hist
   assert.equal(recentSessions(events.filter(entry=>!removed.has(entry.id)),'p')[0].startedAt,10);
 });
 
+test('cleanup leaves the history as it was when records share a millisecond, in any order',async()=>{
+  const {prunable}=await import('../plugins/agent-arbiter/hooks/retention.js'),now=40*86400_000;
+  const base=[event('session.start',null,5),event('spawn.request',null,10,{spawnAttemptId:'a',agentType:'coder',task:'One'}),event('spawn.request',null,10,{spawnAttemptId:'a',agentType:'coder',task:'Two'}),
+    event('spawn.result',null,11,{childAgentId:'c1',spawnAttemptId:'a',status:'started'}),event('tool.request','c1',20,{tool:'Read'}),
+    event('turn.complete','c1',30,{turnId:'x',durationMs:12,reason:'answer'}),event('turn.complete','c1',30,{turnId:'y',durationMs:16,isAborted:true}),event('tool.request','c1',30,{tool:'Read'})];
+  const shown=events=>{const {task,status,durationMs,endedAt,startedAt}=sessionTimeline(events,'p','s1',{now}).agents[0];return {task,status,durationMs,endedAt,startedAt};};
+  // Which of two comes last goes by the id, so both ways round are tried.
+  for(const swapped of [false,true]){
+    const ids=[...'abcdefgh'].map(letter=>letter.repeat(64)),events=base.map((entry,index)=>({...entry,id:ids[swapped?7-index:index]}));
+    for(const list of [events,[...events].reverse()]){
+      const removed=new Set(prunable(list,now).map(entry=>entry.id));
+      assert.ok(removed.size);assert.deepEqual(shown(list.filter(entry=>!removed.has(entry.id))),shown(list));
+    }
+  }
+});
+
 test('a run counts how the calls of each tool ended and what they were for',()=>{
   const call=(tool,id,status,extra={})=>[event('tool.request','c1',30,{tool,toolCallId:id,...extra}),...(status?[event('tool.result','c1',40,{tool,toolCallId:id,status,...extra})]:[])];
   const events=[...spawn('c1','coder',10,900).slice(0,2),...call('Bash','1','completed',{names:['git','node']}),...call('Bash','2','error',{names:['node']}),

@@ -110,6 +110,19 @@ export async function namesCommit($,folder,name){
     return remotes.size===1;
   }catch{return true;}
 }
+
+export async function namesTag($,folder,name){
+  if(!/^[\w./-]+$/.test(name) || name.split('/').some(part=>!part || part==='.' || part==='..'))return false;
+  try{
+    const root=await repositoryRoot($,folder),directory=root!==null && await gitDirectory($,root);
+    const common=directory && await commonDirectory($,directory);
+    if(!common)return false;
+    const ref='refs/tags/'+name;
+    if(await isRefFile($,common+'/'+ref))return true;
+    if(!await $.fs.exists(common+'/packed-refs'))return false;
+    return (await $.fs.read(common+'/packed-refs')).split(/\r?\n/).some(line=>line.slice(line.indexOf(' ')+1)===ref);
+  }catch{return false;}
+}
 // The branch checked out in the repository a folder lies in; null when that cannot be read, or there is none.
 // The top folder of the repository this folder is in; null when there is none.
 export async function repositoryRoot($,folder){

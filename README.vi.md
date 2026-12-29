@@ -183,6 +183,8 @@ Trong **Quy tắc bảo vệ**, bạn có thể bật, tắt quy tắc có sẵn
 - **Luôn cho phép ghi vào … trong Project này**: dùng cho thư mục bạn thường xuyên ghi vào.
 - **Cho phép quy tắc này trong cả phiên**: có hiệu lực đến hết phiên, hoặc đến khi bạn đổi chế độ, sửa quy tắc đó hay đặt lại danh sách quy tắc.
 
+Với cài đặt Claude và các file được bảo vệ, lựa chọn cho phép trong phiên chỉ áp dụng cho những file cụ thể được hiển thị. Nếu thư mục hoặc kết quả tìm kiếm quyết định file nào bị tác động, lựa chọn chỉ có hiệu lực cho lần gọi hiện tại. Lệnh định dạng chạy trên cả dự án, như `prettier --write .`, và bản vá do Git tạo từ chính repo, như `git diff | git apply -R`, chỉ bị hỏi khi có quy tắc của bạn áp dụng cho file mà lệnh có thể sửa.
+
 <details>
 <summary>Ngoại lệ và giới hạn thường gặp</summary>
 
@@ -232,8 +234,8 @@ Gỡ plugin không làm mất dữ liệu. Muốn xóa, vào **Cài đặt → S
 
 | Lệnh | Xóa |
 |---|---|
-| `/arbiter purge` | Dữ liệu của dự án này. Bài học dùng chung vẫn dùng bình thường ở dự án khác. |
-| `/arbiter purge all` | Toàn bộ dữ liệu của mọi dự án trên máy, gồm cả bài học dùng chung. |
+| `/arbiter purge` | Dữ liệu của dự án này. Bài học dùng chung vẫn dùng bình thường ở dự án khác. Nếu Arbiter đang tắt ở đây thì vẫn tắt. |
+| `/arbiter purge all` | Dữ liệu Arbiter của các dự án được tìm thấy trước khi bắt đầu xóa, gồm cả bài học dùng chung. Dự án nào đang tắt Arbiter thì vẫn tắt. Dự án xuất hiện trong lúc xóa giữ nguyên dữ liệu. |
 
 Những dòng bạn tự viết trong `CLAUDE.md`, `MEMORY.md` và `ARBITER.md` được giữ nguyên. Dòng nào không rõ ai viết, Arbiter để lại và báo tên file để bạn tự kiểm tra.
 

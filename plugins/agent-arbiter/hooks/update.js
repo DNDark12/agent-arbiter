@@ -31,11 +31,13 @@ async function candidates($) {
   } catch { return [[], []]; }
 }
 
-// The same place in another checkout of the repository. Two folders of one checkout are not that.
+// The same place in another checkout of the repository: how deep in it the installation lies, else 0. Two
+// folders of one checkout are not that.
 async function otherCheckout($, session, installed) {
-  if (!await sameRepository($, session, installed)) return false;
+  if (!await sameRepository($, session, installed)) return 0;
   const here = await repositoryRoot($, session), there = await repositoryRoot($, installed);
-  return here !== there && (session.slice(here.length) + '/').startsWith(installed.slice(there.length) + '/');
+  const inside = installed.slice(there.length) + '/';
+  return here !== there && (session.slice(here.length) + '/').startsWith(inside) ? inside.length : 0;
 }
 
 // Two projects can have the same version from the same folder: the one that is open counts, or another
@@ -47,21 +49,32 @@ export async function currentInstall($) {
   try { project = trim(await $.session.root()); } catch { /* Only the installations tell. */ }
   const found = [...running, ...beside];
   const own = found.filter(entry => ['local', 'project'].includes(entry.scope) && trim(entry.projectPath));
-  let scoped = own.filter(entry => (project + '/').startsWith(trim(entry.projectPath) + '/'));
-  const resolved = new Map();
-  if(project && !scoped.length && own.length){
-    const here=trim(await realPath($,project));
-    await Promise.all(own.map(async entry => resolved.set(entry, trim(await realPath($,entry.projectPath)))));
-    scoped = own.filter(entry => (here + '/').startsWith(resolved.get(entry) + '/'));
-  }
+  // The real folders decide: a folder above the path that is shown need not lie above the project.
+  const shown = own.filter(entry => (project + '/').startsWith(trim(entry.projectPath) + '/'));
+  // depth: how near an installation is to the open folder, by the paths that chose it.
+  const depth = new Map();
+  let scoped = [];
   const personal = found.find(entry => entry.scope === 'user') ?? found.find(entry => entry.scope === 'managed');
-  // A linked worktree can lie beside its project.
-  const elsewhere = !scoped.length && !personal && project;
-  if (elsewhere) for (const entry of own) if (await otherCheckout($, project, trim(entry.projectPath))) scoped.push(entry);
+  let elsewhere = false;
+  if (project && own.length) {
+    const here=trim(await realPath($,project));
+    const real = new Map(await Promise.all(own.map(async entry => [entry, trim(await realPath($,entry.projectPath))])));
+    scoped = own.filter(entry => (here + '/').startsWith(real.get(entry) + '/'));
+    for (const entry of scoped) depth.set(entry, real.get(entry).length);
+    // A linked worktree can lie beside its project, and the displayed path may hide its Git directory.
+    if (!scoped.length && (!personal || shown.length)) {
+      for (const entry of own) {
+        const inside = await otherCheckout($, here, real.get(entry));
+        if (inside) { scoped.push(entry); depth.set(entry, inside); }
+      }
+      elsewhere = scoped.length > 0;
+      if (elsewhere && personal) return personal;
+    }
+    if (!scoped.length) for (const entry of shown) { scoped.push(entry); depth.set(entry, trim(entry.projectPath).length); }
+  }
   const runs = entry => Number(Boolean(elsewhere) && running.includes(entry));
-  const depth = entry => (resolved.get(entry) ?? trim(entry.projectPath)).length;
-  scoped.sort((left, right) => runs(right) - runs(left) || depth(right) - depth(left) ||
-    Number(right.scope === 'local') - Number(left.scope === 'local'));
+  scoped.sort((left, right) => runs(right) - runs(left) || depth.get(right) - depth.get(left) ||
+    Number(right.scope === 'local') - Number(left.scope === 'local') || Number(shown.includes(right)) - Number(shown.includes(left)));
   return scoped[0] ?? personal ?? null;
 }
 

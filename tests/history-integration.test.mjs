@@ -17,6 +17,13 @@ async function eventually(read, expected) {
   }
 }
 
+async function clearSession(hooks, $, cwd, previous, next, swap) {
+  const pass = async event => event;
+  await hooks.get('classic.SessionEnd')?.($,{reason:'clear',session_id:previous,cwd},pass);
+  swap(next);
+  await hooks.get('classic.SessionStart')?.($,{source:'clear',session_id:next,cwd},pass);
+}
+
 test('a call that left something running has no outcome until that is reported, whatever started it',async t=>{
   const {register}=await import('../plugins/agent-arbiter/hooks/register.js'),{$}=await world(t),ctx=await observationContext($),hooks=new Map();
   $.ui={...$.ui,invalidate(){}};register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
@@ -100,8 +107,7 @@ test('a background command stays visible after clear and a reported final status
   register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
   const prior=await observationContext($);
   await hooks.get('tool.call')($,{tool:'Bash',tool_use_id:'clear-call',command:'npm test'},async()=>({result:{backgroundTaskId:'left-running'}}));
-  session='after-clear';
-  await hooks.get('session.start')($,{source:'clear'},async event=>event);
+  await clearSession(hooks,$,prior.root,session,'after-clear',id=>{session=id;});
   const current=await observationContext($);
   assert.deepEqual(backgroundCommands(current).map(job=>job.id),['left-running']);
   assert.equal(backgroundCommands(current,Date.now()+60*60*1000)[0].uncertain,true);
@@ -110,6 +116,23 @@ test('a background command stays visible after clear and a reported final status
   assert.equal(backgroundCommands(current).length,0);
   const outcomes=async()=>(await readProject($,prior)).events.filter(event=>event.kind==='tool.background').map(event=>[event.sessionId,event.data.toolCallId,event.data.status]);
   await eventually(outcomes,[['before-clear','clear-call','completed']]);
+});
+
+test('clearing an idle session does not borrow a background command from another session',async t=>{
+  const {register}=await import('../plugins/agent-arbiter/hooks/register.js');
+  const {$}=await world(t),hooks=new Map();
+  let session='working-session';
+  $.session.id=async()=>session;$.session.version=async()=>({version:'2.1.358'});$.session.model=async()=>null;
+  $.command={register:async()=>{}};
+  $.ui={...$.ui,invalidate(){}};
+  register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
+  const prior=await observationContext($);
+  await hooks.get('tool.call')($,{tool:'Bash',tool_use_id:'other-call',command:'npm test'},async()=>({result:{backgroundTaskId:'other-job'}}));
+  session='idle-session';
+  await clearSession(hooks,$,prior.root,session,'cleared-idle-session',id=>{session=id;});
+  await hooks.get('session.start')($,{source:'clear'},async event=>event);
+  assert.deepEqual(backgroundCommands(await observationContext($)),[]);
+  assert.deepEqual(backgroundCommands(prior).map(job=>job.id),['other-job']);
 });
 
 test('a call recorded by 1.7.14 and seen again after the update is no conflict',async t=>{

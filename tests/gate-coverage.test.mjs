@@ -7,6 +7,7 @@ import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {enforceTool} from '../plugins/agent-arbiter/hooks/gate.js';
+import {readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {analyzeBash} from '../plugins/agent-arbiter/hooks/bash-risk.js';
 
 // A project as a person has one: the built-in rules as they come, Claude's own folder elsewhere, and
@@ -39,6 +40,20 @@ test('pushing or deleting a tag is a push, whatever way it is written, and no pu
  await all((await project(t,{rules:[deny('**','git.push')]})).run,'blocked',tags);
  await all((await project(t,{rules:[deny('main','git.push')]})).run,'runs',tags.slice(0,7));
  await all((await project(t)).run,'runs',tags);
+});
+
+test('tag namespace rules cover explicit, resolved, and bulk tag pushes',async t=>{
+ const tag='release-fixture',ref='refs/tags/'+tag;
+ const {w,run}=await project(t,{rules:[deny(ref,'git.push'),deny('refs/tags/locked-*','git.force-push')]});
+ for(const name of [tag,'locked-fixture'])await w.$.fs.write(w.root+'/.git/refs/tags/'+name,'1'.repeat(40)+'\n');
+ await all(run,'blocked',[
+  'git push origin '+tag,'git push origin '+ref,'git push origin tag '+tag,
+  'git push origin --tags','git push origin branch-fixture --follow-tags','git push --force origin --tags',
+  'git push --force origin locked-fixture','git push origin '+tag+':'+tag,'git push --delete origin '+tag,'git push origin :'+tag,'git push --force origin locked-fixture:locked-fixture',
+  'git tag locked-new && git push --force origin locked-new',
+ ]);
+ await all((await project(t,{rules:[deny('refs/tags/*','git.push')]})).run,'blocked',['git tag v2.0 && git push origin v2.0','git tag -a v2.0 -m x; git push origin v2.0']);
+ await all(run,'runs',['git push origin HEAD:refs/heads/'+tag,'git push origin HEAD:refs/tags/another-fixture']);
 });
 
 test('deleting a branch on the remote asks as deleting one here does',async t=>{
@@ -149,7 +164,7 @@ test('the names a listing or a search can hand on decide whether a protected fil
  await all((await project(t,{files:['ARBITER.md','src/a.js']})).run,'runs',quiet.filter(command=>!/^rg -l x/.test(command)));
  await all((await project(t,{files:['CLAUDE.md','src/a.js']})).run,'runs',['git ls-files | xargs sed -i s/a/b/','sed -i s/a/b/ *','rm *.md','echo x > CLAUDE.md']);
  const protectedProject=await project(t,{files:['.claude/settings.json','.claude/agents/one.md','src/a.js']});
- await all(protectedProject.run,'asks',['find . -name settings.json -exec rm {} \\;','find . -name settings.json | xargs sed -i s/a/b/','find . -name "*.json" | xargs sed -i s/a/b/','find . -type f | xargs sed -i s/a/b/','find . -name one.md -exec sed -i s/a/b/ {} +']);
+ await all(protectedProject.run,'asks each time',['find . -name settings.json -exec rm {} \\;','find . -name settings.json | xargs sed -i s/a/b/','find . -name "*.json" | xargs sed -i s/a/b/','find . -type f | xargs sed -i s/a/b/','find . -name one.md -exec sed -i s/a/b/ {} +']);
  await all(protectedProject.run,'asks each time',['find . -name settings.json -delete','git ls-files | xargs sed -i s/a/b/',
   'grep -rl x . | xargs sed -i s/a/b/','git ls-files ".claude/*" | xargs sed -i s/a/b/','git grep -l x | xargs sed -i s/a/b/','rg -l --hidden x | xargs sed -i s/a/b/']);
  const withRules=await project(t,{files:['ARBITER.md','src/a.js']});
@@ -241,7 +256,7 @@ test('files a list, a wildcard or read hands to git checkout are files',async t=
 
 test('a search that is told its folder looks there, hidden or not',async t=>{
  const {run}=await project(t,{files:['src/a.js','.claude/settings.json','docs/a.md']});
- await all(run,'asks',["find .c* -name settings.json -exec rm {} +","find .c* -name settings.json -exec sed -i s/a/b/ {} +","find [.]claude -name settings.json -exec rm {} +"]);
+ await all(run,'asks each time',["find .c* -name settings.json -exec rm {} +","find .c* -name settings.json -exec sed -i s/a/b/ {} +","find [.]claude -name settings.json -exec rm {} +"]);
  await all(run,'asks each time',['find .c* -name settings.json -delete','fd json .claude | xargs sed -i s/a/b/','fdfind settings .claude | xargs rm','rg --files .claude | xargs sed -i s/a/b/']);
  await all(run,'runs',['fd js src | xargs sed -i s/a/b/','fd json | xargs sed -i s/a/b/']);
 });
@@ -436,7 +451,7 @@ test('a set of letters is read whole, however it is written',async t=>{
 
 test('a copy that is given the name of a settings file is asked about before that file is there',async t=>{
  const {run}=await project(t,{files:['docs/a.md','.claude/settings','ARBITER','src/a.js'],folders:['out']});
- await all(run,'asks',['find . -name ARBITER -exec cp {} {}.md \\;','find .claude -name settings -exec cp {} {}.json \\;','find . -name settings -exec cp {} {}.json \\;','find . -name ARBITER | xargs -I{} cp {} {}.md']);
+ await all(run,'asks each time',['find . -name ARBITER -exec cp {} {}.md \\;','find .claude -name settings -exec cp {} {}.json \\;','find . -name settings -exec cp {} {}.json \\;','find . -name ARBITER | xargs -I{} cp {} {}.md']);
  await all(run,'runs',['find . -name ARBITER -exec cp {} {}.bak \\;','find . -name a.md -exec cp {} {}.bak \\;','find src -name settings -exec cp {} {}.json \\;']);
 });
 
@@ -450,13 +465,14 @@ test('a copy named after a wildcard is asked about when it becomes a settings fi
  const files=['docs/a.md','.claude/settings','.claude/agents/two','.claude/agents/one.md','ARBITER','src/a.js'];
  const {run}=await project(t,{files,folders:['out']});
  await all(run,'asks each time',['ls | xargs -I{} cp {} {}.md']);
- await all(run,'asks',['find . -name "A*" -exec cp {} {}.md \\;','find . -name "ARBITE?" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.md \\;','find .claude -name "sett*" -exec cp {} {}.json \\;','find . -type f -exec cp {} {}.json \\;',
-  'find . -name two -exec cp {} {}.md \\;','find .claude -name "t*" -exec cp {} {}.md \\;','for f in *; do cp "$f" "$f.md"; done','for f in A*; do cp "$f" "$f.md"; done','for f in A*R; do cat "$f" > "$f.md"; done','for f in .claude/s*; do cp "$f" "$f.json"; done']);
+ await all(run,'asks each time',['find . -name "A*" -exec cp {} {}.md \\;','find . -name "ARBITE?" -exec cp {} {}.md \\;','find . -type f -exec cp {} {}.md \\;','find .claude -name "sett*" -exec cp {} {}.json \\;','find . -type f -exec cp {} {}.json \\;',
+  'find . -name two -exec cp {} {}.md \\;','find .claude -name "t*" -exec cp {} {}.md \\;']);
+ await all(run,'asks*',['for f in *; do cp "$f" "$f.md"; done','for f in A*; do cp "$f" "$f.md"; done','for f in A*R; do cat "$f" > "$f.md"; done','for f in .claude/s*; do cp "$f" "$f.json"; done']);
  await all(run,'runs',['find . -name "A*" -exec cp {} {}.bak \\;','find . -type f -exec cp {} {}.bak \\;','find . -name "*.js" -exec cp {} {}.md \\;','find src -type f -exec cp {} {}.md \\;','find docs -name "*" -exec cp {} {}.json \\;','find . -maxdepth 1 -name "sett*" -exec cp {} {}.json \\;',
   'find . -name data -exec cp {} {}.md \\;','for f in *; do cp "$f" "$f.bak"; done','for f in src/*; do cp "$f" "$f.md"; done','for f in d*; do cp "$f" "$f.md"; done']);
  // In the text of a script as well.
  for(const [find,ext] of [['find . -name settings','json'],['find .claude -name two','md'],['find . -type f','json'],['find .claude -name "sett*"','json'],['find . -name ARBITER','md']])
-  await all(run,'asks',[`${find} -exec sh -c 'cp {} {}.${ext}' \\;`,`${find} -exec sh -c 'cp "{}" "{}.${ext}"' \\;`,`${find} -exec bash -c 'cat {}>{}.${ext}' \\;`,`${find} | xargs -I% sh -c 'cp -- % %.${ext}; ls'`]);
+  await all(run,'asks*',[`${find} -exec sh -c 'cp {} {}.${ext}' \\;`,`${find} -exec sh -c 'cp "{}" "{}.${ext}"' \\;`,`${find} -exec bash -c 'cat {}>{}.${ext}' \\;`,`${find} | xargs -I% sh -c 'cp -- % %.${ext}; ls'`]);
  await all(run,'runs',["find . -type f -exec sh -c 'cp {} {}.bak' \\;","find src -name '*.js' -exec sh -c 'cp {} {}.md' \\;"]);
  // Without a file of that name nothing becomes one.
  const none=await project(t,{files:['docs/a.md','src/a.js','notes'],folders:['out']});
@@ -617,6 +633,50 @@ test('patching a file is a write and unresolved patch targets require approval',
  await all(run,'runs',['git apply --check fix.patch','patch --dry-run src/a.js fix.patch']);
 });
 
+test('patch approval uses the files named by a readable patch before asking about protected settings',async t=>{
+ const {w,run}=await project(t,{files:['src/a.js','.claude/settings.json']});
+ const patch=name=>`diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`;
+ await w.$.fs.write(w.root+'/plain.patch',patch('src/a.js'));
+ await w.$.fs.write(w.root+'/mixed.patch',patch('src/a.js')+patch('.claude/settings.json'));
+ await all(run,'runs',[
+  'git apply plain.patch','patch -p1 < plain.patch','patch -p1 -i plain.patch',
+  "git apply --include='src/*' mixed.patch",'git apply --directory=src mixed.patch','git apply --directory=src pending.patch',
+  "git apply <<'END_PATCH'\n"+patch('src/a.js')+'END_PATCH',
+ ]);
+ await all(run,'asks*',['git apply mixed.patch','patch -p1 < mixed.patch']);
+});
+
+test('a patch is judged by the files it changes, whatever it does to them and however it is handed over',async t=>{
+ const {w,run}=await project(t,{files:['src/a.js','docs/a.md','.claude/settings.json','.claude/hooks/a.sh']}),put=(name,text)=>w.$.fs.write(w.root+'/'+name,text);
+ await put('.git/HEAD','ref: refs/heads/main\n');
+ const edit=(name,git=true)=>(git?`diff --git a/${name} b/${name}\n`:'')+`--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-x\n+y\n`,settings='.claude/settings.json';
+ const rename=to=>`diff --git a/src/a.js b/${to}\nsimilarity index 100%\nrename from src/a.js\nrename to ${to}\n`;
+ const mail=text=>'From 0123456789 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n\n---\n one file | 2 +-\n\n'+text+'-- \n2.50.0\n';
+ for(const [name,text] of Object.entries({plain:edit('src/a.js'),bad:edit(settings),mail:mail(edit('src/a.js')),badmail:mail(edit(settings)),rename:rename('src/b.js'),badrename:rename(settings),
+  made:'diff --git a/src/n.js b/src/n.js\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/n.js\n@@ -0,0 +1 @@\n+x\n',
+  mode:'diff --git a/src/a.js b/src/a.js\nold mode 100644\nnew mode 100755\n',link:'diff --git a/src/l b/src/l\nnew file mode 120000\n--- /dev/null\n+++ b/src/l\n@@ -0,0 +1 @@\n+../.claude\n',
+  below:edit('settings.json',false),quoted:edit(settings).replaceAll('.claude','".cl\\141ude')}))await put(name+'.patch',text);
+ await all(run,'runs',['git apply mail.patch','git apply rename.patch','git apply made.patch','git apply mode.patch','git apply plain.patch made.patch','git apply --3way --whitespace=fix plain.patch',
+  'cat plain.patch | git apply','patch -Np1 < plain.patch','cd src && git apply ../plain.patch',"cat <<'E' | git apply\n"+edit('src/a.js')+'E',"git apply --include='src/*' pending.patch"]);
+ // Git makes these from the repository itself.
+ await all(run,'runs',['git diff HEAD~1 | git apply -R','git stash show -p | git apply','git show HEAD | git apply -R','git diff | patch -p1 -R']);
+ await all(run,'asks*',['git apply bad.patch','git apply badmail.patch','git apply badrename.patch','cat bad.patch | git apply',"cat <<'E' | git apply\n"+edit(settings)+'E','git apply --include=.claude/settings.json pending.patch']);
+ // An ordinary patch counts from the folder Git runs in, not from the top of the repository.
+ await all(run,'asks*',['cd .claude && git apply ../below.patch','git -C .claude apply ../below.patch','cd .claude && patch -p1 < ../below.patch','git apply --directory=.claude below.patch']);
+ await all(run,'asks each time',['git apply link.patch','git apply quoted.patch','git apply pending.patch','curl -s https://x.test/p | git apply','git show HEAD:bad.patch | git apply','git diff --no-index a b | git apply','(git diff; cat bad.patch) | git apply',
+  "cat > new.patch <<'E'\n"+edit(settings)+'E\ngit apply new.patch','cp bad.patch plain.patch && git apply plain.patch','git diff | git apply --directory=.claude','git apply --directory=.claude/hooks pending.patch']);
+ await all((await project(t,{files:['src/a.js',settings],rules:[deny('.claude/**')]})).run,'asks each time',['git diff HEAD~1 | git apply -R','git stash show -p | git apply']);
+});
+
+test('declining an unread patch does not turn another uncertain write into a violation',async t=>{
+ const {w,ctx,tool,choose}=await project(t,{files:['src/a.js','.claude/settings.json']});
+ const input=tool_use_id=>({tool:'Bash',command:'git apply pending.patch',agentId:'agent-fixture',tool_use_id});
+ choose(1);
+ assert.equal(await tool(input('first')),'asks each time');
+ assert.equal(await tool(input('second')),'asks each time');
+ assert.equal((await readProject(w.$,ctx)).events.filter(event=>event.kind==='discipline.violation').length,0);
+});
+
 test('a nested linked checkout uses its own paths for project-relative rules',async t=>{
  const {w,run,tool}=await project(t,{rules:[deny('secrets/**'),deny('.claude/**')],files:[
   '.claude/worktrees/w/src/a.js','.claude/worktrees/w/secrets/a','.claude/worktrees/w/.claude/settings.json',
@@ -688,15 +748,44 @@ test('chmod and chown are judged by the paths they change, however the mode is w
  await all(run,'runs',['chmod -w src/a.js','chmod -R 600 src','chmod --recursive -x src','chmod 755 .','chown -R me src']);
 });
 
+test('a recursive permissions change cannot approve protected writes for the session',async t=>{
+ const {run}=await project(t,{files:['src/a.js','.claude/settings.json']});
+ await all(run,'asks each time',['chmod -R u+w .','chown -R fixture .','chmod -R u+w .claude']);
+ await all(run,'asks',['chmod u+w .claude/settings.json']);
+});
+
+test('session approval for an explicit protected file is limited to that file',async t=>{
+ const {run,choose}=await project(t,{files:['.claude/settings.json','.claude/settings.local.json']});
+ choose(1);
+ assert.equal(await run('chmod u+w .claude/settings.json'),'asks');
+ assert.equal(await run('chmod u+w .claude/settings.json'),'runs');
+ choose(0);
+ assert.equal(await run('chmod u+w .claude/settings.local.json'),'asks');
+});
+
 test('a formatter given a folder is asked about when a rule covers a file it would rewrite there',async t=>{
  const files=['src/a.js','lib/a.js','.claude/settings.json','.env','docs/a.md'],built=await project(t,{files});
- await all(built.run,'asks*',['prettier --write .','prettier -w .claude','npx prettier -w .claude/settings.json','eslint src -o .claude/settings.json']);
+ // Going over the whole project is everyday work: only a rule of the person's own is asked about.
+ await all(built.run,'runs',['prettier --write .','git ls-files | xargs npx prettier --write','npx prettier --write $(git diff --name-only)',`npx prettier --write $(git diff --name-only | grep -E '\\.(ts|js)$')`]);
+ await all((await project(t,{files,rules:[deny('.claude/**')]})).run,'asks each time',['prettier --write .','git ls-files | xargs npx prettier --write','npx prettier --write $(git diff --name-only)']);
+ await all(built.run,'asks*',['npx prettier --write $(cat list.txt)','git ls-files | xargs sed -i s/a/b/','prettier --write . && echo x > .claude/settings.json']);
+ await all(built.run,'asks*',['prettier -w .claude','npx prettier -w .claude/settings.json','eslint src -o .claude/settings.json']);
  // eslint rewrites code only.
  await all(built.run,'runs',['eslint --fix .','eslint --fix','prettier -w src docs','prettier --check .','prettier .']);
  const {run}=await project(t,{files:files.filter(name=>!name.startsWith('.claude')),rules:[deny('lib/**'),deny('**/.env')]});
  await all(run,'blocked',['prettier --write lib/a.js','prettier -w lib/a.js','eslint --fix lib/a.js','prettier --write "lib/**/*.js"']);
  await all(run,'asks each time',['prettier --write .','prettier --write lib','prettier -w src lib','eslint --fix lib','eslint . --fix','eslint --fix','cd lib && npx eslint --fix .']);
  await all(run,'runs',['prettier --write src','prettier -w docs','eslint --fix src','eslint --fix-dry-run lib','eslint lib','prettier -l lib']);
+});
+
+test('formatter approval respects a literal directory exclusion in Prettier’s ignore file',async t=>{
+ const {w,run}=await project(t,{files:['src/a.js','.claude/settings.json'],rules:[deny('.claude/**')]});
+ await w.$.fs.write(w.root+'/.prettierignore','/.claude/\n');
+ await w.$.fs.write(w.root+'/different.ignore','src/\n');
+ await all(run,'runs',['npx prettier --write .','prettier --write .claude/settings.json']);
+ await all(run,'asks*',['prettier --ignore-path different.ignore --write .']);
+ await w.$.fs.write(w.root+'/.prettierignore','/.claude/*\n!/.claude/settings.json\n');
+ await all(run,'asks*',['prettier --write .']);
 });
 
 test('rsync is a removal under each of its delete options',async t=>{
@@ -709,4 +798,86 @@ test('a script given to a shell has the temporary folder of the shell around it'
  const {run}=await project(t);
  await all(run,'runs',[`bash -c 'npm test > $TMPDIR/out.txt 2>&1'`,`sh -c 'cp src/a.js "$TMPDIR/b"'`,`bash -c 'echo "$1" > "$TMPDIR/b"' _ text`,`bash -c "sh -c 'echo x > \\$TMPDIR/b'"`]);
  await all(run,'asks*',[`export TMPDIR=.claude; bash -c 'echo x > $TMPDIR/settings.json'`,`TMPDIR=.claude bash -c 'echo x > $TMPDIR/settings.json'`]);
+});
+
+test('a script in a shell has no temporary folder where the words before it change that',async t=>{
+ const {run}=await project(t),write=`bash -c 'echo x > $TMPDIR/settings.json'`;
+ await all(run,'asks*',[`env TMPDIR=.claude ${write}`,`env "TMPDIR"=.claude ${write}`,`env TMP"DIR"=.claude ${write}`,`env TMP\\DIR=.claude ${write}`,`env 'TMPDIR=.claude' ${write}`,`env A=1 TMP"DIR"=.claude ${write}`,
+  `nice env TMP"DIR"=.claude ${write}`,`V=TMPDIR; env $V=.claude ${write}`,`sudo TMP"DIR"=.claude ${write}`,`env -S 'TMPDIR=.claude' ${write}`,`bash -c 'env TMP"DIR"=.claude sh -c "echo x > \\$TMPDIR/settings.json"'`,
+  `env -i ${write}`,`env - ${write}`,`env -vi ${write}`,`env --ignore-environment ${write}`,`env -u TMPDIR ${write}`,`env -uTMP"DIR" ${write}`,`env --unset=TMP"DIR" ${write}`,
+  `export TMP"DIR"=.claude; echo x > $TMPDIR/settings.json`,`export TMP"DIR"=.claude; ${write}`,`read TMP"DIR" <<< .claude; echo x > $TMPDIR/settings.json`,
+  `V=DIR; export TMP$V=.claude; echo x > $TMPDIR/settings.json`,`V=DIR; env TMP$V=.claude ${write}`,`V=DIR; env "TMP\${V}"=.claude ${write}`,`bash -c 'V=DIR; env TMP$V=.claude sh -c "echo x > \$TMPDIR/settings.json"'`,
+  `V=A; env $V=1 bash -c 'echo x > .claude/settings.json'`,
+  `env TMP"DIR"=.claude watch 'echo x > $TMPDIR/settings.json'`,`TMPDIR=.claude npx -c 'echo x > $TMPDIR/settings.json'`]);
+ await all(run,'runs',[`env A=1 bash -c 'echo x > $TMPDIR/x'`,`env "A"=1 bash -c 'echo x > $TMPDIR/x'`,`V=1; env A=$V bash -c 'echo x > $TMPDIR/x'`,`env -C src bash -c 'echo x > $TMPDIR/x'`,`timeout 5 bash -c 'echo x > $TMPDIR/x'`,`nice -n 5 sh -c 'echo x > $TMPDIR/x'`,
+  `echo "$TMPDIR"; echo x > "$TMPDIR/x"`,
+  `env PATH="$PATH:/x" bash -c 'echo x > $TMPDIR/x'`,`node a.js --out=$TMPDIR/x > $TMPDIR/log`]);
+});
+
+test('a rule that names the worktrees holds in a linked worktree too, from the main checkout',async t=>{
+ const linked=async rules=>{
+  const p=await project(t,{rules,files:['src/a.js','.claude/worktrees/w/src/a.js','.claude/worktrees/w/docs/a.md','.claude/worktrees/v/src/a.js','.claude/worktrees/v/docs/a.md']});
+  await p.w.$.fs.write(p.w.root+'/.git/HEAD','ref: refs/heads/main\n');
+  for(const name of ['w','v']){
+   const tree=p.w.root+'/.claude/worktrees/'+name,entry=p.w.root+'/.git/worktrees/'+name;
+   await p.w.$.fs.write(tree+'/.git','gitdir: '+entry+'\n');
+   for(const [file,text] of [['gitdir',tree+'/.git\n'],['commondir','../..\n'],['HEAD','ref: refs/heads/'+name+'\n']])await p.w.$.fs.write(entry+'/'+file,text);
+  }
+  return {...p,write:path=>p.tool({tool:'Write',file_path:p.w.root+'/'+path,content:'x'})};
+ };
+ for(const target of ['.claude/worktrees/**','.claude/worktrees/w/src/**','.claude/worktrees/*/src/**','.claude/*/w/src/**','.claude/worktrees/w/src/a.js','.Claude/Worktrees/w/**','.claude/work*/**']){
+  const p=await linked([deny(target),deny(target,'fs.remove')]);
+  assert.equal(await p.write('.claude/worktrees/w/src/a.js'),'blocked',target);
+  await all(p.run,'blocked',['echo x > .claude/worktrees/w/src/a.js','rm .claude/worktrees/w/src/a.js','mv .claude/worktrees/w/src/a.js b.js','cd .claude/worktrees/w && touch src/a.js','rm -rf .claude/worktrees/w/src','rm -rf .claude/worktrees']);
+  await all(p.run,'runs',['echo x > src/a.js']);
+ }
+ // Only the worktree it names, and by the paths in a worktree for every other rule.
+ const one=await linked([deny('.claude/worktrees/w/**')]);
+ assert.equal(await one.write('.claude/worktrees/v/src/a.js'),'runs');
+ for(const target of ['.claude/**','.claude/*/**','.claude/**/src/**']){const p=await linked([deny(target)]);assert.equal(await p.write('.claude/worktrees/w/src/a.js'),'runs',target);}
+ const src=await linked([deny('src/**')]);
+ assert.equal(await src.write('.claude/worktrees/w/src/a.js'),'blocked');assert.equal(await src.write('.claude/worktrees/w/docs/a.md'),'runs');
+});
+
+test('a script a shell reads from its input has the temporary folder that shell is given',async t=>{
+ const {run}=await project(t),body=`<<'EOF'\necho x > $TMPDIR/settings.json\nEOF`;
+ await all(run,'asks*',[`TMPDIR=.claude bash ${body}`,`env TMP"DIR"=.claude sh ${body}`,`export TMPDIR=.claude; bash ${body}`,`export TMPDIR=.claude\nbash -s ${body}`,`echo 'echo x > $TMPDIR/settings.json' | TMPDIR=.claude bash`,`TMPDIR=.claude bash <<< 'echo x > $TMPDIR/settings.json'`]);
+ await all(run,'runs',[`bash ${body}`,`echo 'echo x > $TMPDIR/x' | sh`,`A=1 bash ${body}`,`bash <<'EOF'\nmkdir -p "$TMPDIR/a"\ncp src/a.js "$TMPDIR/a/"\nEOF`]);
+});
+
+test('a variable whose name only the shell knows may be any variable',async t=>{
+ const {run}=await project(t),write='echo x > $TMPDIR/settings.json';
+ await all(run,'asks*',[`bash -c 'V=DIR; export TMP$V=.claude; ${write}'`,`bash -c 'declare -x "TMP\${V}"=.claude; ${write}'`,`V=DIR; declare TMP$V=.claude; ${write}`,`V=DIR; printf -v TMP$V .claude; ${write}`,`V=DIR; read TMP$V <<< .claude; ${write}`,`V=DIR; read -r "TMP$V" <<< .claude; ${write}`,`V=DIR; command export TMP$V=.claude; ${write}`,`builtin export TMP"DIR"=.claude; ${write}`,`D=/tmp/a; command export D=.claude; echo x > $D/settings.json`,`D=/tmp/a; builtin source ./env.sh; echo x > $D/settings.json`,
+  `command -p export TMP"DIR"=.claude; ${write}`,`command -- export TMP$V=.claude; ${write}`,`command -p . ./env.sh; ${write}`,`A=1 eval "$X"; ${write}`,`V=TMP"DIR"=.claude; export "$V"; ${write}`,`V=TMP"DIR"=.claude; export $V; ${write}`,`V=TMP"DIR"=.claude; declare -x "$V"; ${write}`,
+  `export "\${A[@]}"; ${write}`,`declare -n R=TMP$V; R=.claude; ${write}`,`typeset -n R=$X; R=.claude; ${write}`,`declare -n R=D; D=/tmp/a; R=.claude; echo x > $D/settings.json`,`V=WD; export P$V=.claude; echo x > $PWD/settings.json`,`export P"W"D=.claude; echo x > $PWD/settings.json`,`export H"OM"E=.claude; echo x > $HOME/settings.json`,`V=DIR; declare -p A TMP$V=.claude; ${write}`,`wait -n -p TMP"DIR"; ${write}`,`export $(echo TMP"DIR"=.claude); ${write}`,`export $(cat <<< TMP"DIR"=.claude); ${write}`,
+  `D=/tmp/a; V=D; export $V=.claude; echo x > $D/settings.json`,`D=/tmp/a; for V in D; do echo x > $D/settings.json; export $V=.claude; done`]);
+ await all(run,'runs',['curl -s "$BASE/api?page=1" > $TMPDIR/out.json','curl -s $URL?x=1 -o $TMPDIR/out.json','psql "$DB?sslmode=require" -c "select 1" > $TMPDIR/x','echo "$A=$B" > $TMPDIR/x','$BIN/run --a=b > $TMPDIR/log','printf "%s=%s" "$A" "$B" > $TMPDIR/x',
+  'export A="$B" && npm test > $TMPDIR/x','read -p "$PROMPT" answer; echo x > $TMPDIR/x','command -v node; echo x > $TMPDIR/x','command -p ls; echo x > $TMPDIR/x','echo "$PWD"; echo x > $PWD/src/a.js','export A="$B"; echo x > $PWD/src/a.js','export $(cat .env | xargs); echo x > $PWD/src/a.js','export -n A; echo x > $TMPDIR/x','declare -i N=1; echo x > $TMPDIR/x','declare -p "$A"; echo x > $TMPDIR/x','typeset -f "$F"; echo x > $TMPDIR/x','export A B; echo x > $TMPDIR/x','export $(cat .env | xargs); npm test > $TMPDIR/x','export $(grep -v "^#" .env | xargs) && npm test > $TMPDIR/x',`curl "$BASE/a?b=c" | bash -c 'cat > $TMPDIR/x'`]);
+});
+
+test('the command after variables that env takes from elsewhere is judged',async t=>{
+ const {run}=await project(t,{rules:[deny('lib/**')],files:['src/a.js','lib/a.js','.claude/settings.json']});
+ await all(run,'blocked',['env $(cat .env) touch lib/a.js','env $(cat .env | xargs) A=1 touch lib/a.js','env $VARS touch lib/a.js','env "$@" touch lib/a.js','env "${VARS[@]}" touch lib/a.js','env `cat .env` touch lib/a.js']);
+ await all(run,'asks*',[`env $(cat .env) bash -c 'echo x > .claude/settings.json'`,'env $VARS rm -rf src','env -u A $(cat .env) rm -rf src','env -- $VARS rm -rf src','env -u A -- A=1 $VARS rm -rf src','env -- A=1 rm -rf src']);
+ await all(run,'runs',['env $(cat .env) npm start','env $(cat .env | xargs) node src/a.js','env $CMD','env "$CMD" lib/a.js','env $(cat .env)','env $VARS cat lib/a.js']);
+});
+
+test('the question names a file of a worktree by its path from the folder that is open',async t=>{
+ const rule=action=>({...deny('.claude/worktrees/**',action),effect:'ask'}),{w,ctx,run}=await project(t,{rules:[rule('file.write'),rule('git.discard')],files:['src/a.js','.claude/worktrees/w/src/a.js']});
+ const tree=w.root+'/.claude/worktrees/w',entry=w.root+'/.git/worktrees/w';let question='';
+ await w.$.fs.write(w.root+'/.git/HEAD','ref: refs/heads/main\n');await w.$.fs.write(tree+'/.git','gitdir: '+entry+'\n');
+ for(const [file,text] of [['gitdir',tree+'/.git\n'],['commondir','../..\n'],['HEAD','ref: refs/heads/w\n']])await w.$.fs.write(entry+'/'+file,text);
+ const ask=w.$.ui.ask;w.$.ui.ask=async(text,options)=>{question=text;return ask(text,options);};
+ const asked=async(event,at=ctx)=>{question='';await enforceTool(w.$,at,event,{},'q'+Math.random());return / wants to: ([^\n]*)\.(?:\n|$)/.exec(question)?.[1];};
+ assert.equal(await asked({tool:'Write',file_path:tree+'/src/a.js',content:'x'}),'file.write on .claude/worktrees/w/src/a.js');
+ assert.equal(await asked({tool:'Bash',command:'echo x > .claude/worktrees/w/src/a.js'}),'file.write on .claude/worktrees/w/src/a.js');
+ assert.match(await asked({tool:'Bash',command:'rm -rf .claude/worktrees/w/src'}),/fs\.remove on \.claude\/worktrees\/w\/src/);
+ assert.match(await asked({tool:'Bash',command:'git worktree remove --force .claude/worktrees/w'}),/fs\.remove on \.claude\/worktrees\/w\b/);
+ assert.match(await asked({tool:'Write',file_path:tree+'/.claude/settings.json',content:'{}'}),/file\.protected on \.claude\/worktrees\/w\/\.claude\/settings\.json/);
+ assert.match(await asked({tool:'Bash',command:'git -C .claude/worktrees/w checkout -- src/a.js'}),/git\.discard on \.claude\/worktrees\/w\/src\/a\.js/);
+ await run('cp -R src .claude/worktrees/w/new');assert.match(question,/put into \.claude\/worktrees\/w\/new may/);
+ // From inside the worktree its own paths are short.
+ await saveProjectSettings(w.$,ctx,{rules:[{...deny('src/**'),effect:'ask'}]});
+ assert.equal(await asked({tool:'Write',file_path:tree+'/src/a.js',content:'x'},{...ctx,root:tree}),'file.write on src/a.js');
+ assert.equal(await asked({tool:'Write',file_path:w.root+'/src/a.js',content:'x'}),'file.write on src/a.js');
 });

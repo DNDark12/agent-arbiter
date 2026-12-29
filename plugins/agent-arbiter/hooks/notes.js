@@ -87,13 +87,13 @@ export function backgroundOwner(ctx,id){
   return [...background.values()].find(item=>item.id===id && item.running && visibleBackground(item,ctx))?.ctx ?? ctx;
 }
 
-// A clear event may assign a new session ID. Carry work forward only when the
-// same checkout and ledger generation identify one previous session.
-export function carryBackgroundCommands(ctx){
-  const candidates=[...background.values()].filter(item=>item.running && item.scope===backgroundScope(ctx) &&
-    item.ctx.mark===ctx.mark && Date.now()-item.observedAt<BACKGROUND_DISPLAY_MS);
-  const sessions=new Set(candidates.map(item=>item.continuedIn ?? item.ctx.sessionId));
-  if(sessions.size===1 && !sessions.has(ctx.sessionId))for(const item of candidates)item.continuedIn=ctx.sessionId;
+// The conversation swap tells us which session was cleared, even when another session has work here.
+export function carryBackgroundCommands(ctx,previousSessionId){
+  const scope=backgroundScope(ctx),now=Date.now();
+  for(const item of background.values()){
+    if(item.running && (item.continuedIn ?? item.ctx.sessionId)===previousSessionId &&
+      item.scope===scope && item.ctx.mark===ctx.mark && now-item.observedAt<BACKGROUND_DISPLAY_MS)item.continuedIn=ctx.sessionId;
+  }
 }
 
 // Newest first by the start shown: one moved to the background late may have started before others.
@@ -216,11 +216,11 @@ export function endActorActivity($, ctx, actor, now = Date.now()) {
   return Promise.all(saves);
 }
 
-export function forgetActivity(ctx, all = false) {
+export function forgetActivity(ctx, projectIds = [ctx.projectId]) {
+  const projects = new Set(projectIds);
   const matches = scope => {
-    if (all) return true;
     const [archive, project] = JSON.parse(scope);
-    return archive === ctx.archiveRoot && project === ctx.projectId;
+    return archive === ctx.archiveRoot && projects.has(project);
   };
   for (const [key, item] of active) {
     if (matches(item.scope)) active.delete(key);

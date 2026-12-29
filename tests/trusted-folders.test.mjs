@@ -405,12 +405,12 @@ test('a test, a sed pattern, a commit message or a new temporary file is not tak
 });
 
 test('a session answer about Claude settings does not cover a path only the shell knows',async t=>{
- const {w,ctx}=await fresh(t);w.answer=()=>text('ask.session');
+ const {w,ctx}=await fresh(t);w.answer=()=>text('ask.filesSession');
  assert.equal((await bash(w,ctx,'echo x > .claude/settings.json')).asked,true);
  assert.equal((await bash(w,ctx,'echo x > .claude/settings.json')).asked,false);
  w.answer=()=>text('ask.once');
  assert.equal((await bash(w,ctx,'echo x > "$DIR/.claude/settings.json"')).asked,true);
- assert.ok(!w.asked.at(-1).options.includes(text('ask.session')));
+ assert.ok(!w.asked.at(-1).options.includes(text('ask.filesSession')));
 });
 
 test('a granted folder may be reached through a link, and still asks for a .claude or .git folder put in it',async t=>{

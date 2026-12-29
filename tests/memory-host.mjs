@@ -42,6 +42,10 @@ export function memoryDisk(now, { step = 0 } = {}) {
     else if (name === 'rmdir') { if ([...files.keys(), ...dirs].some(item => item.startsWith(args[0] + '/'))) exitCode = 1; else { dirs.delete(args[0]); touch(args[0]); } }
     else if (name === 'rm') { for (const target of args) if (links.delete(target)) touch(target); else for (const item of [...files.keys(), ...dirs]) if (item === target || rest.includes('-rf') && item.startsWith(target + '/')) { files.delete(item); if (rest.includes('-rf')) dirs.delete(item); touch(item); } }
     else if (name === 'lsof') exitCode = 1; // No program has any file open, unless a test says so.
+    else if (name === 'sh' && rest[2] === 'prune') {
+      const [base, ...folders] = rest.slice(3);
+      for (const folder of folders) await run(['/bin/rmdir', `${base}/${folder}`]);
+    }
     else if (name === 'sh') { // The deletion: names in a folder below the first argument.
       const [base, folder, ...names] = rest.slice(3);
       return run(['/bin/rm', '-rf', '--', ...names.map(item => [base, folder, item].filter(Boolean).join('/'))]); }

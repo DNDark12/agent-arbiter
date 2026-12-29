@@ -1695,7 +1695,7 @@ test('a purge notes only what it read itself, and brings no deleted catalog back
    const path=[...disk.files.keys()].find(path=>/projects\/[a-f0-9]{64}\/rules\.json$/.test(path));
    const run=$.process.run;let other=true,once=true;
    $.process.run=async args=>{
-    if(once&&args[1]==='-c'&&args.at(-1)==='agent-arbiter'){once=false;return {exitCode:1};}
+    if(once&&args[3]==='sh'&&args[5]===`agent-arbiter/v1/projects/${ctx.projectId}`){once=false;return {exitCode:1};}
     const result=await run(args);
     // Another session saves a rule, or deletes the data, once this purge has cleared the rule file.
     if(other&&args[0]==='/bin/rm'&&args.at(-1).startsWith(paths.project+'.')){other=false;
@@ -1704,7 +1704,7 @@ test('a purge notes only what it read itself, and brings no deleted catalog back
       disk.put(path,JSON.stringify({...catalog,rules:[...catalog.rules,{id:'rule-other',scope:'project',role:'other',text:ruleOf('project',9).slice(2)}]}));
       disk.put(paths.project,'# Agent Arbiter rules\n\n'+ruleOf('project',9)+'\n');}}
     return result;};
-   await assert.rejects(purgeData($,ctx,true));assert.equal(other,false);if(deleted)assert.equal(disk.files.has(path),false);
+   await assert.rejects(purgeData($,ctx,true),/Could not delete all data/);assert.equal(other,false);if(deleted)assert.equal(disk.files.has(path),false);
   }});
   assert.doesNotMatch(Object.values(texts).join(),/Report result/,String(deleted));
  }

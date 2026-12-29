@@ -73,19 +73,32 @@ function terminalTable(h){
 }
 const PANE_ROWS=20;
 const COMMAND='/arbiter';
+// The words each command takes, one list for each form: a|b is one of these words, # the start of an id
+// (local: and the rest where a violation could not be saved),
+// * any word, {} JSON, and ... whatever follows. What fits none is an ordinary message.
+const SWITCH=['on|off'],WORDS={
+  open:[['panel']],panel:[],rules:[['text','*']],status:[],mode:[['enforce|observe|off'],['enforce|hardened','{}']],off:[],docket:[['cases']],
+  release:[['all'],['#','...']],reconsider:[],citizens:[['all']],role:[['*',[...ROLES,'auto'].join('|')]],
+  lessons:[SWITCH,['library'],['share|unshare','all|#'],['experiment',...SWITCH]],judge:[SWITCH],findings:[],finding:[['#','confirm|dismiss']],exemplar:[['#','approve|reject']],
+  cleanup:[],purge:[['all']],update:[],quarantine:[],verify:[],evidence:[['#']],help:[['commands|advanced']],
+  runtime:[['profile','{}'],['inspect|probe|bootstrap|status']],grant:[['{}']],request:[['{}']],grants:[],revoke:[['#']],laws:[['approve','{}']],check:[['{}']],
+  record:[['#']],verdict:[['{}']],appeal:[['#','...']],pardon:[['#','...']],
+};
 function isCommandContinuation(text){
   const [verb='',...args]=text.trimStart().split(/\s+/);
-  if(!verb)return true;
-  // The second line lists the commands of the hardened runtime.
-  const names=t('cmd.usage').split('\n').flatMap(line=>(line.split(COMMAND+' ')[1] ?? '').split(' | ')).map(part=>part.split(/\s+/,1)[0]);
-  if(!args.length)return names.some(name=>name.startsWith(verb));
-  if(!names.includes(verb))return false;
-  if(verb==='help')return args.length===1 && ['commands','advanced'].some(name=>name.startsWith(args[0]));
-  if(verb==='runtime')return ['profile','inspect','probe','bootstrap','status'].some(name=>name.startsWith(args[0]));
-  if(verb==='laws')return 'approve'.startsWith(args[0]);
-  // These take JSON: anything else after them is an ordinary message.
-  if(['grant','request','check','verdict'].includes(verb))return !args[0] || args[0].startsWith('{');
-  return !['off','update','quarantine','reconsider','status','verify','cleanup','docket','grants'].includes(verb);
+  if(!args.length)return Object.keys(WORDS).some(name=>name.startsWith(verb));
+  if(!Object.hasOwn(WORDS,verb))return false;
+  // The last word may still be being typed.
+  const fits=(slot,word,typing)=>slot==='*' || slot.split('|').some(name=>name==='#'?/^(?:local:)?[a-f0-9-]*$/.test(word) && (typing || word.length>=4) || typing && 'local:'.startsWith(word):typing?name.startsWith(word):name===word);
+  return args.length===1 && !args[0] || WORDS[verb].some(form=>{
+    for(const [index,word] of args.entries()){
+      const slot=form[index],typing=index===args.length-1;
+      if(slot==='...')return true;
+      if(slot==='{}')return typing && !word || word.startsWith('{');
+      if(!slot || !fits(slot,word,typing))return typing && !word && index>0;
+    }
+    return true;
+  });
 }
 // How long after the command was taken out of the message box a word counts as typed on: by hand, or
 // after it came whole from the list of commands, or once a space was heard. How long and how often the box is read for one.

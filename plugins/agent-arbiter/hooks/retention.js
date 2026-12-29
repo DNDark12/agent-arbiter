@@ -68,8 +68,11 @@ function citedIds(events) {
   return cited;
 }
 
+// The order the history shows them in, also for events of the same millisecond.
+const byTime = (left, right) => left.occurredAt - right.occurredAt || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 // The routine events old enough to remove, given every event of the project.
-export function prunable(events, now = Date.now(), days = RETENTION_DAYS) {
+export function prunable(all, now = Date.now(), days = RETENTION_DAYS) {
+  const events = [...all].sort(byTime);
   const cutoff = now - days * DAY_MS, cited = citedIds(events), turns = citedMainTurns(events, cited);
   const history=agentHistoryRecords(events);
   const obsolete = events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) && !history.has(event.id) &&
@@ -87,20 +90,18 @@ export function prunable(events, now = Date.now(), days = RETENTION_DAYS) {
 
 // Spawn results are durable. Preserve the task and latest outcome they refer
 // to, plus the last sign of later work if the run resumed without completing.
+// events: in order, so the last one of a kind is the one the history shows.
 function agentHistoryRecords(events){
   const key=(session,value)=>JSON.stringify([session,value]);
   const requests=new Map(),completed=new Map(),used=new Map(),spawns=[];
-  const latest=(map,id,event)=>{
-    if(!map.has(id) || map.get(id).occurredAt<event.occurredAt)map.set(id,event);
-  };
   for(const event of events){
     if(event.kind==='spawn.request' && event.data?.spawnAttemptId)
       requests.set(key(event.sessionId,event.data.spawnAttemptId),event.id);
     if(event.kind==='spawn.result' && event.data?.status==='started' && event.data.childAgentId)spawns.push(event);
     if(!event.agentId)continue;
     const actor=key(event.sessionId,event.agentId);
-    if(event.kind==='turn.complete')latest(completed,actor,event);
-    if(event.kind==='tool.request')latest(used,actor,event);
+    if(event.kind==='turn.complete')completed.set(actor,event);
+    if(event.kind==='tool.request')used.set(actor,event);
   }
   const keep=new Set();
   for(const spawn of spawns){

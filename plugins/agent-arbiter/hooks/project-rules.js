@@ -167,15 +167,30 @@ function salvage(input) {
 
 // The last valid preferences this process read, by file.
 const lastGood = new Map();
+// Projects whose data the person deletes while Arbiter is off there: without a file they stay off in
+// this process, until one is saved.
+const leftOff = new Set();
+export function keepOff(ctx) { leftOff.add(settingsPath(ctx)); }
+// Whether Arbiter is off in a project, for a deletion. The Gate goes on without a file it cannot read just
+// now; here a guess would delete the person's choice. A damaged file says no more than the Gate goes by.
+export async function isOff($, ctx) {
+  const { settings, problem } = await gateSettings($, ctx);
+  if (problem && problem.error?.code !== INVALID_PREFERENCES) throw new Error(t('cmd.purgeUnread', { path: settingsPath(ctx) }));
+  return settings.mode === 'off';
+}
+// All that a deletion leaves of such a project's preferences, for the sessions that come later.
+export async function saveOnlyOff($, ctx) { await replaceFile($, ctx, settingsPath(ctx), JSON.stringify({ mode: 'off' }) + '\n'); }
 async function readPreferences($, ctx) {
   const path = settingsPath(ctx), good = input => { const value = validate(input); lastGood.set(path, value); return value; };
-  if (!await $.fs.exists(path)) return good({});
+  const none = () => good(leftOff.has(path) ? { mode: 'off' } : {});
+  if (!await $.fs.exists(path)) return none();
   // Read each time: changes made by another session must take effect immediately,
   // even when the file's size and filesystem timestamp have not changed.
   let text, input;
   try { text = await $.fs.read(path); }
-  catch (error) { if (await $.fs.exists(path)) throw error; return good({}); } // Deleted since.
+  catch (error) { if (await $.fs.exists(path)) throw error; return none(); } // Deleted since.
   if (typeof text !== 'string' || text.length > MAX_BYTES) throw Object.assign(new Error('Project preferences exceed size limit'),{code:INVALID_PREFERENCES});
+  leftOff.delete(path);
   try { input = JSON.parse(text); return good(input); }
   catch (error) {
     error.code = INVALID_PREFERENCES;
@@ -438,6 +453,7 @@ export function ruleApplies(rule, action) {
   const target = typeof action.target === 'string' ? action.target : '';
   if (rule.action === COMMAND_ACTION) return matchesCommand(rule.target, target);
   if (['git.push','git.force-push'].includes(rule.action)) {
+    if (action.bulkTags && rule.target.startsWith('refs/tags/')) return true;
     const branch = target.replace(/^(?:refs\/)?heads\//, '');
     const pattern = rule.target.replace(/^(?:(?:refs\/)?heads\/|refs\/remotes\/origin\/|origin\/)/, '');
     return matches(rule.target, target, false) || matches(pattern, branch, false) ||

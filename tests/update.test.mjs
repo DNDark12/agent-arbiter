@@ -109,6 +109,31 @@ test('linked project scopes prefer the deepest real directory and then the local
  assert.equal((await currentInstall($))?.projectPath,'/app');
 });
 
+test('a parent folder of the shown path does not hide the installation of the real folder',async ()=>{
+ const {$}=host(),roots=new Map([['/work/links','/work/links'],['/work/links/app','/srv/app'],['/work/links/app/src','/srv/app/src'],['/srv/app','/srv/app']]);
+ let open='/work/links/app',installs=[];
+ $.session={root:async()=>open};
+ $.fs.stat=async path=>({kind:'dir',realPath:roots.get(path)});
+ $.fs.read=async()=>JSON.stringify({plugins:{'agent-arbiter@agent-arbiter':installs.map(entry=>({...entry,installPath:ROOT,version:'1.2.0'}))}});
+ const parent={scope:'project',projectPath:'/work/links'},real={scope:'local',projectPath:'/srv/app'},shown={scope:'local',projectPath:'/work/links/app'};
+ for(const [at,list,expected] of [['/work/links/app',[parent,real],real],['/work/links/app',[real,parent],real],['/work/links/app/src',[parent,real],real],
+  ['/work/links/app',[parent],parent],['/work/links/app',[parent,real,shown],shown],['/work/links/app',[parent,shown,real],shown],['/work/links',[parent,real],parent]]){
+  open=at;installs=list;
+  assert.equal((await currentInstall($))?.projectPath,expected.projectPath,at+' '+list.map(entry=>entry.projectPath));
+ }
+});
+
+test('where only the shown path tells, the nearest folder above it counts, however long the real paths are',async ()=>{
+ const {$}=host(),roots=new Map([['/w/app/src','/srv/src'],['/w','/a/very/long/real/folder'],['/w/app','/b']]);
+ const parent={scope:'local',projectPath:'/w'},near={scope:'project',projectPath:'/w/app'};
+ $.session={root:async()=>'/w/app/src'};
+ $.fs.stat=async path=>({kind:'dir',realPath:roots.get(path)});
+ for(const list of [[parent,near],[near,parent]]){
+  $.fs.read=async()=>JSON.stringify({plugins:{'agent-arbiter@agent-arbiter':list.map(entry=>({...entry,installPath:ROOT,version:'1.2.0'}))}});
+  assert.equal((await currentInstall($))?.projectPath,'/w/app');
+ }
+});
+
 test('a failed marketplace refresh stops before the plugin is touched', async () => {
   setLanguage('en');
   const { $, runs } = host({ exit: { 'plugin marketplace': 1 } });
@@ -270,4 +295,50 @@ test('another checkout counts for the same place inside the repository', async (
 test('among other checkouts the running copy counts first', async () => {
   const install = await currentInstall(hosted([['project', '/work/app/apps', '1.2.0'], ['project', '/work/app', '1.2.1']], '/work/app-feature/apps/api', '1.2.1'));
   assert.equal(install.version, '1.2.1');
+});
+
+test('among other checkouts the nearest folder counts, not the longest path',async()=>{
+ const entries=[['project','/work/app-feature'],['project','/work/app/apps']];
+ for(const list of [entries,[...entries].reverse()]){
+  const $=hosted(list,'/work/third/apps/api'),{exists,read}=$.fs;
+  $.fs.exists=async path=>path==='/work/third/.git' || exists(path);
+  $.fs.read=async path=>path==='/work/third/.git'?'gitdir: /work/app/.git/worktrees/app-feature\n':read(path);
+  const {stat}=$.fs;$.fs.stat=async path=>path.startsWith('/work/third')?{kind:path.endsWith('.git')?'file':'dir',realPath:path}:stat(path);
+  assert.equal((await currentInstall($))?.projectPath,'/work/app/apps');
+ }
+});
+
+test('a symlink to a worktree subfolder finds the matching install in another checkout',async()=>{
+ const alias='/home/me/editor/alias',worktree='/work/app-feature/apps/api',projectPath='/work/app/apps';
+ const {$,runs}=host({scope:'project',projectPath});
+ repositories($,alias);
+ const stat=$.fs.stat;
+ $.fs.stat=async (path,...options)=>path===alias?{kind:'dir',realPath:worktree}:stat(path,...options);
+ assert.equal((await currentInstall($))?.projectPath,projectPath);
+ assert.match(await updatePlugin($),/updated from 1\.2\.0 to 1\.2\.1/);
+ assert.equal(runs[1]?.init.cwd,projectPath);
+});
+
+test('a worktree install wins over a project above only the displayed symlink path',async()=>{
+ const shown='/home/me/editor',alias=shown+'/alias',worktree='/work/app-feature/apps/api',projectPath='/work/app/apps';
+ const {$,runs}=host({scope:'project',projectPath});
+ repositories($,alias);
+ const {read,stat}=$.fs;
+ $.fs.stat=async (path,...options)=>path===alias?{kind:'dir',realPath:worktree}:stat(path,...options);
+ $.fs.read=async path=>{
+  const data=await read(path);
+  if(path!==INSTALLED)return data;
+  const installed=JSON.parse(data),list=installed.plugins['agent-arbiter@agent-arbiter'];
+  list.push({scope:'project',projectPath:shown,installPath:ROOT,version:'1.2.0'});
+  return JSON.stringify(installed);
+ };
+ assert.equal((await currentInstall($))?.projectPath,projectPath);
+ assert.match(await updatePlugin($),/updated from 1\.2\.0 to 1\.2\.1/);
+ assert.deepEqual(runs.map(run=>run.init.cwd),[projectPath,projectPath]);
+});
+
+test('the package and the plugin give the same version',async()=>{
+  const { readFile } = await import('node:fs/promises');
+  const version = async path => JSON.parse(await readFile(new URL(path, import.meta.url), 'utf8')).version;
+  assert.equal(await version('../package.json'), await version('../plugins/agent-arbiter/.claude-plugin/plugin.json'));
 });

@@ -9,7 +9,7 @@ import { handleCourt, asMarkdown, editorOnly, observing, currentEnforcement, enf
 import { emit, forgetCaches, readProject, readProjectShared } from './events.js';
 import { canonical, digest, openStore, replay, STORE_DELETED } from './ledger.js';
 import { redact, fileMetadata } from './privacy.js';
-import { observationContext as context, missingTools, platformSupported } from './context.js';
+import { observationContext as context, configRoot, missingTools, platformSupported } from './context.js';
 import { citizen, bindCitizen } from './citizens.js';
 import { transcriptCoverage, gitSnapshot, gitHead } from './forensics.js';
 import { beginDisciplineCall, rememberCitizen, takeSpawnNote, handbackNoteFor, replacementAllowed, rejectReplacement, beginReplacement, endReplacement } from './discipline.js';
@@ -164,6 +164,9 @@ const contexts = new Map(), switchedOff = new Map();
 async function sessionKey($) {
   try { return canonical([await $.session.id(), await $.session.root()]); } catch { return null; }
 }
+async function clearKey($, e) {
+  return JSON.stringify([await configRoot($), e.cwd]);
+}
 async function projectContext($) {
   const key = await sessionKey($);
   let ctx;
@@ -243,6 +246,8 @@ async function summary($, cleanup = false) {
 export const register = (on, options = {}) => {
   let stream = null;
   const warming = new Map();
+  const clearing = new Map();
+  const CLEAR_HANDOFF_MS = 10_000;
   setMasterEnabled(options.enabled);
   setLanguage(options.language);
   setSounds(options.sounds);
@@ -263,7 +268,6 @@ export const register = (on, options = {}) => {
       await registerCommand($);
       if (!await collecting($)) return next(e);
       const ctx = await recording($);
-      if(e.source==='clear')carryBackgroundCommands(ctx);
       if (ctx.preferences.checklist) {
         try { await registerChecklistTool($); } catch { /* Task progress is optional. */ }
       }
@@ -284,6 +288,31 @@ export const register = (on, options = {}) => {
         if (count + await classifyWaiting($, ctx)) await refreshStatus($, ctx);
       }).catch(error => warn($, error));
     } catch (error) { await warn($, error); }
+    return next(e);
+  });
+
+  // Module session.start is process startup. /clear pairs the classic end and start events.
+  on('classic.SessionEnd', { reason: 'clear' }, async ($, e, next) => {
+    try {
+      const key = await clearKey($, e), now = Date.now(), previous = clearing.get(key);
+      const waiting = previous && previous.until > now ? previous.count : 0;
+      keepDelivery(clearing,key,{id:waiting?null:e.session_id,count:waiting+1,until:now+CLEAR_HANDOFF_MS});
+    } catch { /* A progress row must never change the result of clearing a session. */ }
+    return next(e);
+  });
+  on('classic.SessionStart', { source: 'clear' }, async ($, e, next) => {
+    try {
+      const key = await clearKey($, e), previous = clearing.get(key);
+      if (previous) {
+        clearing.delete(key);
+        // If clears overlap, neither new session can be paired with certainty.
+        if (previous.until > Date.now()) {
+          if (previous.count > 1) keepDelivery(clearing,key,{...previous,count:previous.count-1});
+          else if (previous.id && previous.id !== e.session_id)
+            carryBackgroundCommands({ ...await context($), sessionId: e.session_id }, previous.id);
+        }
+      }
+    } catch { /* A progress row must never change the result of clearing a session. */ }
     return next(e);
   });
 

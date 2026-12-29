@@ -63,11 +63,11 @@ test('brace expansion over the analysis limit has an unknown write target', () =
 
 test('force push variants include explicit branch targets and targetless fallback', () => {
   for (const flag of ['--force', '-f', '--force-with-lease', '--force-with-lease=main:abc']) {
-    assert.deepEqual(actions(`git push ${flag} origin main`), [action('git.force-push', 'main')]);
+    assert.deepEqual(actions(`git push ${flag} origin main`), [{...action('git.force-push', 'main'),tagFolder:cwd}]);
   }
   assert.deepEqual(actions('git push origin +HEAD:refs/heads/main'), [action('git.force-push', 'refs/heads/main')]);
   assert.deepEqual(actions('git push --force origin first second'), [
-    action('git.force-push', 'first'), action('git.force-push', 'second')]);
+    {...action('git.force-push', 'first'),tagFolder:cwd}, {...action('git.force-push', 'second'),tagFolder:cwd}]);
   assert.deepEqual(actions('git push -f'), [{...action('git.force-push', '*'),head:cwd}]);
   assert.deepEqual(actions('git push --force origin'), [{...action('git.force-push', '*'),head:cwd}]);
 });
@@ -82,9 +82,9 @@ test('hard reset is narrow and preserves the explicit revision', () => {
 
 test('literal quotes, git -C and env/sudo wrappers preserve risky commands', () => {
   assert.deepEqual(actions('env MODE=test sudo -u root git -C "/tmp/a repo" push --force origin "release/next"'),
-    [action('system.sudo', '*'), action('git.force-push', 'release/next')]);
+    [action('system.sudo', '*'), {...action('git.force-push', 'release/next'),tagFolder:'/tmp/a repo'}]);
   assert.deepEqual(actions('MODE=test git -c advice.pushUpdateRejected=false push -f origin main'),
-    [action('git.force-push', 'main')]);
+    [{...action('git.force-push', 'main'),tagFolder:cwd}]);
   assert.deepEqual(actions('sudo -- rm -rf -- "../a folder"'), [
     action('system.sudo', '*'), { ...action('fs.remove', '/a folder'), pathHint: '/project/../a folder' }]);
 });
@@ -102,7 +102,7 @@ test('recursive forced remove catches combined and separate flags with each path
 
 test('composites retain all known risky actions beside unknown commands', () => {
   const result = analyze('mystery && git push -f origin main; rm -rf cache\nnpm add lodash | cat');
-  assert.deepEqual(result.actions, [action('git.force-push', 'main'), action('fs.remove', '/project/cache'),
+  assert.deepEqual(result.actions, [{...action('git.force-push', 'main'),tagFolder:cwd}, action('fs.remove', '/project/cache'),
     action('package.change', 'lodash')]);
   assert.equal(result.unknown, true);
 });
@@ -341,7 +341,7 @@ test('cd and git -C resolve later literal file writes against their directory', 
 
 test('malformed and unsupported syntax is observable without losing previous known actions', () => {
   assert.deepEqual(analyze('git push -f origin main; echo "unterminated'), {
-    actions: [action('git.force-push', 'main')], unknown: true });
+    actions: [{...action('git.force-push', 'main'),tagFolder:cwd}], unknown: true });
   assert.equal(analyze('if arbitrary; then echo safe; fi').unknown, true);
   assert.deepEqual(actions('rm -rf -- "semi;colon"'), [action('fs.remove', '/project/semi;colon')]);
 });
@@ -352,8 +352,9 @@ test('heredoc payload is opaque and does not manufacture executable risks', () =
 });
 
 test('force pushes using explicit repo options and mirror retain their targets', () => {
-  assert.deepEqual(actions('git push --repo origin --force main'), [action('git.force-push', 'main')]);
-  assert.deepEqual(actions('git push --mirror origin'), [{...action('git.force-push', '*'),head:null}]);
+  assert.deepEqual(actions('git push --repo origin --force main'), [{...action('git.force-push', 'main'),tagFolder:cwd}]);
+  assert.deepEqual(actions('git push --mirror origin'), [{...action('git.force-push', '*'),head:null},
+    {...action('git.force-push', 'refs/tags/**'),bulkTags:true}]);
 });
 
 test('wrapper working directories affect child file operands, not shell redirects', () => {
@@ -383,7 +384,7 @@ test('container, Sail, shell and remote wrappers expose the command they run', (
   assert.deepEqual(actions('docker compose exec app composer require foo/bar'), [action('package.change', 'foo/bar')]);
   assert.deepEqual(actions('sail composer require foo/bar'), [action('package.change', 'foo/bar')]);
   assert.deepEqual(actions('bash -c "rm -rf storage"'), [action('fs.remove', '/project/storage')]);
-  assert.deepEqual(actions("sh -lc 'git push --force origin main'"), [action('git.force-push', 'main')]);
+  assert.deepEqual(actions("sh -lc 'git push --force origin main'"), [{...action('git.force-push', 'main'),tagFolder:cwd}]);
   assert.deepEqual(actions('timeout 30 env A=1 rm -rf cache'), [action('fs.remove', '/project/cache')]);
   // A path inside a container or another host is not a local path.
   assert.deepEqual(actions('docker exec app rm -rf storage'), [{ ...action('fs.remove', '*'), remote: true }]);

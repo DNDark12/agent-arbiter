@@ -174,6 +174,8 @@ In **Safety rules**, choose which rules to enable. Add your own rule for a file,
 
 If a particular folder is part of your normal work, choose **Always allow writing in … for this project** in the approval dialog. **Allow this rule for the session** lasts until the session ends, the project mode changes, you change that rule, or you reset the rules.
 
+For Claude configuration and other protected files, session approval applies only to the individual files shown. When a directory or search determines which protected files are affected, approval applies to that call. A formatter run over the project, such as `prettier --write .`, and a patch Git makes from the repository itself, such as `git diff | git apply -R`, are asked about only when one of your own rules covers a file they may change.
+
 <details>
 <summary>Common exceptions and limits for commands</summary>
 
@@ -223,8 +225,8 @@ Uninstalling the plugin keeps its data. To remove it, use **Settings → System*
 
 | Command | What it removes |
 |---|---|
-| `/arbiter purge` | The current project's Arbiter data. Shared lessons stay available to other projects. |
-| `/arbiter purge all` | Arbiter data for all projects on this machine, including shared lessons. |
+| `/arbiter purge` | The current project's Arbiter data. Shared lessons stay available to other projects. If Arbiter is off here, it stays off. |
+| `/arbiter purge all` | Arbiter data for the projects found before deletion starts, including shared lessons. Projects where Arbiter is off stay off. Projects that appear during deletion keep their data. |
 
 During cleanup, Arbiter keeps lines you wrote in files such as `CLAUDE.md`, `MEMORY.md` and `ARBITER.md`. If it cannot tell who wrote a line, it leaves it in place and names the file for you to review.
 
