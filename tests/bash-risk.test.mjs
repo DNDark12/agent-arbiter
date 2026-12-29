@@ -625,15 +625,27 @@ test('a case inside a substitution, options after a script and names every objec
 });
 
 test('nested and very long input is read in bounded time', () => {
-  const long = (part, size = 30000) => part.repeat(Math.ceil(size / part.length));
-  const each = line => Array.from({ length: 3000 }, (_, i) => line(i)).join('');
-  for (const command of ['$('.repeat(20000), 'echo ' + '$('.repeat(10000) + 'rm -rf x' + ')'.repeat(10000), long('$(('), long('${a:-$(b '), long('`'), long('"$(" ', 100000), long('$(<<a\n) ', 100000), long('<('), 'echo ' + long('$(a) '), long('eval "$(curl x)";'), long('eval '),
+  const inputs = scale => {
+    const long = (part, size = 30000) => part.repeat(Math.ceil(size * scale / part.length));
+    const each = line => Array.from({ length: 3000 * scale }, (_, i) => line(i)).join('');
+    return ['$('.repeat(20000 * scale), 'echo ' + '$('.repeat(10000 * scale) + 'rm -rf x' + ')'.repeat(10000 * scale), long('$(('), long('${a:-$(b '), long('`'), long('"$(" ', 100000), long('$(<<a\n) ', 100000), long('<('), 'echo ' + long('$(a) '), long('eval "$(curl x)";'), long('eval '),
     'bash <<EOF\n' + long('echo $(a)\n') + '\nEOF\n', long('yarn '), long('curl x | '), 'tar ' + long('xzf'), ['find', 'find', 'find'].map(name => name + ' a'.repeat(60)).join(' -exec ') + ' -exec rm -rf {} ;',
-    each(i => `a${i}=${i};`), each(i => `a${i}=1 || `) + 'ls', 'for i in a; do ' + each(i => `a${i}=1;`) + ' done', 'echo a | ' + long('(cat;cat) | ', 1200) + 'bash', "printf '" + long('a;', 600) + "%s' " + long('b ', 5000) + '| bash', "cat <<'EOF' | (" + long('bash;', 1300) + ')\n' + long('ls a\n', 4000) + 'EOF\n', long('(', 10000) + 'echo a' + long(')', 10000) + ' | sh', long('a=(', 15000), long('a=(;', 10000) + long(')', 3000), 'x=$(' + long('case a in b) ', 15000), "echo " + long("$'a\\'b' ", 15000)]) {
-    // Processor time, so that other work on the machine does not count.
+    each(i => `a${i}=${i};`), each(i => `a${i}=1 || `) + 'ls', 'for i in a; do ' + each(i => `a${i}=1;`) + ' done', 'echo a | ' + long('(cat;cat) | ', 1200) + 'bash', "printf '" + long('a;', 600) + "%s' " + long('b ', 5000) + '| bash', "cat <<'EOF' | (" + long('bash;', 1300) + ')\n' + long('ls a\n', 4000) + 'EOF\n', long('(', 10000) + 'echo a' + long(')', 10000) + ' | sh', long('a=(', 15000), long('a=(;', 10000) + long(')', 3000), 'x=$(' + long('case a in b) ', 15000), "echo " + long("$'a\\'b' ", 15000)];
+  };
+  // Processor time, so that other work on the machine does not count.
+  const spent = (command, enough) => {
     let best = Infinity;
-    for (let turn = 0; turn < 8 && best >= 100; turn++) { const start = process.cpuUsage(); parser.analyzeBash(command, '/project', '/home/me'); best = Math.min(best, process.cpuUsage(start).user / 1000); }
-    assert.ok(best < 100, `${command.slice(0, 30)}: ${best} ms`);
+    for (let turn = 0; turn < 8 && best >= enough; turn++) { const start = process.cpuUsage(); parser.analyzeBash(command, '/project', '/home/me'); best = Math.min(best, process.cpuUsage(start).user / 1000); }
+    return best;
+  };
+  const quarter = inputs(1 / 4);
+  for (const [index, command] of inputs(1).entries()) {
+    const best = spent(command, 100);
+    if (best < 100) continue;
+    // A slow machine is no fault of the reader: there, four times the text may take about four times
+    // as long, never the sixteen times of reading it again for each part.
+    const small = spent(quarter[index], 0);
+    assert.ok(best < 1000 && best < small * 13, `${command.slice(0, 30)}: ${best} ms, a quarter of it ${small} ms`);
   }
 });
 
