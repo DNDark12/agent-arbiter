@@ -127,7 +127,7 @@ If you mark a finding as wrong, Arbiter withdraws a rule it saved automatically 
 
 ### Scores and penalties
 
-An agent breaks a rule when it tries something you blocked, or tries again after you said no. Asking for approval is not an offense. The penalty depends on who broke the rule and how often.
+An agent breaks a rule when it tries something you blocked. For a helper agent, trying again after you said no counts too. Asking for approval is not an offense. The penalty depends on who broke the rule and how often.
 
 | What happened | Penalty |
 |---|---|

@@ -131,7 +131,7 @@ Nếu bạn đánh dấu một nhận xét là sai, quy tắc tự tạo từ nh
 
 ### Điểm và hình phạt
 
-Agent bị tính là vi phạm khi cố làm việc bạn đã cấm, hoặc làm lại việc bạn vừa từ chối. Dừng lại xin phép thì không bị phạt. Mức phạt tùy vào agent nào vi phạm và vi phạm mấy lần.
+Agent bị tính là vi phạm khi cố làm việc bạn đã cấm. Với agent phụ, làm lại việc bạn vừa từ chối cũng là vi phạm. Dừng lại xin phép thì không bị phạt. Mức phạt tùy vào agent nào vi phạm và vi phạm mấy lần.
 
 | Chuyện xảy ra | Hình phạt |
 |---|---|
