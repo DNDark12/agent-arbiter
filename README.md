@@ -9,15 +9,9 @@
 
 [Tiếng Việt](README.vi.md)
 
-**Agent Arbiter is a small court for the agents in Claude Code.** You set the law. Arbiter acts as the judge: it watches agents work, stops actions that break the rules, scores the results and hands out penalties when needed. The plugin is free.
+Agent Arbiter runs a small court inside Claude Code. You write the law, and Arbiter is the judge.
 
-- **Law.** Risky actions such as deleting a folder, resetting a database, force-pushing or deploying wait for your approval. You can add your own rules for files, folders and commands.
-- **Trial.** Arbiter compares finished work with the changed files and test results, then scores it. It also double-checks its own findings, so you don't have to go through them one by one.
-- **Sentence.** A helper agent loses points the first time it breaks a rule. If it does so again in the same run, it goes to jail, which means it is locked for 7 days.
-- **Case law.** Broken rules and confirmed mistakes become lessons, so later agents know what to avoid.
-- **Pardon.** You have the final say and can clear a penalty at any time.
-
-Activity records stay on your machine. Reviews run through your own Claude Code session, skip common secret files such as `.env`, and mask the secrets Arbiter recognizes. You can turn reviews off.
+An agent has to ask you before it deletes a folder or force-pushes. Finished work gets a score. A helper agent that breaks the law loses points, and if it does it again in the same run, it goes to jail for 7 days.
 
 [![Tests](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml)
 
@@ -26,6 +20,18 @@ Activity records stay on your machine. Reviews run through your own Claude Code 
 ![Agent Arbiter's panel and an expanded list of agents with animated progress in Claude Desktop](.github/assets/arbiter-claude-desktop-en.gif)
 
 *The Arbiter panel and expanded agent progress list in Claude Desktop.*
+
+## How the court works
+
+| Stage | How it works |
+|---|---|
+| **Law** | Arbiter comes with rules for actions that are hard to undo, such as deleting a folder, dropping a database, force-pushing or deploying. You can add your own for any file, folder or command. |
+| **Trial** | When an agent finishes, Arbiter looks at the original request, the changed files and the test results, then scores the work. |
+| **Sentence** | A helper agent loses points the first time it breaks a rule. If it does it again in the same run, it goes to jail, which means it is locked for 7 days. |
+| **Case law** | Confirmed mistakes are saved as lessons to remind later agents. |
+| **Pardon** | You can clear a penalty and let an agent out at any time. |
+
+The activity log stays on your machine. Reviews are on by default and send parts of the work to a model through Claude Code. To turn them off, run `/arbiter judge off`. See [what work reviews send](#what-work-reviews-send).
 
 ## Install
 
@@ -54,11 +60,15 @@ In Claude Desktop, open **Code → Plugins**. Choose **Add marketplace**, enter 
 
 </details>
 
+To try it, ask Claude to delete a folder you no longer need. The approval dialog looks like this:
+
+![Agent Arbiter's panel and a folder deletion waiting for approval in the Claude Code terminal](.github/assets/arbiter-terminal.png)
+
 ## Usage
 
 Run `/arbiter` to open the panel. In Claude Desktop, the panel opens as soon as you type `/arbiter` in the message box, even while Claude is working, and nothing is sent to the chat. To run another command, keep typing, for example `/arbiter off`, and send it.
 
-In editors such as Zed, it shows a text overview when there is no place for the panel. Arbiter blocks actions that need approval if the editor cannot show the approval dialog. Use Claude Desktop or an interactive Claude Code terminal to review those actions.
+In editors such as VS Code or Zed, it shows a text overview when there is no place for the panel. Arbiter blocks actions that need approval if the editor cannot show the approval dialog. Use Claude Desktop or an interactive Claude Code terminal to review those actions.
 
 | Tab | What you can do |
 |---|---|
@@ -77,7 +87,7 @@ Choose a mode under **Settings → Project**.
 | Mode | What happens |
 |---|---|
 | **Enforce** (default) | Applies your rules and records violations. |
-| **Observe** | Records activity so you can review it before turning on enforcement. |
+| **Observe** | Records activity without applying your rules. Reviews still run and send data to a model. To turn them off, run `/arbiter judge off`. |
 | **Off** | Turns Arbiter off for the current project. |
 
 ### Commands
@@ -108,13 +118,15 @@ Each run is named by the title of its task, with the agent type beside it. Arbit
 
 ### Reviews and lessons
 
-Arbiter can review finished work when there is evidence to check, such as file changes or test results. The review points out what may need attention.
+When an agent finishes, Arbiter reviews the work and points out problems. It only does so when there is evidence to check, such as changed files or test results.
 
-By default, Arbiter then checks each finding again. A correct finding becomes a lesson, a wrong one is withdrawn, and one it cannot settle is only noted. Use **Details** to change any answer. To decide findings yourself in the Inbox, turn off **Auto-check findings**. This setting only covers reviews. Risky actions still wait for your approval.
+By default, Arbiter checks each finding again. Correct findings are saved as lessons and wrong ones are withdrawn. If it can't decide, it only records the finding. You can change the result under **Details**.
+
+To decide findings yourself, turn off **Auto-check findings** and open the **Inbox**. This setting does not affect approval for risky actions.
 
 Later agents of the same type or role receive these lessons when they start. The main agent receives its own in each new session. Under **Agents → Lessons and library**, you can also share a lesson with your other projects.
 
-Under **Agents → Suggested rules**, you can keep a suggestion for the current project, share it across projects, or skip it. **Auto-save confirmed Project rules** is off by default. If enabled, it saves a project rule after the same issue is confirmed in several runs.
+Under **Agents → Suggested rules**, you can keep a suggestion for the current project, share it across projects, or skip it. **Auto-save confirmed Project rules** is off by default. When it is on, Arbiter saves a project rule after the same issue is confirmed in several runs. If the repository has an `ARBITER.md`, new rules still wait for your approval.
 
 <details>
 <summary>Where rules and lessons are kept</summary>
@@ -127,23 +139,21 @@ If you mark a finding as wrong, Arbiter withdraws a rule it saved automatically 
 
 ### Scores and penalties
 
-An agent breaks a rule when it tries something you blocked. For a helper agent, trying again after you said no counts too. Asking for approval is not an offense. The penalty depends on who broke the rule and how often.
+An agent breaks the law when it tries something you have blocked. For a helper agent, trying again after you said no also counts. Stopping to ask for approval is fine.
 
-| What happened | Penalty |
+| Offense | Penalty |
 |---|---|
-| The main agent breaks a rule | A warning. The main agent is never locked. |
+| The main agent breaks a rule | A warning, but no jail. |
 | A helper agent breaks a rule for the first time in a run | It loses points from its trust score. |
-| It breaks a rule again in the same run, or breaks one you set to **Block and lock agent** | Jail: it loses more points and is locked for 7 days. |
+| It breaks a rule again in the same run, or breaks one you set to **Block and lock agent** | It loses more points and goes to jail for 7 days. |
 
-While an agent is in jail, new agents of that type run on another model. To let it out early, clear the penalty in the **Violations** tab.
+While an agent is locked, new agents of that type run on another model. They can't start if every model is already locked, or if Arbiter can't tell which model the locked agent used. To pardon an agent, clear its penalty in the **Violations** tab.
 
-**Agents → Scores and roles** shows the trust score next to a quality score, which comes from reviews. Poor quality lowers that score but never leads to a penalty.
+**Agents → Scores and roles** shows the trust score next to a quality score, which comes from reviews. A low quality score does not lead to a penalty.
 
 ## Built-in rules
 
-Arbiter normally asks first for the actions below. For example, it can pause before Claude deletes a folder and show you which path the command affects.
-
-![Agent Arbiter's panel and a folder deletion waiting for approval in the Claude Code terminal](.github/assets/arbiter-terminal.png)
+Arbiter normally asks before Claude runs the actions below.
 
 | Action | Examples |
 |---|---|
@@ -193,7 +203,16 @@ Routine records are normally removed after 30 days. Violations, reviews, decisio
 
 ### What work reviews send
 
-When reviews are enabled, Arbiter uses the model through your Claude Code session. It masks secrets before sending a brief, the final report and up to three files the run wrote. For the main agent, the brief includes the prompt you sent. Checking a finding can also send the relevant unchanged files and check results.
+Reviews use a model through your own Claude Code session. Each one sends:
+
+- An excerpt of the task given to the agent. For the main agent, that is your message.
+- An excerpt of the agent's final report.
+- The list of tool calls with their targets and results, plus any violations.
+- Excerpts from up to three files the agent wrote.
+
+When Arbiter checks a finding again, it also sends the recorded check results and excerpts from the files of that run that haven't changed since.
+
+Arbiter skips common secret files such as `.env` and masks the secrets it recognizes, such as passwords and tokens.
 
 A project can use up to 20 run reviews in 24 hours, with up to 10 for the main agent. Turn off reviews for the project with `/arbiter judge off`.
 

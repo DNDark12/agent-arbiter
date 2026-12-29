@@ -9,15 +9,9 @@
 
 [English](README.md)
 
-**Agent Arbiter là một phiên tòa thu nhỏ cho các agent trong Claude Code.** Bạn đặt ra luật, còn Arbiter là người phân xử: theo dõi agent làm việc, chặn thao tác phạm luật, chấm điểm kết quả và xử phạt khi cần. Plugin hoàn toàn miễn phí.
+Agent Arbiter mở một phiên tòa nhỏ ngay trong Claude Code. Bạn là người đặt luật, Arbiter là thẩm phán.
 
-- **Có luật.** Thao tác rủi ro như xóa thư mục, xóa trắng cơ sở dữ liệu, force push hay deploy phải chờ bạn đồng ý. Bạn có thể đặt thêm quy tắc riêng cho file, thư mục và câu lệnh.
-- **Có xét xử.** Khi agent làm xong, Arbiter đối chiếu kết quả với file vừa sửa và các bài test rồi chấm điểm. Arbiter cũng tự rà lại nhận xét của mình, bạn không phải duyệt từng cái.
-- **Có hình phạt.** Agent phụ vi phạm lần đầu thì bị trừ điểm. Tái phạm trong cùng lượt chạy thì vào tù, tức là bị khóa 7 ngày.
-- **Có án lệ.** Vi phạm và lỗi đã xác nhận trở thành bài học, để agent sau biết mà tránh.
-- **Có ân xá.** Bạn là người quyết định cuối cùng và có thể gỡ phạt bất cứ lúc nào.
-
-Nhật ký nằm trên máy bạn. Việc đánh giá chạy qua chính phiên Claude Code của bạn, bỏ qua các file bí mật thường gặp như `.env` và che những thông tin nhạy cảm nhận ra được. Bạn có thể tắt đánh giá nếu không cần.
+Agent muốn xóa thư mục hay force push thì phải xin phép bạn. Làm xong việc, agent được chấm điểm. Agent phụ phạm luật thì bị trừ điểm, tái phạm thì vào tù 7 ngày.
 
 [![Trạng thái kiểm thử](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml)
 
@@ -27,9 +21,21 @@ Nhật ký nằm trên máy bạn. Việc đánh giá chạy qua chính phiên C
 
 *Bảng Arbiter và tiến độ của các agent trong Claude Desktop.*
 
+## Phiên tòa diễn ra thế nào?
+
+| Giai đoạn | Cách hoạt động |
+|---|---|
+| **Luật** | Arbiter có sẵn luật cho những việc khó hoàn tác như xóa thư mục, xóa cơ sở dữ liệu, force push hay deploy. Bạn có thể đặt thêm luật cho từng file, thư mục hoặc câu lệnh. |
+| **Xét xử** | Agent làm xong, Arbiter xem lại yêu cầu ban đầu, file đã sửa và kết quả test rồi chấm điểm. |
+| **Hình phạt** | Agent phụ phạm luật lần đầu bị trừ điểm. Tái phạm trong cùng lượt chạy thì vào tù, tức là bị khóa 7 ngày. |
+| **Án lệ** | Lỗi đã xác nhận được lưu thành bài học để nhắc các agent sau. |
+| **Ân xá** | Bạn có thể gỡ phạt và thả agent bất cứ lúc nào. |
+
+Nhật ký được lưu trên máy bạn. Tính năng đánh giá bật sẵn và có gửi một phần nội dung công việc cho model qua Claude Code. Để tắt, gõ `/arbiter judge off`. Xem thêm [dữ liệu nào được gửi đi](#khi-đánh-giá-dữ-liệu-nào-được-gửi-đi).
+
 ## Cài đặt
 
-Yêu cầu macOS hoặc Linux và Claude Code từ 2.1.325 trở lên. Nếu muốn dùng bảng điều khiển trong Claude Desktop, bạn cần bản 2.1.352 trở lên. Không phải cài thêm công cụ nào khác, plugin dùng luôn tài khoản Claude Code bạn đang đăng nhập.
+Bạn cần macOS/Linux với Claude Code từ 2.1.325 trở lên. Bảng điều khiển trong Claude Desktop cần bản 2.1.352 trở lên.
 
 Mở Claude Code và chạy lần lượt hai lệnh sau:
 
@@ -54,11 +60,15 @@ Trong Claude Desktop: mở **Code → Plugins**, chọn **Add marketplace**, nh�
 
 </details>
 
+Để thử, bạn bảo Claude xóa một thư mục không cần nữa. Hộp thoại xác nhận sẽ hiện ra như trong ảnh:
+
+![Arbiter hỏi trước khi Claude xóa thư mục trong terminal](.github/assets/arbiter-terminal.png)
+
 ## Sử dụng
 
 Gõ `/arbiter` để mở bảng. Trong Claude Desktop, bảng tự bật ngay khi bạn gõ xong mà không cần gửi, kể cả lúc Claude đang chạy. Nếu muốn dùng lệnh khác thì cứ gõ tiếp rồi gửi như bình thường, ví dụ `/arbiter off`.
 
-Một số trình soạn thảo như Zed không hỗ trợ giao diện bảng, nên Arbiter sẽ hiện bản tóm tắt dạng chữ. Nếu trình soạn thảo đó cũng không mở được hộp thoại xác nhận, Arbiter sẽ chặn luôn mọi thao tác cần bạn duyệt. Khi đó, hãy chuyển sang Claude Desktop hoặc Claude Code trong terminal.
+Một số trình soạn thảo như VS Code, Zed không hỗ trợ giao diện bảng, nên Arbiter sẽ hiện bản tóm tắt dạng chữ. Nếu trình soạn thảo đó cũng không mở được hộp thoại xác nhận, Arbiter sẽ chặn luôn mọi thao tác cần bạn duyệt. Khi đó, hãy chuyển sang Claude Desktop hoặc Claude Code trong terminal.
 
 | Thẻ | Dùng để |
 |---|---|
@@ -77,7 +87,7 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 | Chế độ | Cách hoạt động |
 |---|---|
 | **Đang bảo vệ** (mặc định) | Áp dụng quy tắc (hỏi hoặc chặn) và ghi nhận vi phạm. |
-| **Chỉ ghi nhận** | Chỉ ghi lại hoạt động để bạn xem thử trước khi bật bảo vệ, không hỏi hay chặn. |
+| **Chỉ ghi nhận** | Ghi lại hoạt động nhưng không áp dụng quy tắc. Tính năng đánh giá vẫn chạy và gửi dữ liệu cho model. Để tắt, gõ `/arbiter judge off`. |
 | **Tắt** | Ngừng hoạt động trong dự án này. |
 
 ### Các lệnh thường dùng
@@ -98,23 +108,25 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 
 Thanh nằm phía trên ô nhập cho biết việc nào đang chờ bạn duyệt và việc nào đang chạy. Bấm mở để xem chi tiết: mỗi agent hiện kèm tên công việc được giao, còn lệnh chạy nền hiện kèm mô tả và thời gian chạy. Khi Claude báo lệnh đã xong, lỗi hoặc bị dừng, mục đó tự biến mất.
 
-Muốn theo dõi thêm danh sách đầu việc, bật **Việc của phiên** ở **Cài đặt → Project**. Phiên kết thúc rồi, bạn vẫn xem lại được danh sách này trong **Lịch sử phiên**.
+Muốn theo dõi thêm danh sách đầu việc, bật **Việc của phiên** ở **Cài đặt → Project**. Sau khi phiên kết thúc, bạn có thể xem lại danh sách này trong **Lịch sử phiên**.
 
 ### Lịch sử phiên
 
-Vào **Agent → Lịch sử phiên** để xem Claude đã gọi những agent nào và từng agent dùng công cụ gì. Bạn sẽ thấy rõ số lượt thành công, lỗi hay bị chặn, cùng trạng thái của các tác vụ chạy nền (xong, lỗi hay bị dừng). Với lệnh shell, Arbiter chỉ hiện tên chương trình nhận diện được thay vì cả dòng lệnh dài. Lượt mới nhất nằm trên cùng.
+Vào **Agent → Lịch sử phiên** để xem Claude đã gọi những agent nào và từng agent dùng công cụ gì. Lịch sử có số lượt thành công, lỗi hoặc bị chặn, và trạng thái của các tác vụ chạy nền. Với lệnh shell, Arbiter chỉ hiện tên chương trình, không hiện cả dòng lệnh. Lượt mới nhất nằm trên cùng.
 
-Mỗi lượt chạy được đặt theo tên công việc, kèm loại agent ở bên cạnh. Arbiter chỉ lưu tên công việc này, không lưu toàn bộ prompt hay câu trả lời của agent. Cần xem chi tiết, bạn mở trực tiếp trong Claude Code.
+Mỗi lượt chạy hiện tên công việc và loại agent. Arbiter không lưu toàn bộ prompt hay câu trả lời của agent. Nếu cần, bạn xem trong Claude Code.
 
 ### Đánh giá và bài học
 
-Sau khi xong việc, nếu có đủ căn cứ để đối chiếu (như file vừa sửa hay kết quả test), Arbiter sẽ rà soát lại và chỉ ra những chỗ cần lưu ý.
+Khi agent làm xong, Arbiter xem lại công việc và nêu những chỗ có vấn đề. Arbiter chỉ đánh giá khi có căn cứ, ví dụ file đã sửa hoặc kết quả test.
 
-Mặc định, Arbiter tự kiểm tra lại từng nhận xét: đúng thì lưu thành bài học, sai thì bỏ, chưa rõ thì chỉ ghi lại. Nếu thấy kết luận chưa chuẩn, mở **Chi tiết** để sửa. Muốn tự duyệt từng nhận xét, tắt **Tự đối chiếu nhận xét** rồi xem trong thẻ **Cần xử lý**. Phần tự động này chỉ áp dụng cho nhận xét, còn thao tác rủi ro vẫn phải chờ bạn đồng ý.
+Mặc định, Arbiter kiểm tra lại từng nhận xét. Nhận xét đúng được lưu thành bài học, nhận xét sai bị bỏ. Nếu chưa kết luận được, Arbiter chỉ ghi lại. Bạn có thể sửa kết luận trong **Chi tiết**.
 
-Agent cùng loại hoặc cùng vai trò sẽ được nhắc các bài học này khi bắt đầu chạy. Agent chính được nhắc bài học của mình ở mỗi phiên mới. Bạn cũng có thể chia sẻ bài học cho dự án khác ở **Agent → Bài học và thư viện**.
+Nếu muốn tự duyệt nhận xét, tắt **Tự đối chiếu nhận xét** rồi xem trong thẻ **Cần xử lý**. Cài đặt này không ảnh hưởng đến việc hỏi trước khi chạy thao tác rủi ro.
 
-Ở **Agent → Quy tắc gợi ý**, bạn có thể lưu quy tắc mới cho riêng dự án này, dùng chung cho mọi dự án hoặc bỏ qua. Mục **Tự lưu quy tắc Project đã xác nhận** mặc định tắt; khi bật, Arbiter sẽ tự lưu thành quy tắc dự án nếu cùng một lỗi lặp lại và được xác nhận nhiều lần.
+Agent cùng loại hoặc cùng vai trò nhận các bài học này khi bắt đầu chạy. Agent chính nhận bài học của mình ở mỗi phiên mới. Bạn cũng có thể chia sẻ bài học cho dự án khác ở **Agent → Bài học và thư viện**.
+
+Ở **Agent → Quy tắc gợi ý**, bạn có thể lưu quy tắc mới cho riêng dự án này, dùng chung cho mọi dự án hoặc bỏ qua. Mục **Tự lưu quy tắc Project đã xác nhận** mặc định tắt. Khi bật, Arbiter lưu một quy tắc dự án sau khi cùng một lỗi được xác nhận ở nhiều lượt chạy. Nếu repo đã có `ARBITER.md`, quy tắc mới vẫn phải chờ bạn duyệt.
 
 <details>
 <summary>Quy tắc và bài học được lưu ở đâu?</summary>
@@ -131,23 +143,21 @@ Nếu bạn đánh dấu một nhận xét là sai, quy tắc tự tạo từ nh
 
 ### Điểm và hình phạt
 
-Agent bị tính là vi phạm khi cố làm việc bạn đã cấm. Với agent phụ, làm lại việc bạn vừa từ chối cũng là vi phạm. Dừng lại xin phép thì không bị phạt. Mức phạt tùy vào agent nào vi phạm và vi phạm mấy lần.
+Agent phạm luật khi định làm việc bạn đã cấm. Với agent phụ, làm lại việc bạn vừa từ chối cũng là phạm luật. Dừng lại xin phép thì không sao.
 
-| Chuyện xảy ra | Hình phạt |
+| Tội | Hình phạt |
 |---|---|
-| Agent chính vi phạm | Cảnh cáo. Agent chính không bao giờ bị khóa. |
-| Agent phụ vi phạm lần đầu trong một lượt chạy | Trừ điểm tín nhiệm. |
-| Agent phụ tái phạm trong cùng lượt chạy, hoặc phạm quy tắc bạn đặt là **Chặn và tạm khóa agent** | Vào tù: bị trừ nhiều điểm hơn và khóa 7 ngày. |
+| Agent chính phạm luật | Cảnh cáo, không phải vào tù. |
+| Agent phụ phạm luật lần đầu trong một lượt chạy | Trừ điểm tín nhiệm. |
+| Agent phụ tái phạm trong cùng lượt chạy, hoặc phạm luật bạn đặt là **Chặn và tạm khóa agent** | Trừ nhiều điểm hơn và vào tù 7 ngày. |
 
-Trong lúc một agent ngồi tù, các agent mới cùng loại sẽ chạy bằng model khác. Muốn thả sớm, bạn gỡ phạt ở thẻ **Vi phạm**.
+Khi một agent đang bị khóa, agent mới cùng loại sẽ chạy bằng model khác. Nếu mọi model đều đã bị khóa, hoặc Arbiter không biết agent bị khóa dùng model nào, loại agent này sẽ không khởi chạy được. Muốn ân xá, bạn gỡ phạt ở thẻ **Vi phạm**.
 
-Vào **Agent → Điểm và vai trò** để xem điểm tín nhiệm cùng điểm chất lượng lấy từ các lần đánh giá. Làm chưa tốt chỉ bị điểm chất lượng thấp, không bị phạt.
+Vào **Agent → Điểm và vai trò** để xem điểm tín nhiệm cùng điểm chất lượng lấy từ các lần đánh giá. Điểm chất lượng thấp không khiến agent bị phạt.
 
 ## Quy tắc bảo vệ có sẵn
 
-Mặc định, Arbiter sẽ hỏi trước khi Claude chạy các thao tác dưới đây. Chẳng hạn, khi Claude định xóa một thư mục, Arbiter sẽ dừng lại và chỉ rõ đường dẫn sắp bị xóa.
-
-![Arbiter hỏi trước khi Claude xóa thư mục trong terminal](.github/assets/arbiter-terminal.png)
+Mặc định, Arbiter sẽ hỏi trước khi Claude thực hiện các thao tác dưới đây.
 
 | Thao tác | Ví dụ |
 |---|---|
@@ -167,9 +177,9 @@ Trong **Quy tắc bảo vệ**, bạn có thể bật, tắt quy tắc có sẵn
 
 Đường dẫn trong quy tắc tính từ thư mục gốc của dự án hoặc repo, không phân biệt chữ hoa hay thường. `~/` và `$HOME/` là thư mục cá nhân của bạn.
 
-Để đỡ bị hỏi lặp lại với những thư mục quen thuộc, bạn có thể chọn ngay trên hộp thoại:
+Để không bị hỏi lại nhiều lần, bạn có thể chọn trên hộp thoại xác nhận:
 
-- **Luôn cho phép ghi vào … trong Project này**: cho phép cố định với thư mục bạn thường xuyên thao tác.
+- **Luôn cho phép ghi vào … trong Project này**: dùng cho thư mục bạn thường xuyên ghi vào.
 - **Cho phép quy tắc này trong cả phiên**: có hiệu lực đến hết phiên, hoặc đến khi bạn đổi chế độ, sửa quy tắc đó hay đặt lại danh sách quy tắc.
 
 <details>
@@ -196,13 +206,22 @@ Mở phiên mới để dùng bản cập nhật. Quy tắc, cài đặt và l�
 
 ## Dữ liệu và quyền riêng tư
 
-Dữ liệu của Arbiter nằm ngay trên máy bạn tại `~/.claude/plugins/data/agent-arbiter/`. Nhật ký chỉ lưu tóm tắt như kết quả chạy công cụ, số bài test và thời gian chạy, không lưu toàn bộ tin nhắn, mã nguồn hay nội dung lệnh in ra.
+Dữ liệu của Arbiter được lưu trên máy bạn tại `~/.claude/plugins/data/agent-arbiter/`. Nhật ký chỉ lưu tóm tắt như kết quả chạy công cụ, số bài test và thời gian chạy, không lưu toàn bộ tin nhắn, mã nguồn hay nội dung lệnh in ra.
 
 Nhật ký hoạt động tự động xóa sau 30 ngày. Vi phạm, đánh giá, quyết định, bài học và dữ liệu làm căn cứ cho chúng được giữ lại cho đến khi bạn tự xóa.
 
 ### Khi đánh giá, dữ liệu nào được gửi đi?
 
-Khi bật đánh giá, Arbiter dùng mô hình AI qua chính phiên Claude Code của bạn. Trước khi gửi, Arbiter che những thông tin nhạy cảm nhận ra được, như mật khẩu hay token. Mỗi lần đánh giá gửi đi mô tả ngắn về công việc, báo cáo cuối và tối đa 3 file vừa ghi trong lượt chạy đó. Với agent chính, mô tả công việc gồm cả yêu cầu bạn đã gửi. Khi kiểm tra lại một nhận xét, Arbiter có thể gửi thêm file liên quan chưa bị sửa và kết quả kiểm tra.
+Việc đánh giá dùng model qua chính phiên Claude Code của bạn. Mỗi lần, Arbiter gửi:
+
+- Trích đoạn yêu cầu đã giao cho agent. Với agent chính, đó là tin nhắn của bạn.
+- Trích đoạn báo cáo cuối của agent.
+- Danh sách công cụ đã gọi, kèm đối tượng và kết quả, cùng các vi phạm nếu có.
+- Trích đoạn của tối đa 3 file agent vừa ghi.
+
+Khi kiểm tra lại một nhận xét, Arbiter gửi thêm kết quả kiểm tra đã ghi nhận và trích đoạn các file của lượt chạy đó, nếu từ đó đến nay chưa bị sửa.
+
+Arbiter bỏ qua các file bí mật thường gặp như `.env` và che những thông tin nhạy cảm nhận ra được, như mật khẩu hay token.
 
 Mỗi dự án có tối đa 20 lượt đánh giá trong 24 giờ, trong đó agent chính tối đa 10 lượt. Không muốn dùng thì gõ `/arbiter judge off`.
 
@@ -219,7 +238,7 @@ Những dòng bạn tự viết trong `CLAUDE.md`, `MEMORY.md` và `ARBITER.md` 
 
 ## Giới hạn
 
-Arbiter chỉ kiểm soát được những thao tác nằm trong tầm quan sát của nó, không thể bao quát mọi thứ. Agent vẫn có thể tìm cách lách quy tắc, hoặc có công cụ hoạt động ngoài tầm kiểm tra của plugin. Vì vậy, bạn vẫn nên giữ nguyên thiết lập phân quyền của Claude Code và hệ điều hành.
+Arbiter không phát hiện được mọi thao tác. Agent có thể tìm cách lách quy tắc, và một số công cụ chạy ngoài phạm vi plugin kiểm tra được. Bạn vẫn nên giữ thiết lập phân quyền của Claude Code và hệ điều hành.
 
 ## Phát triển
 
