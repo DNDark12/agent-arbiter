@@ -9,11 +9,17 @@
 
 [Tiếng Việt](README.vi.md)
 
-Agent Arbiter is a free Claude Code plugin that asks for your approval before risky actions, such as deleting a folder or resetting a database. You can set rules for each project, follow Claude's progress, and see what happened after a task finishes.
+Agent Arbiter is a free plugin that keeps an eye on Claude Code and the agents it runs. It asks you before risky actions, checks the work once it is done, and helps later agents avoid the same mistakes.
+
+- **Asks before risky actions.** Deleting a folder, resetting a database, force-pushing or deploying waits for your approval. You can add your own rules for files, folders and commands.
+- **Reviews finished work.** Arbiter compares what an agent did with the changed files and test results. It then double-checks its own findings, so you don't have to go through them one by one.
+- **Learns from mistakes.** Broken rules and confirmed findings become lessons for later agents. You can turn them into rules for one project or all of them.
+- **Tracks and scores agents.** See what is running, which tools each agent used and how well it did. A helper agent that keeps breaking rules is locked for a while.
+- **Looks after your data.** Activity records stay on your machine. Reviews run through your own Claude Code session, skip common secret files such as `.env`, and mask the secrets Arbiter recognizes. You can turn reviews off.
 
 [![Tests](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/DNDark12/agent-arbiter/actions/workflows/test.yml)
 
-[Install](#install) · [Use the panel](#usage) · [Protection rules](#built-in-rules) · [Update](#update) · [Data and privacy](#data-and-privacy)
+[Install](#install) · [Use the panel](#usage) · [Features](#features) · [Protection rules](#built-in-rules) · [Update](#update) · [Data and privacy](#data-and-privacy)
 
 ![Agent Arbiter's panel and an expanded list of agents with animated progress in Claude Desktop](.github/assets/arbiter-claude-desktop-en.gif)
 
@@ -23,7 +29,7 @@ Agent Arbiter is a free Claude Code plugin that asks for your approval before ri
 
 Use Claude Code 2.1.325 or later on macOS or Linux. The panel in Claude Desktop needs a newer version and is tested on 2.1.352 and later. A standard system installation already has the tools Arbiter needs. Use your existing Claude Code sign-in.
 
-In a Claude Code session, run the first command and wait for it to finish before running the second.
+Open Claude Code and run these two commands in order.
 
 ```text
 /plugin marketplace add DNDark12/agent-arbiter
@@ -100,7 +106,11 @@ Each run is named by the title of its task, with the agent type beside it. Arbit
 
 ### Reviews and lessons
 
-Arbiter can review finished work when there is evidence to check, such as file changes or test results. The review points out what may need attention. Confirmed findings can become lessons for future runs. Use **Details** to correct a review or turn off **Auto-check findings** to decide findings yourself in the Inbox.
+Arbiter can review finished work when there is evidence to check, such as file changes or test results. The review points out what may need attention.
+
+By default, Arbiter then checks each finding again. A correct finding becomes a lesson, a wrong one is withdrawn, and one it cannot settle is only noted. Use **Details** to change any answer. To decide findings yourself in the Inbox, turn off **Auto-check findings**. This setting only covers reviews. Risky actions still wait for your approval.
+
+Later agents of the same type or role receive these lessons when they start. The main agent receives its own in each new session. Under **Agents → Lessons and library**, you can also share a lesson with your other projects.
 
 Under **Agents → Suggested rules**, you can keep a suggestion for the current project, share it across projects, or skip it. **Auto-save confirmed Project rules** is off by default. If enabled, it saves a project rule after the same issue is confirmed in several runs.
 
@@ -112,6 +122,12 @@ Project rules are kept with the project's Claude memory. Shared rules are kept i
 If you mark a finding as wrong, Arbiter withdraws a rule it saved automatically when no other confirmed finding supports it. Rules you approved yourself stay until you remove them.
 
 </details>
+
+### Scores and penalties
+
+**Agents → Scores and roles** shows two scores. The trust score drops when a helper agent breaks a rule, and the quality score comes from reviews. The main agent only gets a warning.
+
+A helper agent that breaks rules twice in one run is locked for 7 days. During that time, agents of that type run on another model. To unlock it sooner, clear the penalty in the **Violations** tab.
 
 ## Built-in rules
 

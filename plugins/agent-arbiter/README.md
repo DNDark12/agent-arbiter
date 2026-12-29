@@ -9,11 +9,11 @@
 
 [Full guide](https://github.com/DNDark12/agent-arbiter#readme) · [Hướng dẫn tiếng Việt](https://github.com/DNDark12/agent-arbiter/blob/main/README.vi.md)
 
-Agent Arbiter is a free Claude Code plugin that asks before risky actions, such as deleting a folder or resetting a database. Use it to set rules for your project, see what Claude is working on and review finished tasks.
+Agent Arbiter is a free plugin that keeps an eye on Claude Code and the agents it runs. It asks you before risky actions, such as deleting a folder or resetting a database, and reviews finished work. Confirmed mistakes become lessons for later agents. You can also set your own rules, follow what is running and see how each agent scores.
 
 ## Get started
 
-Use Claude Code 2.1.325 or later on macOS or Linux. The panel in Claude Desktop needs a newer version and is tested on 2.1.352 and later. In a Claude Code session, run these commands one at a time.
+Use Claude Code 2.1.325 or later on macOS or Linux. The panel in Claude Desktop needs a newer version and is tested on 2.1.352 and later. Open Claude Code and run these two commands in order.
 
 ```text
 /plugin marketplace add DNDark12/agent-arbiter
