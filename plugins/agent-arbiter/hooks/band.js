@@ -129,6 +129,8 @@ const BUTTON_COLUMNS = 12;
 const BAND_ICON_PX = 18;
 // The track takes the rest of the row; this only keeps a very wide window sane.
 const MAX_TRACK_COLUMNS = 160;
+// What the count of commands leaves of the Agents track, at least.
+const MIN_COUNTED_TRACK = 16;
 const METER_KEYS = ['agents', 'reviews', 'judge', 'checklist'];
 const columnsOf = text => [...text].length + 2;
 // Desktop cells are wider than the terminal's.
@@ -147,16 +149,22 @@ const countText = row => row.max ? `${row.value}/${row.max}` : '';
 const terminalMark = row => row.detained ? '⛓' : row.running ? '◉' : row.max && row.value >= row.max && row.key !== 'judge' ? '✓' : '●';
 // A background command shows its name and how long it has run. The name gives way, never the time.
 const MIN_COMMAND_COLUMNS = 24;
-const moreText = row => row.more ? ` · +${row.more}` : '';
+// How many are shown while nothing else is under way. The last one counts the others.
+const MAX_COMMAND_ROWS = 3;
+const moreText = row => row.more ? ' · ' + t(row.more === 1 ? 'band.moreCommand' : 'band.moreCommands', { count: row.more }) : '';
 const commandTime = row => row.time + moreText(row);
 function commandClock(h, row, text) {
   return runningTime(h, 'command-time:' + row.key, { startedAt: row.startedAt, after: moreText(row), text })
     ?? h.Text({ ...text, tabular: true, maxLines: 1, children: commandTime(row) });
 }
+// How many background commands run while the Agents bar stands for all: in words, or short where room is scarce.
+const commandCount = count => t(count === 1 ? 'band.commandCount' : 'band.commandCounts', { count });
+const besideTexts = row => row.commands ? [commandCount(row.commands), '>_ ' + row.commands] : [];
 function terminalLayout(rows) {
   const meters = rows.filter(row => row.max);
   const title = Math.max(0, ...meters.map(row => lengthOf(progressTitle(row.key)))), count = Math.max(0, ...meters.map(row => lengthOf(countText(row))));
-  return { title, count, used: Math.max(meters.length ? title + count + 3 : 0, ...rows.filter(row => !row.max).map(row => 2 + (row.command ?
+  const beside = Math.max(0, ...meters.map(row => row.commands ? 2 + lengthOf(besideTexts(row).at(-1)) : 0));
+  return { title, count, used: Math.max(meters.length ? title + count + 3 + beside : 0, ...rows.filter(row => !row.max).map(row => 2 + (row.command ?
     Math.min(MIN_COMMAND_COLUMNS, lengthOf(row.pill)) + 1 + lengthOf(commandTime(row)) : lengthOf(row.pill)))) };
 }
 function terminalRow(h, row, columns, onPress, layout, actions) {
@@ -170,7 +178,8 @@ function terminalRow(h, row, columns, onPress, layout, actions) {
     ] });
   }
   const { title, count } = layout, free = columns - actions - (actions ? 1 : 0) - (title + count + 5);
-  const cells = row.max && free >= MIN_TERMINAL_TRACK ? Math.min(TERMINAL_TRACK, free) : 0, share = fraction({ value: row.value, max: row.max });
+  const beside = besideTexts(row).find(text => free - lengthOf(text) - 2 >= MIN_TERMINAL_TRACK) ?? '';
+  const room = free - (beside ? lengthOf(beside) + 2 : 0), cells = row.max && room >= MIN_TERMINAL_TRACK ? Math.min(TERMINAL_TRACK, room) : 0, share = fraction({ value: row.value, max: row.max });
   // One decided item must show: never round a started bar back to empty, nor a part-done one to full.
   const done = share > 0 && cells ? Math.min(share < 1 ? cells - 1 : cells, Math.max(1, Math.round(share * cells))) : 0;
   const note = row.max && row.waiting && free - cells >= lengthOf(row.pill) + 2 ? row.pill : '';
@@ -179,6 +188,7 @@ function terminalRow(h, row, columns, onPress, layout, actions) {
     ...(row.max ? [' ', h.Text({ children: countText(row).padStart(count) })] : []),
     ...(cells ? ['  ', ...(done ? [h.Text({ color: row.color, children: '━'.repeat(done) })] : []),
       ...(cells - done ? [h.Text({ dimColor: true, children: '─'.repeat(cells - done) })] : [])] : []),
+    ...(beside ? ['  ', h.Text({ dimColor: true, children: beside })] : []),
     ...(note ? ['  ', h.Text({ color: row.color, children: note })] : [])];
   return onPress ? h.Button({ key: 'band-toggle-' + row.key, label: row.alt, plain: true, onPress, children: words })
     : h.Box({ flexDirection: 'row', flexShrink: 1, children: words.map(word => typeof word === 'string' ? h.Text({ children: word }) : word) });
@@ -196,7 +206,7 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     const drawn = agentStripSvg({ width: trackPixels(surface, free), effects: effects && row.running, key: row.key, command: true, scope: layout?.svgScope }), words = { size: 'caption', maxLines: 1 };
     return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
       h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, minWidth: 0, children: [
-        roleIcon(h, surface, row.role, BAND_ICON_PX, { animate: false }, row.alt),
+        row.follows ? h.Box({ width: BAND_ICON_PX / trackPixels(surface, 1), flexShrink: 0 }) : roleIcon(h, surface, row.role, BAND_ICON_PX, { animate: false }, row.alt),
         h.Box({ position: 'relative', flexShrink: 1, minWidth: 0, children: [
           Svg({ key: 'command-art:' + row.key, source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height }),
           h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row', alignItems: 'center',
@@ -223,6 +233,8 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
   if (inlineRatio) content.push(h.Box({ flexShrink: 1, minWidth: 0, children: [labelText] }),
     h.Box({ flexShrink: 0, children: [h.Text({ bold: true, children: `· ${ratio}` })] }));
   else if (onPress) content.push(ratio && labelColumns ? h.Box({ key: 'label-' + row.key, width: labelColumns, flexShrink: 0, children: [labelText] }) : labelText);
+  if (row.beside) content.push(h.Box({ key: 'commands-' + row.key, width: row.beside.columns, flexShrink: 0, children: [
+    h.Text({ size: 'caption', dimColor: true, maxLines: 1, children: row.beside.text })] }));
   if (!onPress || trackColumns >= 4) {
     const trackLabel = onPress ? badge : label;
     const width = onPress ? trackPixels(surface, trackColumns) : Math.max(pillWidth(label) + 24, trackPixels(surface, trackColumns));
@@ -399,11 +411,13 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
           h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0,
             flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
             paddingLeft: STRIP_WORDS_COLUMNS, paddingRight: 1, children: [
-              h.Text({ ...caption, wrap: 'truncate', children: [row.pill, h.Text({ dimColor: true, children: ' · ' + t('band.background') })] }),
+              h.Box({ flexShrink: 1, minWidth: 0, children: [
+                h.Text({ ...caption, wrap: 'truncate', children: [row.pill, h.Text({ dimColor: true, children: ' · ' + t('band.background') })] })] }),
+              ...(more ? [h.Box({ flexShrink: 0, children: [h.Text({ ...caption, dimColor: true, children: moreText({ more }) })] })] : []),
             ] }),
         ] }),
         h.Box({ width: BUTTON_COLUMNS, flexShrink: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingLeft: 'xs', children: [
-          commandClock(h, { ...row, more }, caption),
+          commandClock(h, row, caption),
         ] }),
       ] }));
     }
@@ -479,13 +493,15 @@ export function registerBand(on) {
     if (!snapshot) { void refreshStatus($, ctx); return next(e); }
     if (snapshot.hidden) { tick($, false); return next(e); }
     const now = Date.now(), rows = sessionRows(snapshot, ctx, now);
+    // Commands by themselves stand close together under one picture, folded or open.
+    const plainList = rows.every(row => row.command);
+    if (plainList) rows.forEach((row, index) => { row.follows = index > 0; });
     const agents = (snapshot.agents ?? []).map(agent => ({ ...agent, activity: currentActivity(ctx, agent.agentId) }));
     const openRun = agent => void openAgentRun($, ctx, agent);
     const openChecklist = () => void openRulesPane($, ctx, 'citizens', { kind: 'checklist', sessionId: ctx.sessionId }).catch(() => {});
     // Waiting items lead, then unfinished work, then recent completions.
     const commands = rows.filter(row => row.command);
-    const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && !row.command) ??
-      (commands.length ? { ...commands[0], more: commands.length - 1 } : rows.find(row => row.live));
+    const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && !row.command) ?? commands[0] ?? rows.find(row => row.live);
     if (!compact) { tick($, false); redrawAt($, null); return next(e); }
     const h = $.ui.resolve(e);
     tick($, !h.Client && (commands.length > 0 || agents.some(agent => agent.status === 'running')));
@@ -497,7 +513,13 @@ export function registerBand(on) {
     const Svg = svgOf(h, e.surface);
     // In a terminal the actions are words where the widest row leaves room, and each has a key
     // while the band has the keyboard. Letters only: a bare digit would be taken from an empty prompt.
-    const lines = Svg ? null : terminalLayout(selected ? [selected] : expanded ? rows : [compact]);
+    const listed = !compact.command ? [compact] : commands.slice(0, Math.min(MAX_COMMAND_ROWS, maxRows))
+      .map((row, index, shown) => ({ ...row, follows: index > 0, more: index === shown.length - 1 ? commands.length - shown.length : 0 }));
+    // The Agents bar stands for the commands too, except over the Desktop's list, which names them.
+    const counted = !commands.length ? null : selected ? (selected.key === 'agents' && e.surface !== 'desktop' ? selected : null)
+      : !expanded && compact.key === 'agents' ? compact : null;
+    if (counted) Object.assign(counted, { commands: commands.length, alt: counted.alt + ' · ' + commandCount(commands.length) });
+    const lines = Svg ? null : terminalLayout(selected ? [selected] : expanded ? rows : listed);
     const openRow = row => () => {
       if (row.command) return void openRulesPane($, ctx, 'progress', { kind: 'progress', key: 'background' }).catch(() => {});
       if (row.key === 'waits') return void openAtWaiting($);
@@ -510,7 +532,7 @@ export function registerBand(on) {
     const lead = !expanded ? compact : rows.find(row => row.waiting) ?? rows.find(row => !row.command) ?? compact;
     const open = selected ? openRow(selected) : lead.waiting ? () => void openAtWaiting($) : openRow(lead);
     const names = { 'band-list': [expanded && !selected ? 'band.fold' : 'band.list', 'l'], 'band-open': ['band.details', 'd'], 'band-hide': ['band.hide', 'h'] };
-    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key !== 'band-list' || rows.length > 1);
+    const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key !== 'band-list' || rows.length > listed.length);
     const keys = lines && e.props.isFocused === true ? 3 : 0;
     const columnsFor = (labelOf, key, gap) => shownActions.reduce((sum, name) => sum + labelOf(name) + key + gap, -gap);
     const fits = actions => lines.used + 2 + MIN_TERMINAL_TRACK + 1 + actions <= (bodyColumns ?? 80);
@@ -519,12 +541,12 @@ export function registerBand(on) {
     if (lines) lines.actions = worded ? wordColumns : keyed ? glyphColumns : columnsFor(() => 1, 0, 1);
     const icon = (key, label, onPress) => h.Button({ key, label: worded && names[key] ? t(names[key][0]) : label,
       ...(keyed && names[key] ? { hotkey: names[key][1] } : {}), plain: true, dimColor: true, onPress });
-    const fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
+    const fit = Svg && !plainList ? Math.floor((maxRows + 1) / 2) : maxRows;
     // The last line that fits counts the rows left out and opens them. They then stand without
     // gaps, and the surface scrolls what is still too tall, as it does when no line is free to count.
     const every = snapshot.expanded === 'all' || fit < 2, cut = expanded && !every && rows.length > fit;
-    const gap = Svg && !(every && rows.length > fit) ? 1 : 0;
-    const columns = bodyColumns ?? 80, visible = selected ? [selected] : !expanded ? [compact] : cut ? rows.slice(0, fit - 1) : rows;
+    const gap = !Svg || expanded && every && rows.length > fit ? 0 : plainList || !expanded ? (e.surface === 'desktop' ? 'xs' : 0) : 1;
+    const columns = bodyColumns ?? 80, visible = selected ? [selected] : !expanded ? listed : cut ? rows.slice(0, fit - 1) : rows;
     const desktopAgentHeader = Boolean(Svg && e.surface === 'desktop' && visible.length === 1 && visible[0].key === 'agents');
     // The Desktop Agents bar ends where its column of actions and stats begins: beside the title
     // and the track, the row holds only the icon and two gaps, one of them counted below.
@@ -545,6 +567,13 @@ export function registerBand(on) {
       const own = Math.min(widestLabel, columnsOf(progressTitle(visible[0].key)) - (e.surface === 'desktop' ? 1 : 0));
       layout.trackColumns += widestLabel - own;
       layout.labelColumns = own;
+    }
+    for (const text of counted && Svg && layout.trackColumns ? besideTexts(counted) : []) {
+      const width = Math.ceil(textWidth(text) / trackPixels(e.surface, 1));
+      if (layout.trackColumns - width - 1 < MIN_COUNTED_TRACK) continue;
+      counted.beside = { text, columns: width };
+      layout.trackColumns -= width + 1;
+      break;
     }
     if (desktopAgentHeader && layout.trackColumns) {
       layout.desktopAgentHeader = true;

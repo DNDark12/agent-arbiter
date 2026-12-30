@@ -880,6 +880,56 @@ test('terminal actions are words where they fit, glyphs where they do not, and t
   }
 });
 
+test('the Agents bar counts the background commands it stands for, on every surface and at every width',async t=>{
+  const {$}=await world(t),ctx=await observationContext($),hooks=[];let svg=true;
+  setLanguage('en');t.after(()=>{setLanguage('en');forgetNotes();});
+  $.ui={...$.ui,resolve:()=>table(svg),invalidate(){}};registerBand((...args)=>hooks.push(args));
+  await saveProjectSettings($,ctx,{mode:'observe',checklist:false,autoReviews:false});
+  await emit($,ctx,null,'spawn.result','agent',{childAgentId:'a',status:'started',citizen:{name:'coder'}});await refreshStatus($,ctx);
+  const draw=(surface,bodyColumns)=>{svg=surface!=='terminal';
+    return hooks.find(([event,match])=>event==='ui.render'&&match.component==='AbovePrompt')[2]($,{surface,props:{bodyColumns,maxRows:12,hasSurvey:false}},()=>null);};
+  const said=tree=>texts(tree).join(' '),count=/(\d+) background commands?|>_ (\d+)/;
+  assert.doesNotMatch(said(await draw('desktop',90)),count);
+  const end=async columns=>find(await draw('desktop',columns),'Svg').at(-1).props.width+find(await draw('desktop',columns),'Box').filter(node=>/^(?:label|commands)-agents$/.test(node.props.key))
+    .reduce((sum,node)=>sum+(node.props.width+1)*8.5,0);
+  const before=await end(90);
+  for(const [id,text] of [['one','1 background command'],['two','2 background commands']]){
+    startBackgroundCommand($,ctx,id,{description:'Command '+id});
+    for(const surface of ['desktop','vscode','terminal']){
+      const tree=await draw(surface,90);
+      assert.equal(count.exec(said(tree))?.[0],text,surface);assert.doesNotMatch(said(tree),/Command one/);
+      if(surface!=='terminal')assert.ok(find(tree,'Svg').some(node=>node.props.alt?.endsWith(' · '+text)),surface+' says it to a screen reader');
+    }
+  }
+  assert.ok(Math.abs(await end(90)-before)<=1,'the bar still ends at the same place');
+  for(const surface of ['desktop','terminal'])for(const columns of [46,60,90,140])assert.equal(Number(count.exec(said(await draw(surface,columns))).slice(1).find(Boolean)),2,surface+' '+columns);
+  // The Desktop's open list names them; the others count them still.
+  selectBandProgress($,ctx,'agents');
+  assert.match(said(await draw('desktop',90)),/Command two .*Command one/);assert.doesNotMatch(said(await draw('desktop',90)),count);
+  for(const surface of ['vscode','terminal'])assert.match(said(await draw(surface,90)),count,surface);
+  selectBandProgress($,ctx,null);setBandExpanded($,ctx,true);
+  for(const surface of ['desktop','terminal']){
+    const tree=await draw(surface,90);
+    assert.match(said(tree),/Command two .*Command one/);assert.doesNotMatch(said(tree),count,'each has a row of its own');
+  }
+});
+
+test('a list of background commands has one picture and keeps every strip in line',async t=>{
+  const {$}=await world(t),ctx=await observationContext($),hooks=[];setLanguage('en');t.after(()=>{setLanguage('en');forgetNotes();});
+  $.ui={...$.ui,resolve:()=>table(true),invalidate(){}};registerBand((...args)=>hooks.push(args));await refreshStatus($,ctx);
+  for(const id of ['a','b','c','d'])startBackgroundCommand($,ctx,id,{description:'Command '+id});
+  const draw=maxRows=>hooks.find(([event,match])=>event==='ui.render'&&match.component==='AbovePrompt')[2]($,{surface:'desktop',props:{bodyColumns:90,maxRows,hasSurvey:false}},()=>null);
+  const tree=await draw(12),art=find(tree,'Svg'),strips=art.filter(node=>String(node.props.key).startsWith('command-art:'));
+  assert.equal(strips.length,3);assert.equal(art.length-strips.length,1);
+  assert.equal(new Set(strips.map(node=>node.props.width)).size,1);
+  assert.equal(find(tree,'Box').filter(node=>node.props.width===18/8.5).length,2,'the rows below keep the room of the picture');
+  for(const rows of [1,2,3])assert.equal(find(await draw(rows),'Svg').length-1,rows,rows+' rows of room');
+  setBandExpanded($,ctx,true);
+  const open=await draw(4);
+  assert.equal(find(open,'Svg').length-1,4,'opened, it only grows');assert.equal(open.props.gap,tree.props.gap);
+  assert.deepEqual(find(open,'Svg').slice(0,3).map(node=>node.props.source),find(tree,'Svg').slice(0,3).map(node=>node.props.source),'and no picture starts again');
+});
+
 test('an expanded band without room for every row counts the rest and opens it',async t=>{
   const b=await drawnBand(t,{full:true}),settle=beginWait(b.$,b.ctx,null,'ask','question');
   t.after(settle);
@@ -1028,12 +1078,24 @@ test('the band keeps a background Bash job visible until its own native completi
   await launched('bg-first', { description: 'Run the randomised sweeps on the final code' });
   now += 161000;
   assert.deepEqual(await commands(), ['Run the randomised sweeps on the final code 2m 41s']);
-  // Without a list, the newest is named and the others are counted. The list names each, newest first.
+  // Up to three are named, newest first. The last one counts the others, and the list then names each.
   await launched('bg-second', { description: 'Watch the build' });
   now += 5000;
-  assert.deepEqual(await commands(), ['Watch the build 05s · +1']);
-  find(await draw(), 'Button').find(node => node.props.key === 'band-list').props.onPress();
-  assert.deepEqual(await commands(), ['Watch the build 05s', 'Run the randomised sweeps on the final code 2m 46s']);
+  const both = ['Watch the build 05s', 'Run the randomised sweeps on the final code 2m 46s'];
+  const list = async () => find(await draw(), 'Button').find(node => node.props.key === 'band-list');
+  assert.deepEqual(await commands(), both);
+  assert.equal(await list(), undefined, 'nothing is left out, so there is no list to open');
+  for (const id of ['bg-third', 'bg-fourth', 'bg-fifth']) { now += 1000; await launched(id, { description: id }); }
+  assert.deepEqual(await commands(), ['bg-fifth 00s', 'bg-fourth 01s', 'bg-third 02s · +2 commands']);
+  (await list()).props.onPress();
+  assert.equal((await commands()).length, 5);
+  assert.ok(!(await commands()).some(line => line.includes('+')));
+  (await list()).props.onPress();
+  await notified('bg-fifth', 'completed');
+  assert.match((await commands()).at(-1), / · \+1 command$/);
+  for (const id of ['bg-third', 'bg-fourth']) await notified(id, 'completed');
+  now -= 3000;
+  assert.deepEqual(await commands(), both);
   assert.ok(!find(await draw(), 'Client').some(node => String(node.props.key).startsWith('band-toggle-background')), 'a command opens nothing');
   await hook('turn.complete')($, { turnId: 'lead', reason: 'answer', answer: 'The tests are running.' }, async () => null);
   await notified('bg-first', 'completed', 'peer');
