@@ -749,7 +749,8 @@ async function formatterIgnores($, formatter) {
 async function patched($,ctx,item){
   const {patch}=item,repository=async folder=>{const place=await resolvedPath($,folder,ctx.root) ?? folder;return await repositoryRoot($,place).catch(()=>null) ?? place;};
   // A patch Git makes of another repository is as foreign as any other.
-  if(patch.own && await repository(patch.own.from)!==await repository(patch.own.to))delete patch.own;
+  // Outside any, git diff compares two files of the folder.
+  if(patch.own && (await repository(patch.own.from)!==await repository(patch.own.to) || await repositoryRoot($,await resolvedPath($,patch.own.from,ctx.root) ?? patch.own.from).catch(()=>null)===null))delete patch.own;
   const folder=await resolvedPath($,item.target,ctx.root) ?? item.target;
   // Git counts from the top of the repository, patch from the folder it runs in.
   const top=patch.git?await repositoryRoot($,folder).catch(()=>null) ?? folder:folder,below=top!==folder;

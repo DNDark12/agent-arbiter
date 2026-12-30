@@ -86,6 +86,10 @@ test('names of any kind in a patch are read, and its filters keep to what they l
 test('only a patch Git makes of this repository is taken for everyday work',async t=>{
  const {w,run}=await project(t,{files:['src/a.js','other/a','.claude/settings.json']});for(const folder of ['','other/'])await w.$.fs.write(w.root+'/'+folder+'.git/HEAD','ref: refs/heads/main\n');
  await all(run,'runs',['git diff | git apply -R','git --no-pager diff | git apply -R','cd src && git diff | git apply -R','echo hi > log.txt; git diff | git apply -R']);
+ await all(run,'runs',['git diff --cached -- src | git apply -R','git diff -U5 --binary HEAD~2 HEAD | git apply -R -p1','git show -w HEAD | git apply -R','git log -p -1 | git apply -R','git format-patch -1 --stdout | git apply -R']);
+ // Of files elsewhere, or with names that mean other files here.
+ await all(run,'asks each time',['git diff /tmp/a /tmp/b | git apply','git diff ../a ../b | git apply','git diff src/../../a b | git apply','git diff ~/a b | git apply','git diff | git apply -p2','git diff | git apply -p0','git diff | patch -p3',
+  'git diff --relative | git apply','git -C src diff --relative | git apply','git diff --no-pref | git apply','git diff --src-pre=x/ | git apply','git diff --unheard-of | git apply','git diff --outp=x | git apply']);
  await all(run,'asks each time',['cd other && git diff | git -C .. apply','(cd other && git diff) | git apply','git -C other diff | git apply','git diff --no-prefix | git apply','git diff | git -c x.y=z apply','echo x > .claude/x.md; git diff | git apply -R']);
 });
 
@@ -1169,4 +1173,25 @@ test('the question names a file of a worktree by its path from the folder that i
  // The project itself is named, not a lone dot that reads as the folder above.
  assert.equal(await asked({tool:'Bash',command:'git checkout -- .'}),'git.discard on '+ctx.root);
  assert.equal(await asked({tool:'Write',file_path:w.root+'/src/a.js',content:'x'}),'file.write on src/a.js');
+});
+
+test('outside a repository a patch of two files is not one Git makes of what it holds',async t=>{
+ const {run}=await project(t,{files:['a','b','.claude/settings.json']});
+ await all(run,'asks each time',['git diff a b | git apply']);
+});
+
+test('a patch is read only where Git and patch are sure to read the same names in it',async t=>{
+ const {w,run}=await project(t,{rules:[deny('secrets/k')],files:['src/a.js','secrets/k','.claude/settings.json']}),put=(name,text)=>w.$.fs.write(w.root+'/'+name+'.patch',text);
+ const plain=(after,name='secrets/k')=>`--- a/${name}${after}\n+++ b/${name}${after}\n@@ -1 +1 @@\n-x\n+y\n`,mail=(headers,name='src/a.js')=>`From: a\n${headers}\nSubject: x\n\n---\n`+changeOf(name);
+ await put('tab',plain('\t2026-01-01 10:00:00.000000000 +0700'));await put('bare',plain(''));
+ await all(run,'blocked',['git apply tab.patch','git apply bare.patch','patch -p1 < tab.patch']);
+ // A time without a tab, or any other word, ends the name for one of the two.
+ for(const [index,after] of [' 2026-01-01 10:00:00',' x','\tx\t2026-01-01 10:00:00'].entries()){
+  await put('odd'+index,plain(after));for(const command of ['git apply','patch -p1 <'])assert.notEqual(await run(`${command} odd${index}.patch`),'runs',command+JSON.stringify(after));
+ }
+ await put('fine',plain('\t(working copy)','src/a.js'));await all(run,'runs',['git apply fine.patch','patch -p1 < fine.patch']);
+ for(const coding of ['7bit','8bit','binary']){await put('mail',mail('Content-Transfer-Encoding: '+coding));await all(run,'runs',['git am mail.patch']);}
+ for(const headers of ['Content-Transfer-Encoding: base64','content-transfer-encoding: x-base64','Content-Transfer-Encoding:\n base64','Content-Transfer-Encoding: 7bit\n base64','Content-Transfer-Encoding: "quoted-printable"','Content-Type: text/plain; format=flowed; delsp=yes','Content-Type: text/plain;\n format="Flowed"']){
+  await put('coded',mail(headers));await all(run,'asks each time',['git am coded.patch']);
+ }
 });

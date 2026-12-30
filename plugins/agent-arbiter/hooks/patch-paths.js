@@ -47,11 +47,11 @@ export function patchLimits({ git, directory }, below) {
 
 // below: as above. A patch without Git's own header then counts from there, and Git guesses how much of its
 // names to leave out: such a patch is not read.
-// mail: git am decodes what is in it first.
+// mail: git am decodes what is in it first, and joins lines that were sent as flowed text.
 export function patchPaths(text, { git = false, mail = false, strip, directory = '', filters = [], reverse = false, below = false }) {
   if (typeof text !== 'string' || !text.length || text.length > LIMIT ||
       !Number.isInteger(strip) || strip < 0 || strip > 32 || directory && !safeName(directory)) return null;
-  if (mail && /^content-transfer-encoding:[ \t]*(?:base64|quoted-printable)/im.test(text)) return null;
+  if (mail && (/^content-transfer-encoding(?!:[ \t]*(?:7bit|8bit|binary)[ \t]*\r?\n(?![ \t]))/im.test(text) || /format=\s*"?flowed/i.test(text))) return null;
   const lines = text.split(/\r?\n/), targets = new Set();
   // Git holds the new name, which is the old one where it takes the patch back, against its filters, and a file that is moved then leaves its old place too.
   const taken = patchFilter(filters);
@@ -86,8 +86,8 @@ export function patchPaths(text, { git = false, mail = false, strip, directory =
       return Boolean(path);
     };
     if (lines[at]?.startsWith('--- ')) {
-      const before = sideName(lines[at++], '--- ');
-      const after = sideName(lines[at++] ?? '', '+++ ');
+      const before = sideName(lines[at++], '--- ', git && header);
+      const after = sideName(lines[at++] ?? '', '+++ ', git && header);
       if (!before || !after || before === '/dev/null' && after === '/dev/null') return null;
       for (const [index, name] of [before, after].entries())
         if (name !== '/dev/null' && (!safeName(name) || header && name !== header[index] || !add(name))) return null;
@@ -141,10 +141,12 @@ function moveHeader(lines, at) {
   return cut >= before.length && text[cut] === ' ' && second.endsWith(after) && !first.slice(0, -before.length).includes(' ') && !second.slice(0, -after.length).includes(' ') &&
     ![first, second].some(name => /["\\]/.test(name)) ? `${quote(first)} ${quote(second)}` : null;
 }
-// The name on a --- or +++ line. After one with a space Git puts a tab.
-function sideName(line, start) {
+// The name on a --- or +++ line. After one with a space Git puts a tab. sure: Git compares it with its own header.
+// Without one Git takes a time at the end for no part of the name, and patch ends the name at its first space.
+function sideName(line, start, sure) {
   if (!line.startsWith(start)) return null;
-  const name = line.slice(start.length).split('\t')[0];
+  const [name, ...more] = line.slice(start.length).split('\t');
+  if (!sure && (/\s/.test(name) || more.length > 1 || !/^(?:\d{4}-\d\d-\d\d[ \d:.+-]*|\([\w ]+\))?\s*$/.test(more[0] ?? ''))) return null;
   return name ? unquoted(name) : null;
 }
 
