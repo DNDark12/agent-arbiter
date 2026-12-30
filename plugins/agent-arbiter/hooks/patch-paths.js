@@ -45,13 +45,18 @@ export function patchLimits({ git, directory }, below) {
   return git && directory && safeName(directory) ? [{ folder: directory }, ...(below ? [{ folder: directory, below: true }] : [])] : null;
 }
 
+// A line of a mail that says how its text is sent, other than plainly. Git also reads such a line where it goes
+// on below or is itself in code (=?utf-8?q?…?=), so whatever is not one of the plain ones counts.
+const CODED = /^content-(?:type|transfer-encoding)(?<!type(?=:[ \t]*text\/plain(?:;[ \t]*charset="?(?:utf-8|us-ascii|iso-8859-1)"?)?[ \t]*\r?\n(?![ \t])))(?<!encoding(?=:[ \t]*(?:7bit|8bit|binary)[ \t]*\r?\n(?![ \t])))/im;
+
 // below: as above. A patch without Git's own header then counts from there, and Git guesses how much of its
 // names to leave out: such a patch is not read.
 // mail: git am decodes what is in it first, and joins lines that were sent as flowed text.
 export function patchPaths(text, { git = false, mail = false, strip, directory = '', filters = [], reverse = false, below = false }) {
   if (typeof text !== 'string' || !text.length || text.length > LIMIT ||
       !Number.isInteger(strip) || strip < 0 || strip > 32 || directory && !safeName(directory)) return null;
-  if (mail && (/^content-transfer-encoding(?!:[ \t]*(?:7bit|8bit|binary)[ \t]*\r?\n(?![ \t]))/im.test(text) || /format=\s*"?flowed/i.test(text))) return null;
+  // Git passes over the space before the first line of a mail.
+  if (mail && CODED.test(text.trimStart())) return null;
   const lines = text.split(/\r?\n/), targets = new Set();
   // Git holds the new name, which is the old one where it takes the patch back, against its filters, and a file that is moved then leaves its old place too.
   const taken = patchFilter(filters);

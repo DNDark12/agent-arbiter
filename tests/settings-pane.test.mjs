@@ -1962,7 +1962,7 @@ test('switching a built-in rule off and on, or editing a custom one, asks again 
  await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'enforce',rules:[{id:'user:a',action:'file.write',target:'private/**',effect:'ask'}]}));
  p.$.ui.ask=async(question,options)=>{questions.push(question);return options.includes('Allow this rule for the session')?'Allow this rule for the session':options[0];};
  // The fixture's plugin folder is the project itself, which nobody may write.
- const ctx={...p.ctx,pluginRoot:p.root+'/extension'};
+ const ctx={...p.ctx,pluginRoot:p.root+'/extension',pluginPlace:p.root+'/extension'};
  const remove=()=>enforceTool(p.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'remove'),write=()=>enforceTool(p.$,ctx,{tool:'Write',file_path:p.root+'/private/key'},{},'write');
  await remove();await write();assert.equal(questions.length,2);
  await p.press('refresh-rules');await p.input('rule-search','reset-hard');
@@ -1984,7 +1984,7 @@ test('the parent of a run is named by what it was asked to do',async t=>{
 });
 
 test('turning Arbiter off and on again takes back every answer given for the session',async t=>{
- const p=await pane(t,'settings'),ctx={...p.ctx,pluginRoot:p.root+'/extension'};let asked=0;
+ const p=await pane(t,'settings'),ctx={...p.ctx,pluginRoot:p.root+'/extension',pluginPlace:p.root+'/extension'};let asked=0;
  await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'enforce'}));
  p.$.ui.ask=async(_question,options)=>{asked++;return options.includes('Allow this rule for the session')?'Allow this rule for the session':options[0];};
  const reset=()=>enforceTool(p.$,ctx,{tool:'Bash',command:'git reset --hard'},{},'reset');

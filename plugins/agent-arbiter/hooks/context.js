@@ -50,7 +50,7 @@ export async function observationContext($, options = {}) {
   try { const repo = await $.session.repo(); if (repo?.root) projectRoot = await realPath($, repo.root); }
   catch { /* Repo unavailable: explicitly fall back to directory scope. */ }
   const configuredRoot=await realPath($,await configRoot($));
-  const ctx={root,sessionRoot,projectRoot,sessionId:await $.session.id(),configRoot:configuredRoot,home:await $.env.get('HOME') || null,pluginRoot:pluginDirectory($),
+  const ctx={root,sessionRoot,projectRoot,sessionId:await $.session.id(),configRoot:configuredRoot,home:await $.env.get('HOME') || null,pluginRoot:pluginDirectory($),pluginPlace:await realPath($,pluginDirectory($)),
     projectId:await digest(projectRoot),checkoutId:await digest(root),archiveRoot:`${configuredRoot}/plugins/data/agent-arbiter/v1`};
   // Damaged preferences never take the context away: the gate still has rules to apply.
   const {settings,problem}=await gateSettings($,ctx);

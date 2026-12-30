@@ -187,11 +187,11 @@ const CLAUDE_FOLDERS=['agents','hooks','skills','commands','rules'],LOADED=/\.(?
 // file's own name, as in a Write call, so that [id].tsx is not read as a wildcard.
 function protectedKind(path,ctx,subtree=false,patterns=true){
   path=fold(path);
-  ctx={archiveRoot:fold(ctx.archiveRoot),dataRoot:fold(ctx.dataRoot),configRoot:fold(ctx.configRoot),pluginRoot:fold(ctx.pluginRoot),
+  ctx={archiveRoot:fold(ctx.archiveRoot),dataRoot:fold(ctx.dataRoot),configRoot:fold(ctx.configRoot),pluginRoot:fold(ctx.pluginRoot),pluginPlace:fold(ctx.pluginPlace ?? ctx.pluginRoot),
     projectRoot:fold(ctx.projectRoot),root:fold(ctx.root),home:fold(ctx.home)};
   const hits=file=>touches(path,file,subtree,patterns);
   const covers=root=>typeof root==='string' && root.length>0 && (within(path,root) || hits(root));
-  if([ctx.archiveRoot,ctx.dataRoot,ctx.configRoot+'/plugins/data/agent-arbiter',ctx.pluginRoot].some(covers))return 'court';
+  if([ctx.archiveRoot,ctx.dataRoot,ctx.configRoot+'/plugins/data/agent-arbiter',ctx.pluginRoot,ctx.pluginPlace].some(covers))return 'court';
   // Each checkout has its own Claude settings: this one, the main one, and the worktree
   // under .claude/worktrees the path lies in. Everything else there is ordinary work.
   const checkouts=new Set([ctx.projectRoot,ctx.root].filter(Boolean));

@@ -84,9 +84,17 @@ test('names of any kind in a patch are read, and its filters keep to what they l
 });
 
 test('only a patch Git makes of this repository is taken for everyday work',async t=>{
- const {w,run}=await project(t,{files:['src/a.js','other/a','.claude/settings.json']});for(const folder of ['','other/'])await w.$.fs.write(w.root+'/'+folder+'.git/HEAD','ref: refs/heads/main\n');
+ const {w,run}=await project(t,{files:['src/a.js','other/a','.claude/settings.json','.claude/worktrees/w/.claude/settings.json']});for(const folder of ['','other/'])await w.$.fs.write(w.root+'/'+folder+'.git/HEAD','ref: refs/heads/main\n');
  await all(run,'runs',['git diff | git apply -R','git --no-pager diff | git apply -R','cd src && git diff | git apply -R','echo hi > log.txt; git diff | git apply -R']);
- await all(run,'runs',['git diff --cached -- src | git apply -R','git diff -U5 --binary HEAD~2 HEAD | git apply -R -p1','git show -w HEAD | git apply -R','git log -p -1 | git apply -R','git format-patch -1 --stdout | git apply -R']);
+ await all(run,'runs',['git diff --cached -- src | git apply -R','git diff -U5 --binary HEAD~2 HEAD | git apply -R -p1','git show -w HEAD | git apply -R','git log -p -1 | git apply -R','git show | git apply -R','git show @~2 | git apply -R','git show HEAD^ -- src | git apply -R','git show 1a2b3c4~0 | git apply -R']);
+ // A file or a tag that Git shows, and the message in a mail it makes, may hold a patch somebody wrote.
+ await all(run,'asks each time',['git show 1a2b3c4 | git apply','git show v1.0 | git apply','git show HEAD v1.0 | git apply','git show HEAD 1a2b3c4 -- src | git apply','git show -p v1.0 | patch -p1','git format-patch -1 --stdout | git apply','git format-patch -1 --stdout | git am']);
+ // patch reads an indented patch too, as in a message.
+ await all(run,'asks each time',['git show HEAD | patch -p1','git --no-pager show HEAD | patch -p1 -R','git log -p -1 | patch -p1']);
+ await all(run,'runs',['git stash show -p | patch -p1','git diff HEAD~1 | patch -p1']);
+ // patch -d writes in another folder than the one that is looked at.
+ await all(run,'runs',['git diff | patch -p1 -R']);
+ await all(run,'asks each time',['git diff | patch -p1 -d .','git diff | patch -p1 --directory=.claude/worktrees/w','git diff | patch -d .claude/worktrees/w -p1','git diff | patch -p1 --dir .']);
  // Of files elsewhere, or with names that mean other files here.
  await all(run,'asks each time',['git diff /tmp/a /tmp/b | git apply','git diff ../a ../b | git apply','git diff src/../../a b | git apply','git diff ~/a b | git apply','git diff | git apply -p2','git diff | git apply -p0','git diff | patch -p3',
   'git diff --relative | git apply','git -C src diff --relative | git apply','git diff --no-pref | git apply','git diff --src-pre=x/ | git apply','git diff --unheard-of | git apply','git diff --outp=x | git apply']);
@@ -1191,7 +1199,19 @@ test('a patch is read only where Git and patch are sure to read the same names i
  }
  await put('fine',plain('\t(working copy)','src/a.js'));await all(run,'runs',['git apply fine.patch','patch -p1 < fine.patch']);
  for(const coding of ['7bit','8bit','binary']){await put('mail',mail('Content-Transfer-Encoding: '+coding));await all(run,'runs',['git am mail.patch']);}
- for(const headers of ['Content-Transfer-Encoding: base64','content-transfer-encoding: x-base64','Content-Transfer-Encoding:\n base64','Content-Transfer-Encoding: 7bit\n base64','Content-Transfer-Encoding: "quoted-printable"','Content-Type: text/plain; format=flowed; delsp=yes','Content-Type: text/plain;\n format="Flowed"']){
+ for(const type of ['text/plain; charset=UTF-8','text/plain;charset="utf-8"','text/plain']){await put('mail',mail('MIME-Version: 1.0\nContent-Type: '+type+'\nContent-Transfer-Encoding: 8bit'));await all(run,'runs',['git am mail.patch']);}
+ for(const start of [' ','\n\t']){await put('spaced',start+'Content-Type: text/plain; format=flowed\n'+mail('X: y'));await all(run,'asks each time',['git am spaced.patch']);}
+ for(const headers of ['Content-Type: =?utf-8?q?text/plain;_format=3Dflowed?=','Content-Type: text/plain; =?utf-8?b?Zm9ybWF0PWZsb3dlZA==?=','Content-Type: text/plain; charset=UTF-8\n =?utf-8?q?;_format=3Dflowed?=','Content-Transfer-Encoding: =?utf-8?q?base64?=','Content-Type: text/plain; charset=UTF-7','Content-Type: multipart/mixed; boundary="x"','Content-Type:\n text/plain','Content-Transfer-Encoding: base64','content-transfer-encoding: x-base64','Content-Transfer-Encoding:\n base64','Content-Transfer-Encoding: 7bit\n base64','Content-Transfer-Encoding: "quoted-printable"','Content-Type: text/plain; format=flowed; delsp=yes','Content-Type: text/plain;\n format="Flowed"']){
   await put('coded',mail(headers));await all(run,'asks each time',['git am coded.patch']);
  }
+});
+
+test("Arbiter's own files are held by either path where Claude's folder is a link",async t=>{
+ const {w,config}=await project(t),home=await mkdtemp(join(tmpdir(),'link-'));t.after(()=>rm(home,{recursive:true,force:true}));
+ await w.$.fs.write(config+'/extension/hooks/gate.js','x');await symlink(config,home+'/claude');
+ const env=w.$.env.get;w.$.env.get=async name=>name==='CLAUDE_CONFIG_DIR'?home+'/claude':env(name);w.$.plugin.root=home+'/claude/extension';
+ const ctx=await observationContext(w.$);let number=0;
+ for(const folder of [config,home+'/claude'])for(const file of ['/extension/hooks/gate.js','/plugins/data/agent-arbiter/v1/x.json'])
+  for(const event of [{tool:'Write',file_path:folder+file,content:'x'},{tool:'Bash',command:'echo x > '+folder+file},{tool:'Bash',command:'rm -rf '+folder+file}])
+   assert.match((await enforceTool(w.$,ctx,event,{},'link'+ ++number))?.deny ?? 'runs',/file\.arbiter/,JSON.stringify(event));
 });

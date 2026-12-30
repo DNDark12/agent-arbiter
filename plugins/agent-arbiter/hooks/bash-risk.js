@@ -431,10 +431,14 @@ const REPOSITORY_FILES = new RegExp(`^\\s*git\\s+(?:(?:diff|show|log)\\s(?=[^|]*
 // Git's own patch of what this repository holds, and not the text of a file in it. One that is asked for
 // Claude's folder, for a pattern that may fit it, for files elsewhere, or with an option that may name the
 // files in another way (--relative, --no-prefix) or that is not known here, is no everyday patch.
+// git show prints a file or the text of a tag as it stands, so it must name a commit: HEAD, or x~1 and x^,
+// which are nothing else. git format-patch does so with the message of a commit, which may hold a patch too.
 const PATCH_OPTIONS = /^(?:-[puwbWk]|-[UMCB]\d*%?|-\d+|-n\d+|-(?:U|n)|--(?:cached|staged|patch|no-color|color=never|binary|full-index|minimal|patience|histogram|diff-algorithm=[a-z]+|function-context|unified=\d+|find-renames(?:=\d+%?)?|no-renames|ignore-(?:all-space|space-change|space-at-eol|blank-lines|cr-at-eol)|diff-filter=[A-Za-z]+|no-ext-diff|no-textconv|merge-base|first-parent|reverse|stdout|keep-subject|no-stat|))$/;
+const COMMIT = /^(?:HEAD|@)$|.[~^]\d*$/;
 const makesPatch = all => {
   const args = /^(?:--no-pager|-P)$/.test(all[0]?.value) ? all.slice(1) : all, words = args.map(word => word.value), rest = words.slice(words[0] === 'stash' ? 2 : 1);
-  return args.every(word => word.literal && !word.glob && !word.refs) && (['diff', 'show', 'log', 'format-patch'].includes(words[0]) || words[0] === 'stash' && words[1] === 'show') &&
+  return args.every(word => word.literal && !word.glob && !word.refs) && (['diff', 'show', 'log'].includes(words[0]) || words[0] === 'stash' && words[1] === 'show') &&
+    (words[0] !== 'show' || rest.slice(0, rest.includes('--') ? rest.indexOf('--') : rest.length).every(value => value.startsWith('-') || COMMIT.test(value))) &&
     rest.every(value => value.startsWith('-') ? PATCH_OPTIONS.test(value) : !/[:*?[]|^[/~]|(?:^|\/)\.claude(?:\/|$)/i.test(value) && !value.split('/').includes('..'));
 };
 // Whether one of these actions may have given the file at this path other contents.
@@ -1782,8 +1786,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     const known = !sources.some(item => item?.path && (stirred && stirred !== 'git' || remade(resolve(item.base, item.path)))) && Number.isInteger(strip) && sources.length <= 8 && sources.every(Boolean) &&
       (git || !options.has('d', 'directory') || inputs.every(word => word.value !== '-' && isAbsolute(word.value)));
     const claude = writes.some(item => item.target === '*' || /[*?[{]/.test(item.target) || /(?:^|\/)\.claude(?:\/|$)/i.test(item.target));
-    // own: only as Git wrote it. With another -p its names mean other files.
-    return { git, ...(mail && { mail: true }), strip, directory, filters, ...(git && args.some(word => ['-R', '--reverse'].includes(word.value)) && { reverse: true }), sources: known ? sources : null, ...(known && stirred === 'git' && { checkedOut: [...budget.gitAt] }), ...(piped && reading.own && strip === 1 && !directory && !claude && { own: { from: reading.own.base, to: base } }) };
+    // own: only as Git wrote it. With another -p its names mean other files, and so they do in the folder of patch -d.
+    // patch also takes an indented patch, as in the message git show and git log print before theirs.
+    return { git, ...(mail && { mail: true }), strip, directory, filters, ...(git && args.some(word => ['-R', '--reverse'].includes(word.value)) && { reverse: true }), sources: known ? sources : null, ...(known && stirred === 'git' && { checkedOut: [...budget.gitAt] }), ...(piped && reading.own && strip === 1 && !directory && (git || !options.has('d', 'directory') && !reading.own.message) && !claude && { own: { from: reading.own.base, to: base } }) };
   };
   const saveDownload = (word, base) => {
     const start = result.actions.length;
@@ -3121,7 +3126,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       // For git apply and patch: where the patch in the pipe comes from.
       if (copying) for (const key of ['file', 'literal', 'own']) { if (reading[key]) prints[key] = reading[key]; }
       else if (name === 'cat' && inner[0] === words[0] && args.length === 1 && args[0].literal && !args[0].glob && !args[0].value.startsWith('-')) prints.file = { ...args[0], base: directory };
-      else if (name === 'git' && makesPatch(args) && typeof directory === 'string' && isAbsolute(directory)) prints.own = { base: directory };
+      else if (name === 'git' && makesPatch(args) && typeof directory === 'string' && isAbsolute(directory)) prints.own = { base: directory, message: args.some(word => ['show', 'log'].includes(word.value)) && args[0].value !== 'stash' };
     }
     run(words, directory, depth, true);
     return prints;
