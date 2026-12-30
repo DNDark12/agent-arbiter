@@ -152,9 +152,9 @@ test('command replies follow the chosen language',async t=>{
 
 test('a mode command says which mode this project is in now, and quarantine says what it set aside',async t=>{
  const {w,ctx}=await fresh(t);t.after(()=>setLanguage('en'));
- const modes={'mode observe':['observe','Mode for this project: Observe.','Chế độ của Project: Chỉ ghi nhận.'],
-  'mode enforce':['enforce','Mode for this project: Enforce.','Chế độ của Project: Đang bảo vệ.'],
-  off:['off','Mode for this project: Off.','Chế độ của Project: Tắt.'],'mode off':['off','Mode for this project: Off.','Chế độ của Project: Tắt.']};
+ const modes={'mode observe':['observe','Mode for this project: Observe.','Chế độ của Project: Observe.'],
+  'mode enforce':['enforce','Mode for this project: Enforce.','Chế độ của Project: Enforce.'],
+  off:['off','Mode for this project: Off.','Chế độ của Project: Off.'],'mode off':['off','Mode for this project: Off.','Chế độ của Project: Off.']};
  for(const [args,[mode,...answers]] of Object.entries(modes))for(const [index,language] of ['en','vi'].entries()){
   setLanguage(language);
   assert.equal((await w.command(args)).text,answers[index]);

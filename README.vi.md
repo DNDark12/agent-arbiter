@@ -86,9 +86,9 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 
 | Chế độ | Cách hoạt động |
 |---|---|
-| **Đang bảo vệ** (mặc định) | Áp dụng quy tắc (hỏi hoặc chặn) và ghi nhận vi phạm. |
-| **Chỉ ghi nhận** | Ghi lại hoạt động nhưng không áp dụng quy tắc. Tính năng đánh giá vẫn chạy và gửi dữ liệu cho model. Để tắt, gõ `/arbiter judge off`. |
-| **Tắt** | Ngừng hoạt động trong dự án này. |
+| **Enforce** (mặc định) | Áp dụng quy tắc (hỏi hoặc chặn) và ghi nhận vi phạm. |
+| **Observe** | Ghi lại hoạt động nhưng không áp dụng quy tắc. Tính năng đánh giá vẫn chạy và gửi dữ liệu cho model. Để tắt, gõ `/arbiter judge off`. |
+| **Off** | Ngừng hoạt động trong dự án này. |
 
 ### Các lệnh thường dùng
 
@@ -97,7 +97,7 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 | `/arbiter` | Mở bảng điều khiển, hoặc xem tóm tắt dạng chữ. |
 | `/arbiter rules` | Mở mục Quy tắc bảo vệ. |
 | `/arbiter rules text [page]` | Xem danh sách quy tắc dạng chữ (bỏ số trang để xem từ trang 1). |
-| `/arbiter mode observe` | Chuyển sang Chỉ ghi nhận. Bật lại bằng `/arbiter mode enforce`. |
+| `/arbiter mode observe` | Chuyển sang Observe. Bật lại bằng `/arbiter mode enforce`. |
 | `/arbiter docket [all]` | Xem các vi phạm mới nhất; thêm `all` để xem tất cả. |
 | `/arbiter findings [page]` | Xem các lượt đánh giá, mới nhất trước. Thêm số trang để xem lượt cũ hơn. |
 | `/arbiter reconsider` | Mở lại các lượt từ chối trong dự án và phiên hiện tại. Arbiter sẽ hỏi lại khi agent thử làm việc tương ứng. |
