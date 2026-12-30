@@ -110,11 +110,21 @@ test('the pill sits at the fill end, opens the track when nothing is done, and s
   assert.doesNotMatch(pillTrackSvg({label:'<b>',color:'#F7B74E"/><script>'}).source,/<script>|<b>/);
 });
 
-test('a completed track keeps its color and sinks into a solid end with a check, and its one light does not come back',()=>{
+test('a completed track comes out of nothing, sinks into a solid end with a check, and its squares twinkle in place',()=>{
   for(const [label,width,color,ink] of [['3/3',240,'#39BFBB','#0F766E'],['47/47',340,'#F7B74E','#B45309'],['',240,'#39BFBB','#0F766E'],['128/128',100,'#9A86FF','#5B3FD9']]){
     const draw=extra=>pillTrackSvg({color,max:3,label,width,value:3,...extra}),{source:done,width:total}=draw();
-    const stops=[...done.match(/<linearGradient id="track-fill-[^>]*>(.*?)<\/linearGradient>/)[1].matchAll(new RegExp(`offset="([\\d.]+)" stop-color="${color}" stop-opacity="([\\d.]+)"`,'g'))].map(match=>[Number(match[1]),Number(match[2])]);
-    assert.equal(stops.length,6);assert.equal(stops.at(-1)[1],1);
+    const stops=[...done.match(/<linearGradient id="track-fill-[^>]*>(.*?)<\/linearGradient>/)[1].matchAll(new RegExp(`offset="([\\d.]+)"(?: class="[\\w-]+")? stop-color="${color}" stop-opacity="([\\d.]+)"`,'g'))].map(match=>[Number(match[1]),Number(match[2])]);
+    assert.equal(stops.length,7);assert.deepEqual(stops[0],[0,0]);assert.ok(stops[1][0]>0,'it has room to come out of nothing');assert.equal(stops.at(-1)[1],1);
+    assert.match(done,/<linearGradient id="particle-fade-\w+"><stop offset="0" stop-color="#fff" stop-opacity="0"\/>/,'the squares start from nothing too');
+    assert.match(done,new RegExp(`<clipPath id="track-edge-\\w+"><path d="M0 0H${total-10}a10 10 0 0 1 0 20H0Z"/>`),'only the solid end is round');
+    // On white a pale tail would be lost and the bar look shorter than it is.
+    const light=[...done.matchAll(/\.(tint|squares)-\w+-(\d)\{stop-opacity:([\d.]+)\}/g)];
+    for(const [,part,index,opacity] of light){
+      const dark=new RegExp(`class="${part}-\\w+-${index}" stop-color="[^"]+" stop-opacity="([\\d.]+)"`).exec(done)[1];
+      assert.ok(Number(opacity)>Number(dark),`${part} ${index}: ${opacity} on light, ${dark} on dark`);
+    }
+    assert.ok(light.some(([,part,,opacity])=>part==='tint'&&Number(opacity)>=.15) && light.some(([,part,,opacity])=>part==='squares'&&Number(opacity)>=.6));
+    assert.doesNotMatch(done,/fill="none" stroke="url|track-rim/,'no line runs around it');
     assert.ok(stops.every(([at,opacity],index)=>!index||at>=stops[index-1][0]&&opacity>stops[index-1][1]),'the fill only grows: '+stops);
     const solid=stops.at(-1)[0]*total,check=Number(/<path d="M([\d.]+) [\d.]+l2\.4 2\.4 4\.6-5" fill="none" stroke="#1B1B1B"/.exec(done)[1]);
     assert.ok(solid<=check&&check+7<total,`the check at ${check} stands on the solid end, from ${solid}`);
@@ -123,9 +133,15 @@ test('a completed track keeps its color and sinks into a solid end with a check,
     assert.equal(text?.[2],label||undefined);
     if(label){const half=textWidth(label)/2;assert.ok(Number(text[1])-half>check+7&&Number(text[1])+half<total-4,'the count is clear of the check and of the end');}
     assert.match(done,new RegExp(`prefers-color-scheme:light\\)\\{\\.grains-\\w+\\{fill:${ink}\\}`));
-    assert.match(done,/animation:track-sweep-\w+ 2s [^;{}]* 1 forwards/);assert.doesNotMatch(done,/infinite|NaN|undefined/);
+    assert.match(done,/animation:track-sweep-\w+ 2s [^;{}]* 1 forwards/);assert.doesNotMatch(done,/NaN|undefined/);
     assert.match(done,/@media \(prefers-reduced-motion: no-preference\)\{\.track-sweep-/);
+    const layers=[...done.matchAll(/\.(stream-[\w-]+)\{animation:twinkle-\w+ ([\d.]+)s ease-in-out -([\d.]+)s infinite alternate\}/g)];
+    assert.equal(layers.length,6);assert.match(done,/no-preference\)\{\.stream-/,'still where less motion is asked for');
+    for(const [,name] of layers)assert.equal(done.split(`<rect class="${name}"`).length,2,name);
+    for(let index=0;index<layers.length;index+=2)assert.ok(Math.abs(layers[index+1][3]-layers[index][3]-layers[index][2])<1e-9 && layers[index][2]===layers[index+1][2],'a pair is out of step');
+    assert.doesNotMatch(done,/translateX\(-/,'nothing runs on');
     assert.doesNotMatch(draw({moving:false}).source,/@keyframes|track-sweep/);
+    assert.doesNotMatch(draw({check:false}).source,/twinkle/,'an allowance used up does not celebrate');
   }
 });
 

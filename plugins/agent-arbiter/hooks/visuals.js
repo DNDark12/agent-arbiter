@@ -112,34 +112,48 @@ const particleTile = (() => {
   return grains.map((group, index) => `<path opacity="${[.32, .57, .78][index]}" d="${group.join('')}"/>`).join('');
 })();
 
-// The whole track once it is full: the same squares, closer together.
-const denseTile = (() => {
-  const grains = [[], [], []];
+// The whole track once it is full: the same squares, closer together. Each square belongs to one of a few
+// layers, so that they can brighten and dim out of step with their neighbours. A layer is given by how long
+// it takes from bright to dim, and how far along it starts. In each pair one brightens while the other dims,
+// so the bar as a whole stays as bright.
+const TWINKLES = [[.95, .2], [.95, 1.15], [1.35, .5], [1.35, 1.85], [1.85, 1.1], [1.85, 2.95]];
+const denseTiles = (() => {
+  const layers = TWINKLES.map(() => [[], [], []]);
   for (let column = 0; column < STREAM_COLUMNS; column++) for (let y = 0; y + DOT <= PILL_HEIGHT; y += PITCH) {
     const roll = hash(column * 73 + y * 131 + 17);
-    if (roll <= .7) grains[roll < .32 ? 0 : roll < .52 ? 1 : 2].push(`M${column*PITCH} ${y}h${DOT}v${DOT}h-${DOT}z`);
+    if (roll <= .7) layers[Math.floor(hash(column * 59 + y * 83 + 5) * layers.length)][roll < .32 ? 0 : roll < .52 ? 1 : 2].push(`M${column*PITCH} ${y}h${DOT}v${DOT}h-${DOT}z`);
   }
-  return grains.map((group, index) => `<path opacity="${[.36, .68, 1][index]}" d="${group.join('')}"/>`).join('');
+  return layers.map(grains => grains.map((group, index) => `<path opacity="${[.52, .82, 1][index]}" d="${group.join('')}"/>`).join(''));
 })();
 
-// Squares up to end, shown as far as the stops of the fade let them.
-function pixelField(id, tile, fill, ink, end, stops, moving) {
-  const fade = stops.map(([at, opacity]) => `<stop offset="${at}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
-  return `<defs><linearGradient id="particle-fade-${id}">${fade}</linearGradient>` +
+// The stops of a fade: [at, opacity, on a light theme]. A pale tail is lost on white, and the bar would
+// look shorter than it is, so there it may grow faster.
+const fadeStops = (name, color, stops) => stops.map(([at, opacity, light], index) =>
+  `<stop offset="${at}"${light === undefined ? '' : ` class="${name}-${index}"`} stop-color="${color}" stop-opacity="${opacity}"/>`).join('');
+const lightStops = (name, stops) => stops.map(([, , light], index) => light === undefined ? '' : `.${name}-${index}{stop-opacity:${light}}`).join('');
+
+// Squares up to end, shown as far as the stops of the fade let them. tiles: one pattern for each layer.
+function pixelField(id, tiles, fill, ink, end, stops, motion, distance = 0) {
+  const name = index => index ? `${id}-${index}` : id;
+  return `<defs><linearGradient id="particle-fade-${id}">${fadeStops('squares-' + id, '#fff', stops)}</linearGradient>` +
     `<mask id="particle-mask-${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${end}" height="${PILL_HEIGHT}">` +
     `<rect width="${end}" height="${PILL_HEIGHT}" fill="url(#particle-fade-${id})"/></mask>` +
-    `<pattern id="particles-${id}" class="grains-${id}" width="${STREAM_DISTANCE}" height="${PILL_HEIGHT}" patternUnits="userSpaceOnUse" fill="${fill}">${tile}</pattern></defs>` +
-    `<style>${onLight(`.grains-${id}{fill:${ink}}`)}` + (moving ? `.stream-${id}{animation:stream-${id} 6.8s linear infinite}` +
-      `@keyframes stream-${id}{from{transform:translateX(0)}to{transform:translateX(-${STREAM_DISTANCE}px)}}` +
-      `@media (prefers-reduced-motion: reduce){.stream-${id}{animation:none}}` : '') + '</style>' +
-    `<g mask="url(#particle-mask-${id})"><rect class="stream-${id}" width="${end + (moving ? STREAM_DISTANCE : 0)}" height="${PILL_HEIGHT}" fill="url(#particles-${id})"/></g>`;
+    tiles.map((tile, index) => `<pattern id="particles-${name(index)}" class="grains-${id}" width="${STREAM_DISTANCE}" height="${PILL_HEIGHT}" patternUnits="userSpaceOnUse" fill="${fill}">${tile}</pattern>`).join('') + '</defs>' +
+    `<style>${onLight(`.grains-${id}{fill:${ink}}${lightStops('squares-' + id, stops)}`)}${motion}</style>` +
+    `<g mask="url(#particle-mask-${id})">${tiles.map((_, index) => `<rect class="stream-${name(index)}" width="${end + distance}" height="${PILL_HEIGHT}" fill="url(#particles-${name(index)})"/>`).join('')}</g>`;
 }
+// The squares of a bar at work run to the left; those of a finished one stay and twinkle.
+const streaming = id => `.stream-${id}{animation:stream-${id} 6.8s linear infinite}` +
+  `@keyframes stream-${id}{from{transform:translateX(0)}to{transform:translateX(-${STREAM_DISTANCE}px)}}` +
+  `@media (prefers-reduced-motion: reduce){.stream-${id}{animation:none}}`;
+const twinkling = id => `@keyframes twinkle-${id}{from{opacity:1}to{opacity:.12}}@media (prefers-reduced-motion: no-preference){` +
+  TWINKLES.map(([seconds, ahead], index) => `.stream-${index ? `${id}-${index}` : id}{animation:twinkle-${id} ${seconds}s ease-in-out -${ahead}s infinite alternate}`).join('') + '}';
 
 function pixelStream(id, fill, start, end, moving) {
   if (end < DOT + 2) return '';
   const shoulder = start / end;
-  return pixelField(id, particleTile, highlight(fill), lightInk(fill), end,
-    [[0,0],[.21*shoulder,.23],[.43*shoulder,.48],[.67*shoulder,.72],[shoulder,1],[1,start < end ? 0 : 1]], moving);
+  return pixelField(id, [particleTile], highlight(fill), lightInk(fill), end,
+    [[0,0],[.04*shoulder,.044,.32],[.21*shoulder,.23,.48],[.43*shoulder,.48,.66],[.67*shoulder,.72,.84],[shoulder,1],[1,start < end ? 0 : 1]], moving ? streaming(id) : '', moving ? STREAM_DISTANCE : 0);
 }
 
 // A light that passes once and does not come back: what is done asks for no more attention.
@@ -148,26 +162,25 @@ const ONE_PASS = '1.35s cubic-bezier(.22,.61,.36,1) 1 forwards';
 const ON_FILL = '#1B1B1B';
 const countText = (label, x) => `<text x="${x}" y="${PILL_HEIGHT / 2 + 4}" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11.5" font-weight="650" fill="${ON_FILL}" style="font-variant-numeric: tabular-nums">${escapeText(label)}</text>`;
 
-// All done, in the track's own colour: the squares brighten to the right and sink into a solid end
-// that holds a check and the count.
+// All done, in the track's own colour: the squares come out of nothing at the left, brighten to the right
+// and sink into a solid end that holds a check and the count. Only that end has a shape of its own.
 const CHECK_ROOM = 14, RAMP = 96;
 // check: false where a full track means used up, not finished.
 function completeTrack(id, fill, track, label, moving, check) {
   const mid = PILL_HEIGHT / 2, room = check && label ? CHECK_ROOM : 0;
-  const left = track - (label ? pillWidth(label) + room : PILL_HEIGHT), solid = left + 4, ramp = Math.max(0, solid - RAMP);
+  const left = track - (label ? pillWidth(label) + room : PILL_HEIGHT), solid = left + 4, ramp = Math.max(solid * .3, solid - RAMP);
   const mark = left + (label ? 14 : mid), band = Math.max(36, Math.round(track * .22));
   const along = share => ((ramp + (solid - ramp) * share) / track).toFixed(4);
-  const shade = (name, stops) => `<linearGradient id="${name}-${id}">${stops.map(([at, opacity]) => `<stop offset="${at}" stop-color="${fill}" stop-opacity="${opacity}"/>`).join('')}</linearGradient>`;
-  return `<defs><clipPath id="track-edge-${id}"><rect width="${track}" height="${PILL_HEIGHT}" rx="${mid}"/></clipPath>` +
-    shade('track-fill', [[0,.04],[along(0),.14],[along(.35),.28],[along(.65),.6],[along(.86),.9],[along(1),1]]) +
-    shade('track-rim', [[0,.06],[along(0),.3],[along(.6),.6],[along(1),1]]) +
-    `<linearGradient id="track-light-${id}"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".14"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>` +
+  const tint = [[0,0],[(ramp / track * .08).toFixed(4),.02,.1],[along(0),.14,.24],[along(.35),.28,.38],[along(.65),.6,.66],[along(.86),.9],[along(1),1]];
+  return `<defs><clipPath id="track-edge-${id}"><path d="M0 0H${track - mid}a${mid} ${mid} 0 0 1 0 ${PILL_HEIGHT}H0Z"/></clipPath>` +
+    `<linearGradient id="track-fill-${id}">${fadeStops('tint-' + id, fill, tint)}</linearGradient>` +
+    `<linearGradient id="track-light-${id}"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".14"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs><style>${onLight(lightStops('tint-' + id, tint))}</style>` +
     `<g clip-path="url(#track-edge-${id})"><rect width="${track}" height="${PILL_HEIGHT}" fill="url(#track-fill-${id})"/>` +
-    pixelField(id, denseTile, highlight(fill, .36), lightInk(fill), solid, [[0,.12],[(ramp / solid * .5).toFixed(4),.4],[(ramp / solid).toFixed(4),.72],[((ramp + (solid - ramp) * .6) / solid).toFixed(4),1],[1,0]], false) +
+    pixelField(id, denseTiles, highlight(fill, .5), lightInk(fill), solid, [[0,0],[(ramp / solid * .08).toFixed(4),.08,.5],[(ramp / solid * .5).toFixed(4),.5,.74],[(ramp / solid).toFixed(4),.85,.94],[((ramp + (solid - ramp) * .6) / solid).toFixed(4),1],[1,0]], moving && check ? twinkling(id) : '') +
     (moving ? `<style>@media (prefers-reduced-motion: no-preference){.track-sweep-${id}{opacity:1;animation:track-sweep-${id} 2s ease-in-out 1 forwards}` +
       `@keyframes track-sweep-${id}{from{transform:translateX(0)}to{transform:translateX(${track + band}px)}}}</style>` +
       `<rect class="track-sweep-${id}" x="${-band}" width="${band}" height="${PILL_HEIGHT}" fill="url(#track-light-${id})" opacity="0"/>` : '') +
-    `</g><rect x=".5" y=".5" width="${track - 1}" height="${PILL_HEIGHT - 1}" rx="${mid - .5}" fill="none" stroke="url(#track-rim-${id})"/>` +
+    '</g>' +
     (check ? `<path d="M${mark - 3.5} ${mid + .2}l2.4 2.4 4.6-5" fill="none" stroke="${ON_FILL}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>` : '') +
     (label ? countText(label, left + room + (track - left - room) / 2) : '');
 }
