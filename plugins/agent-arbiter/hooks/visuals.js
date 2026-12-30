@@ -8,8 +8,8 @@ export const COLORS = Object.freeze({
   trust: '#53C891', quality: '#5C9BFF', clean: '#39BFBB',
 });
 
-// How a run stands, and a background command beside the agents. A colour and, on a strip, a mark of its own.
-export const RUN_COLORS = Object.freeze({ running: '#9A86FF', done: '#39BFBB', stopped: '#F7B74E', unfinished: '#8F9BB1', detained: '#F76E72', command: '#5DA8C4' });
+// How a run or a task stands, and a background command beside the agents. A colour and, on a strip, a mark of its own.
+export const RUN_COLORS = Object.freeze({ running: '#9A86FF', done: '#39BFBB', stopped: '#F7B74E', unfinished: '#8F9BB1', detained: '#F76E72', command: '#5DA8C4', failed: '#F76E72', pending: '#8F9BB1', skipped: '#8F9BB1', unknown: '#8F9BB1' });
 // The same colours as ink on a light window, where the ones above are too pale for dots and marks.
 const LIGHT_INK = Object.freeze({ '#9A86FF': '#5B3FD9', '#39BFBB': '#0F766E', '#F7B74E': '#B45309', '#8F9BB1': '#52525B', '#F76E72': '#B91C1C', '#5DA8C4': '#0369A1' });
 const lightInk = color => LIGHT_INK[color.toUpperCase()] ?? color;
@@ -340,10 +340,15 @@ function doneSweep(id, left, width, radius) {
     `<g clip-path="url(#arbiter-done-edge-${id})"><rect class="arbiter-done-sweep-${id}" x="${left - band}" y="${STRIP_PAD}" width="${band}" height="${STRIP_HEIGHT}" fill="url(#arbiter-done-light-${id})" opacity="0"/></g>`;
 }
 
-// The state without its colour: a prompt, a lock, a square, a clock or a dot.
+// The state without its colour: a prompt, a lock, an exclamation mark, a square, a clock or a dot.
 function stripMark(state, command, x, y, moving) {
   const line = 'fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"';
   if (state === 'detained') return `<rect x="${x - 3.2}" y="${y - .6}" width="6.4" height="4.6" rx="1" fill="currentColor"/><path d="M${x - 1.9} ${y - .6}v-1.4a1.9 1.9 0 0 1 3.8 0v1.4" ${line} stroke-width="1.3"/>`;
+  if (state === 'waiting') return `<path d="M${x} ${y - 3.4}v3.8" ${line} stroke-width="1.7"/><circle cx="${x}" cy="${y + 3.2}" r="1" fill="currentColor"/>`;
+  if (state === 'pending') return `<circle cx="${x}" cy="${y}" r="3.2" ${line} stroke-width="1.2"/>`;
+  if (state === 'unknown') return `<path d="M${x - 2} ${y - 1.7}a2 2 0 1 1 2.9 1.8c-.6.3-.9.7-.9 1.4" ${line} stroke-width="1.4"/><circle cx="${x}" cy="${y + 3.6}" r=".9" fill="currentColor"/>`;
+  if (state === 'skipped') return `<path d="M${x - 3} ${y}h6" ${line} stroke-width="1.4"/>`;
+  if (state === 'failed') return `<path d="M${x - 2.6} ${y - 2.6}l5.2 5.2m0-5.2l-5.2 5.2" ${line} stroke-width="1.5"/>`;
   if (state === 'stopped') return `<rect x="${x - 2.8}" y="${y - 2.8}" width="5.6" height="5.6" rx="1.2" fill="currentColor"/>`;
   if (state === 'unfinished') return `<circle cx="${x}" cy="${y}" r="3.6" ${line} stroke-width="1.15"/>` +
     `<path d="M${x} ${y - 1.7}v1.9h1.5" ${line} stroke-width="1.15"/>`;
@@ -353,10 +358,18 @@ function stripMark(state, command, x, y, moving) {
     (moving ? `<circle class="arbiter-strip-spinner" cx="${x}" cy="${y}" r="3.4" pathLength="100" ${line} stroke-width="1.5" stroke-dasharray="68 32" display="none"/>` : '');
 }
 
-export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true, key = '', command = false, scope = '' }) {
-  const color = RUN_COLORS[command && state === 'running' ? 'command' : state] ?? RUN_COLORS.done, w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
+const stateColor = (state, command) => RUN_COLORS[command && state === 'running' ? 'command' : state] ?? RUN_COLORS.done;
+const markMotion = command => command
+  ? '.arbiter-strip-cursor{animation:arbiter-strip-cursor 1.2s ease-in-out infinite}@keyframes arbiter-strip-cursor{50%{opacity:.25}}'
+  : '.arbiter-strip-still{display:none}.arbiter-strip-spinner{display:inline;transform-box:fill-box;transform-origin:center;animation:arbiter-strip-spinner 1s linear infinite}@keyframes arbiter-strip-spinner{to{transform:rotate(360deg)}}';
+const markStyle = (id, color, moving, command) => `<style>.strip-mark-${id}{color:${color}}${onLight(`.strip-mark-${id}{color:${lightInk(color)}}`)}` +
+  `${moving ? `@media (prefers-reduced-motion: no-preference){${markMotion(command)}}` : ''}</style>`;
+
+// ink: the strip's own colour, where its state alone does not give one.
+export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true, key = '', command = false, scope = '', ink = null }) {
+  const color = ink ?? stateColor(state, command), w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
   const height = STRIP_HEIGHT + STRIP_PAD * 2, mid = height / 2, moving = effects && state === 'running';
-  const total = left + w, marker = left + r + 2, edge = state === 'detained' ? .5 : 0, id = scopedId([state, command, w, left, effects].join('|'), key, scope);
+  const total = left + w, marker = left + r + 2, edge = state === 'detained' ? .5 : 0, id = scopedId([state, command, w, left, effects, ...(ink ? [ink] : [])].join('|'), key, scope);
   if (state === 'done') {
     return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">` +
       `<style>${onLight(`.arbiter-done-check{stroke:${lightInk(color)}}`)}</style>` +
@@ -364,15 +377,49 @@ export function agentStripSvg({ state = 'running', width = 300, left = 0, effect
       (effects ? doneSweep(id, left, w, r) : '') +
       `<path class="arbiter-done-check" d="M${marker - 3.5} ${mid}l2.3 2.3 4.8-5" fill="none" stroke="#8BE0C0" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` };
   }
-  const markMotion = !moving ? '' : command
-    ? '.arbiter-strip-cursor{animation:arbiter-strip-cursor 1.2s ease-in-out infinite}@keyframes arbiter-strip-cursor{50%{opacity:.25}}'
-    : '.arbiter-strip-still{display:none}.arbiter-strip-spinner{display:inline;transform-box:fill-box;transform-origin:center;animation:arbiter-strip-spinner 1s linear infinite}@keyframes arbiter-strip-spinner{to{transform:rotate(360deg)}}';
   return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">` +
-    `<style>.strip-mark-${id}{color:${color}}${onLight(`.strip-mark-${id}{color:${lightInk(color)}}`)}${markMotion ? `@media (prefers-reduced-motion: no-preference){${markMotion}}` : ''}</style>` +
-    `<rect y="${STRIP_PAD + edge}" width="${w - 2 * edge}" height="${STRIP_HEIGHT - 2 * edge}" x="${left + edge}" rx="${r - edge}" fill="${color}" fill-opacity=".15"${edge ? ` stroke="${color}" stroke-opacity=".28"` : ''}/>` +
+    markStyle(id, color, moving, command) +
+    // What has not begun, or never will, has its mark alone.
+    (state === 'pending' || state === 'skipped' ? '' : `<rect y="${STRIP_PAD + edge}" width="${w - 2 * edge}" height="${STRIP_HEIGHT - 2 * edge}" x="${left + edge}" rx="${r - edge}" fill="${color}" fill-opacity=".15"${edge ? ` stroke="${color}" stroke-opacity=".28"` : ''}/>`) +
     (moving ? stripGlints(id, key, left, w, color, command) : '') +
     `<g class="strip-mark-${id}">${stripMark(state, command, marker, mid, moving)}</g></svg>` };
 }
+
+// How a list of strips stands in the band: how far in a strip and its words start, and the room kept at the right of every
+// row for its actions.
+export const BUTTON_COLUMNS = 12;
+export const STRIP_LEFT_COLUMNS = 3;
+// A strip starts that far in, and its words as far again: the same room for the mark as on a command.
+export const STRIP_WORDS_COLUMNS = STRIP_LEFT_COLUMNS * 2;
+// art: what agentStripSvg drew. words lie on it; right fills the column beside it.
+export function stripRow(h, { key, artKey, art, alt, words, right = [] }) {
+  return h.Box({ key, flexDirection: 'row', alignItems: 'center', width: '100%', children: [
+    h.Box({ position: 'relative', flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
+      h.Svg({ key: artKey, source: art.source, alt, width: art.width, height: art.height }),
+      h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
+        gap: 1, paddingLeft: STRIP_WORDS_COLUMNS, paddingRight: 1, children: words }),
+    ] }),
+    h.Box({ width: BUTTON_COLUMNS, flexShrink: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 1, paddingLeft: 'xs', children: right }),
+  ] });
+}
+
+// The same marks where a row is plain words, as in the panel.
+const MARK_PX = 18;
+export const STATE_GLYPHS = Object.freeze({ running: '◉', done: '✓', pending: '○', skipped: '–', failed: '✗', unknown: '?' });
+export function stateMark(h, surface, state, { key = '', command = false, effects = true } = {}) {
+  const Svg = svgOf(h, surface), color = stateColor(state, command);
+  if (!Svg) return h.Text({ color, children: STATE_GLYPHS[state] ?? '●' });
+  const moving = effects && state === 'running', mid = MARK_PX / 2, id = scopedId(['mark', state, command, effects].join('|'), key);
+  const mark = state === 'done' ? `<path d="M${mid - 3.5} ${mid}l2.3 2.3 4.8-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`
+    : stripMark(state, command, mid, mid, moving);
+  return Svg({ source: `<svg xmlns="http://www.w3.org/2000/svg" width="${MARK_PX}" height="${MARK_PX}" viewBox="0 0 ${MARK_PX} ${MARK_PX}">` +
+    `${markStyle(id, color, moving, command)}<g class="strip-mark-${id}"><circle cx="${mid}" cy="${mid}" r="8.5" fill="currentColor" opacity=".14"/>${mark}</g></svg>`,
+    alt: '', width: MARK_PX, height: MARK_PX });
+}
+// A row of plain words led by its mark; the words go on below in a narrow panel, right stays beside them.
+export const markedRow = (h, key, mark, words, right) => h.Box({ key, flexDirection: 'row', alignItems: 'flex-start', gap: 1, children: [
+  h.Box({ flexShrink: 0, children: [mark] }), h.Box({ flexDirection: 'column', flexGrow: 1, flexShrink: 1, minWidth: 0, children: words }),
+  ...(right ? [h.Box({ flexShrink: 0, children: [right] })] : [])] });
 
 // A time that counts by itself where the surface can run one, else null.
 export function runningTime(h, key, { startedAt, before = '', after = '', text = {} }) {

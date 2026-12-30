@@ -1,7 +1,7 @@
 import { t } from './i18n.js';
 import { runState } from './history-view.js';
 import { RUN_COLORS } from './visuals.js';
-import { COLORS, svgOf, timelineGutterSvg, timelineGutterText, wrappedRows } from './visuals.js';
+import { COLORS, MIN_STRIP_WIDTH, STRIP_LEFT_COLUMNS, agentStripSvg, stripRow, svgOf, timelineGutterSvg, timelineGutterText, wrappedRows } from './visuals.js';
 
 const DAY_MS = 86400000;
 const decisionColor = state => state === 'open' ? COLORS.review :
@@ -86,7 +86,16 @@ function dotRow(h, key, dots, figure, more) {
   ] });
 }
 
-function waitingRow(h, key, color, title, detail, buttons) {
+// strips: how wide a strip is and where it starts, or null for a surface that draws none.
+function waitingRow(h, key, color, title, detail, buttons, strips, state) {
+  if (strips) {
+    const line = { size: 'caption', maxLines: 1, wrap: 'truncate' };
+    const art = agentStripSvg({ state, ink: color, width: strips.width, left: strips.left, effects: strips.effects, key, scope: strips.scope });
+    return stripRow(h, { key, artKey: key + ':art', art, alt: '', right: buttons, words: [
+      h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...line, children: title })] }),
+      ...(detail ? [h.Box({ flexShrink: 2, minWidth: 0, children: [h.Text({ ...line, dimColor: true, children: detail })] })] : []),
+    ] });
+  }
   return h.Box({ key, flexDirection: 'row', alignItems: 'center', gap: 1, children: [
     dot(h, color, key + ':dot'),
     h.Box({ flexDirection: 'row', flexGrow: 1, flexShrink: 1, gap: 1, children: [
@@ -127,7 +136,10 @@ export function bandDetailModel(snapshot, kind, now = Date.now()) {
 }
 
 // actions: { decide(ref, decision), release(id), busy: Set of refs, more: () => void }.
-export function bandDetail(h, kind, model, room, actions) {
+// place: { surface, left, edge, effects, scope }, the pixels between which a strip runs.
+export function bandDetail(h, kind, model, room, actions, place = null) {
+  const width = place ? Math.min(4096, place.edge) - place.left : 0;
+  const strips = place && width >= MIN_STRIP_WIDTH && svgOf(h, place.surface) ? { ...place, width } : null;
   const button = (key, label, onPress, color) => h.Button({ key, label, plain: true, ...(color ? { color } : { dimColor: true }), onPress });
   const settledRow = model.settled.length || model.figure ? 1 : 0;
   // The button for what is left takes a row of its own where no other row has a place for it.
@@ -139,10 +151,13 @@ export function bandDetail(h, kind, model, room, actions) {
       ? [button('release:' + item.ref, t('band.release'), () => actions.release(item.ref), COLORS.trust)]
       : [button('confirm:' + item.ref, '✓', () => actions.decide(item.ref, 'confirmed'), COLORS.trust),
         button('dismiss:' + item.ref, '✕', () => actions.decide(item.ref, 'dismissed'), COLORS.jail)];
-    return waitingRow(h, 'wait:' + item.ref, item.color, item.title, item.detail, buttons);
+    return waitingRow(h, 'wait:' + item.ref, item.color, item.title, item.detail, buttons, strips, kind === 'jail' ? 'detained' : 'waiting');
   });
   if (settledRow) rows.push(dotRow(h, 'settled-' + kind, model.settled, model.figure, more));
   else if (more) rows.push(more);
   if (!rows.length) rows.push(h.Text({ key: 'empty', dimColor: true, children: emptyText(kind) }));
-  return h.Box({ key: 'progress-tree-' + kind, flexDirection: 'column', paddingLeft: 3, children: rows });
+  if (!strips) return h.Box({ key: 'progress-tree-' + kind, flexDirection: 'column', paddingLeft: STRIP_LEFT_COLUMNS, children: rows });
+  // What is not a strip starts where the strips do.
+  return h.Box({ key: 'progress-tree-' + kind, flexDirection: 'column', width: '100%', ...(place.surface === 'desktop' ? { gap: 'xs' } : {}),
+    children: rows.map((row, index) => index < shown.length ? row : h.Box({ paddingLeft: STRIP_LEFT_COLUMNS, children: [row] })) });
 }

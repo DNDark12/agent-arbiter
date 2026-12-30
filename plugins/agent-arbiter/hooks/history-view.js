@@ -3,7 +3,7 @@
 // name, and how the run went.
 import { t, currentLanguage } from './i18n.js';
 import { durationText } from './history.js';
-import { COLORS, RUN_COLORS, roleIcon, runningTime, svgOf, agentTreeGutterSvg, wrappedRows } from './visuals.js';
+import { COLORS, RUN_COLORS, markedRow, roleIcon, runningTime, stateMark, svgOf, agentTreeGutterSvg, wrappedRows } from './visuals.js';
 import { checklistSummary } from './checklist.js';
 
 export const runState = agent => agent.detained ? 'detained' : agent.status;
@@ -99,7 +99,8 @@ export function sessionProgressDetails(h, timeline, contextPercent) {
 }
 
 const timeOfCheck = at => new Date(at).toLocaleString(currentLanguage() === 'vi' ? 'vi-VN' : undefined, { hour12: false });
-export function historyCheckRows(h, checks, agents) {
+const CHECK_STATES = { passed: 'done', resolved: 'done', failed: 'failed' };
+export function historyCheckRows(h, checks, agents, surface) {
   const names = new Map(agents.map(agent => [agent.agentId, agent.task || agent.name]));
   return checks.map(check => {
     const agent = check.agentId ? [names.get(check.agentId), check.agentId.slice(0, 8)].filter(Boolean).join(' · ') : t('pane.agentKind.main');
@@ -111,7 +112,7 @@ export function historyCheckRows(h, checks, agents) {
       ['chained', 'summary'].includes(check.reason) ? t('progress.checkReason.' + check.reason) : check.outcome === 'unknown' ? t('progress.checkReason.' + (check.reason ?? 'legacy')) : '';
     const prior = check.outcome === 'unknown' ? check.lastKnownOutcome : check.resolvedAt !== null ? check.previousOutcome : null;
     const priorAt = check.outcome === 'unknown' ? check.lastKnownAt : check.previousAt;
-    return h.Box({ key: 'check:' + check.id, flexDirection: 'column', children: [
+    return markedRow(h, 'check:' + check.id, stateMark(h, surface, CHECK_STATES[status] ?? 'unknown', { key: check.id }), [
       h.Text({ bold: true, children: [check.label || t('progress.check.' + check.kind), t('progress.check.' + status)].join(' · ') }),
       h.Text({ dimColor: true, children: [agent, timeOfCheck(check.at),
         Number.isInteger(check.exitCode) ? t('progress.checkExit', { code: check.exitCode }) : '',
@@ -123,23 +124,23 @@ export function historyCheckRows(h, checks, agents) {
           status: t('progress.check.' + prior), at: timeOfCheck(priorAt),
         }) }),
       ] : []),
-    ] });
+    ]);
   });
 }
 
-export function checklistTaskRows(h, tasks, compact = false) {
+export const TASK_STATES = { in_progress: 'running', completed: 'done' };
+function checklistTaskRows(h, surface, tasks, effects) {
   return tasks.map(task => {
-    const words = [task.stage, task.label, t('progress.task.' + task.status)].filter(Boolean).join(' · ');
-    const cut = compact ? { maxLines: 1, wrap: 'truncate' } : {};
-    const clock = task.startedAt !== null && task.endedAt === null ? runningTime(h, 'task-time:' + task.id, { startedAt: task.startedAt, before: '· ' }) : null;
-    if (clock) return h.Box({ key: 'task:' + task.id, flexDirection: 'row', gap: 1, children: [
-      h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...cut, children: words })] }), h.Box({ flexShrink: 0, children: [clock] })] });
+    const state = TASK_STATES[task.status] ?? task.status, running = task.startedAt !== null && task.endedAt === null;
+    const clock = running ? runningTime(h, 'task-time:' + task.id, { startedAt: task.startedAt, text: { dimColor: true } }) : null;
     const time = task.startedAt === null ? '' : durationText((task.endedAt ?? Date.now()) - task.startedAt);
-    return h.Text({ key: 'task:' + task.id, ...cut, children: [words, time].filter(Boolean).join(' · ') });
+    return markedRow(h, 'task:' + task.id, stateMark(h, surface, state, { key: task.id, effects }),
+      [h.Text({ ...(state === 'pending' || state === 'skipped' ? { dimColor: true } : {}), children: [task.stage, task.label, t('progress.task.' + task.status)].filter(Boolean).join(' · ') })],
+      clock ?? (time ? h.Text({ dimColor: true, tabular: true, children: time }) : null));
   });
 }
 
-export function checklistView(h, checklist, { tasks, controls, clear }) {
+export function checklistView(h, checklist, { tasks, controls, clear, surface, effects = true }) {
   const summary = checklistSummary(checklist);
   const description = summary.truncated ? t('progress.tasksPartial', summary) : summary.total
     ? t('progress.tasksCount', { ...summary, percent: Math.floor(summary.completed / summary.total * 100) })
@@ -150,6 +151,6 @@ export function checklistView(h, checklist, { tasks, controls, clear }) {
       ...(summary.total && clear ? [h.Button({ key: 'session-checklist-clear', plain: true, label: t('progress.clear'), onPress: clear })] : []),
     ] }),
     ...controls,
-    ...checklistTaskRows(h, tasks),
+    ...checklistTaskRows(h, surface, tasks, effects),
   ] });
 }

@@ -20,7 +20,7 @@ import {settleReviews} from './auto-review.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules,forgetAnswers} from './panel-actions.js';
 import {emergencyStopped,judging,masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
-import {COLORS,levelRow,roleIcon,svgOf} from './visuals.js';
+import {COLORS,levelRow,markedRow,roleIcon,runningTime,stateMark,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
 import {UNREAD,answeredSince,lostOrUnread,pruneProject,RETENTION_DAYS} from './retention.js';
 
@@ -424,19 +424,21 @@ function paged($,h,state,id,rows,size=PAGE_SIZE){
 }
 
 // What Claude has running in the background: its name, how long, and whether that is still known.
-function backgroundView(h,ctx){
-  const commands=backgroundCommands(ctx),now=Date.now();
+function backgroundView(h,ctx,surface){
+  const commands=backgroundCommands(ctx),now=Date.now(),effects=ctx.preferences.effects!==false;
   return h.Box({key:'background-commands',flexDirection:'column',gap:1,children:[
     h.Text({bold:true,children:t('band.background')}),
-    ...(commands.length?commands.map(({id,label,startedAt,uncertain})=>h.Text({key:'background:'+id,children:
-      [uncertain?t('band.backgroundUnknown',{name:label || t('band.background')}):label || t('band.background'),durationText(Math.max(0,now-startedAt))].join(' · ')})):
+    ...(commands.length?commands.map(({id,label,startedAt,uncertain})=>markedRow(h,'background:'+id,
+      stateMark(h,surface,uncertain?'unknown':'running',{key:id,command:true,effects}),
+      [h.Text({children:uncertain?t('band.backgroundUnknown',{name:label || t('band.background')}):label || t('band.background')})],
+      runningTime(h,'background-time:'+id,{startedAt,text:{dimColor:true}}) ?? h.Text({dimColor:true,tabular:true,children:durationText(Math.max(0,now-startedAt))}))):
       [h.Text({dimColor:true,children:t('band.detailEmpty')})]),
     h.Text({dimColor:true,children:t('progress.backgroundHint')}),
   ]});
 }
 function progressView($,h,ctx,state){
   const kind=state.progressKind;
-  if(kind==='background')return backgroundView(h,ctx);
+  if(kind==='background')return backgroundView(h,ctx,state.surface);
   const snapshot=bandSnapshot(ctx), scoped=snapshot && {...snapshot,
     recentReviews:snapshot.recentReviews?.filter(review=>inScope(ctx,state,review)),
     detainedRecords:snapshot.detainedRecords?.filter(record=>inScope(ctx,state,record)),
@@ -943,7 +945,7 @@ async function historyView($,h,ctx,state,settings,data){
   if(checklistOpen){
     const {visible,controls}=paged($,h,state,'history-checklist',checklist.tasks,8);
     return h.Box({key:'history-checklist-panel',flexDirection:'column',gap:1,children:[...header,
-      checklistView(h,checklist,{tasks:visible,controls,clear:chosen===ctx.sessionId?()=>runAction($,ctx,async()=>{
+      checklistView(h,checklist,{tasks:visible,controls,surface:state.surface,effects:settings.effects!==false,clear:chosen===ctx.sessionId?()=>runAction($,ctx,async()=>{
         if(await $.session.id()!==ctx.sessionId)throw new Error(t('panel.threadChanged'));
         await saveChecklist($,ctx,crypto.randomUUID(),{type:'clear',source:'report'});
         await refreshStatus($,ctx);
@@ -955,7 +957,7 @@ async function historyView($,h,ctx,state,settings,data){
   if(checkView){
     const {visible,controls}=paged($,h,state,'history-checks',timeline.checks,5);
     return h.Box({key:'session-check-results',flexDirection:'column',gap:1,children:[...header,...controls,
-      ...(visible.length?historyCheckRows(h,visible,timeline.agents):[h.Text({dimColor:true,children:t(timeline.pruned?'history.checksNotKept':'history.noChecks')})]),
+      ...(visible.length?historyCheckRows(h,visible,timeline.agents,state.surface):[h.Text({dimColor:true,children:t(timeline.pruned?'history.checksNotKept':'history.noChecks')})]),
     ]});
   }
   const {visible,controls}=paged($,h,state,'history',tree,8);

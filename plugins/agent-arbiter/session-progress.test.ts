@@ -80,12 +80,13 @@ test('a completed checklist opens its tasks from the desktop band and Session Hi
   const bandView = { plugin: 'agent-arbiter', surface: 'desktop', component: 'AbovePrompt' } as const
   const expanded = await $.ui.mount({ ...bandView, props: band })
   await expanded.key({ in: 'band-toggle-checklist', key: 'return' })
-  expect(await expanded.find({ text: 'QA · Read fixture · Done' })).toBeDefined()
-  expect(await expanded.find({ text: 'Finish fixture · Done' })).toBeDefined()
+  expect(await expanded.find({ text: 'QA · Read fixture' })).toBeDefined()
+  expect(await expanded.find({ text: 'Finish fixture' })).toBeDefined()
+  expect((await expanded.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('Finish fixture · Done')
   await expanded.unmount()
 
   const narrow = await $.ui.mount({ ...bandView, props: { ...band, maxRows: 2 } })
-  expect(await narrow.find({ text: 'Finish fixture · Done' })).toBeUndefined()
+  expect(await narrow.find({ text: 'Finish fixture' })).toBeUndefined()
   await narrow.press({ key: 'band-more' })
   const history = await $.ui.mount(pane)
   expect(await history.find({ key: 'agent-view-history' })).toBeDefined()

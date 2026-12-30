@@ -4,7 +4,7 @@ import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js
 import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,footerIconSvg,wrappedRows,textWidth,COLORS} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand,waitingLines} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
-import {timelineRow,historyCheckRows} from '../plugins/agent-arbiter/hooks/history-view.js';
+import {timelineRow,historyCheckRows,checklistView} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
 import {beginWait,noteDecision,decisionNote,forgetNotes,startBackgroundCommand} from '../plugins/agent-arbiter/hooks/notes.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
@@ -371,6 +371,44 @@ test('the open list shows only what waits, with its actions, and folds the settl
   const jail=bandDetailModel({detainedRecords:[{id:'v1',citizen:{name:'court-coder'},ruleIds:['user:x']}]},'jail');
   assert.deepEqual(find(bandDetail(table(),'jail',jail,4,{busy:new Set(),more:()=>{},decide:()=>{},release:()=>{}}),'Button').map(button=>button.props.key),['release:v1']);
   setLanguage('en');
+});
+
+test('what waits stands as strips with its answers at the right, and in a terminal as plain rows',()=>{
+  setLanguage('en');
+  const actions={busy:new Set(),more:()=>{},decide:()=>{},release:()=>{}},place={surface:'desktop',left:26,edge:600,effects:true,scope:'s'};
+  const waiting=[{ref:'high',title:'Rollback untested',color:'#F76E72'},{ref:'low',title:'Whole file read',color:'#F7B74E'}];
+  const reviews={waiting,settled:['#45B899'],figure:'1 decided'},drawn=bandDetail(table(),'reviews',reviews,6,actions,place);
+  const rows=drawn.props.children,art=rows.slice(0,2).map(row=>find(row,'Svg')[0].props);
+  assert.deepEqual(rows.slice(0,2).map(row=>texts(row)),[['Rollback untested'],['Whole file read']]);
+  assert.match(art[0].source,/fill="#F76E72" fill-opacity/,'a serious one keeps its colour');assert.match(art[1].source,/fill="#F7B74E" fill-opacity/);
+  assert.deepEqual(rows.slice(0,2).map(row=>find(row.props.children[1],'Button').map(button=>button.props.key)),
+    [['confirm:high','dismiss:high'],['confirm:low','dismiss:low']],'the answers have the column of actions');
+  assert.deepEqual(rows.slice(0,2).map(row=>row.props.children[1].props.width),[12,12]);
+  assert.equal(rows[2].props.paddingLeft,3,'the settled ones start where the strips do');assert.ok(texts(rows[2]).includes('1 decided'));
+  const locked=bandDetail(table(),'jail',{waiting:[{ref:'v1',title:'dev',detail:'Force push',color:'#F76E72'}],settled:[],figure:''},4,actions,place);
+  assert.deepEqual(texts(locked),['dev','Force push']);assert.equal(find(locked,'Svg').length,1);
+  assert.deepEqual(find(locked,'Button').map(button=>button.props.key),['release:v1']);
+  for(const [name,h,where] of [['terminal',table(false),{...place,surface:'terminal'}],['a very narrow window',table(),{...place,edge:90}]]) {
+    const plain=bandDetail(h,'reviews',reviews,6,actions,where);
+    assert.equal(find(plain,'Svg').length,0,name);assert.equal(plain.props.paddingLeft,3,name);assert.ok(texts(plain).includes('Rollback untested'),name);
+  }
+});
+
+test('the panel leads each task and each check with the mark of its state',()=>{
+  setLanguage('en');
+  const task=(id,status,times={})=>({id,label:id,status,startedAt:null,endedAt:null,...times});
+  const tasks=[task('Read','completed',{startedAt:0,endedAt:83000}),task('Try','failed'),task('Send','skipped'),task('Report','in_progress'),task('Close','pending')];
+  const check=(id,outcome,resolvedAt=null)=>({id,kind:'test',label:id,agentId:null,outcome,resolvedAt,at:0,attempts:1,reason:null});
+  const checks=[check('a','passed'),check('b','failed'),check('c','unknown'),check('d','failed',5)];
+  const view=(h,surface)=>[find(checklistView(h,{tasks},{tasks,controls:[],surface}),'Box').filter(box=>String(box.props.key).startsWith('task:')),historyCheckRows(h,checks,[],surface)];
+  const [listed,checked]=view(table(false),'terminal');
+  assert.deepEqual(listed.map(row=>texts(row)),[['✓','Read · Done','1m 23s'],['✗','Try · Failed'],['–','Send · Skipped'],['◉','Report · Running'],['○','Close · Pending']]);
+  assert.deepEqual(checked.map(row=>texts(row).slice(0,2)),[['✓','a · Passed'],['✗','b · Failed'],['?','c · Result unconfirmed'],['✓','d · Passed on retry']]);
+  for(const rows of view(table(),'desktop')) {
+    const marks=rows.map(row=>find(row,'Svg'));
+    assert.ok(marks.every(found=>found.length===1 && found[0].props.alt===''),'the words beside it say the state');
+    assert.ok(new Set(marks.map(([mark])=>mark.props.source.replace(/strip-mark-[\w-]+/g,''))).size>=3,'the states look different');
+  }
 });
 
 test('a review the person marked wrong leaves the band average and dots, and its row says so',()=>{
@@ -1167,6 +1205,48 @@ test('the band keeps a background Bash job visible until its own native completi
   await notified('bg-long', 'completed');
   assert.equal(await draw(), null);
   assert.ok(!JSON.stringify((await readProject($, ctx)).events).includes('randomised'), 'the name is not stored');
+});
+
+test('the session tasks stand as strips under their bar, each with a mark for its state and its time at the right',async t=>{
+  const {$}=await world(t),ctx=await observationContext($),hooks=[];let svg=true,now=Date.parse('2026-12-30T08:00:00Z');
+  t.mock.method(Date,'now',()=>now);setLanguage('en');t.after(()=>{setLanguage('en');forgetNotes();});
+  $.ui={...$.ui,resolve:()=>table(svg),invalidate(){}};registerBand((...args)=>hooks.push(args));
+  await saveProjectSettings($,ctx,{mode:'observe',checklist:true,autoReviews:false});
+  const save=async(key,list)=>{await saveChecklist($,ctx,key,reportedOperation({tasks:list.map(([label,status,stage])=>({id:label,label,status,...(stage&&{stage})}))}));await refreshStatus($,ctx);};
+  const draw=(surface,maxRows=12,bodyColumns=90)=>{svg=surface!=='terminal';
+    return hooks.find(([event,match])=>event==='ui.render'&&match.component==='AbovePrompt')[2]($,{surface,props:{bodyColumns,maxRows,hasSurvey:false}},()=>null);};
+  const row=(tree,label)=>find(tree,'Box').find(node=>node.props.key==='task:report:'+label),said=node=>texts(node).join(' ').replace(/\s+/g,' ').trim();
+  await save('begun',['Read','Try','Send'].map(label=>[label,'in_progress']));now+=83000;
+  await save('later',[['Read','completed','QA'],['Try','failed'],['Send','skipped'],['Report','in_progress'],['Close','pending']]);now+=5000;
+  selectBandProgress($,ctx,'checklist');
+  for(const surface of ['desktop','vscode']){
+    const tree=await draw(surface),art=label=>find(row(tree,label),'Svg')[0].props;
+    assert.deepEqual(['Read','Try','Send','Report','Close'].map(label=>said(row(tree,label))),['QA · Read 1m 23s','Try · Failed 1m 23s','Send · Skipped 1m 23s','Report 05s','Close'],surface);
+    assert.deepEqual(['Read','Report','Close'].map(label=>art(label).alt),['QA · Read · Done','Report · Running','Close · Pending'],'a screen reader hears each state');
+    assert.equal(new Set(['Read','Try','Send','Report','Close'].map(label=>art(label).source.replace(/^.*<\/style>/s,''))).size,5,'five states, five pictures');
+    // Work under way stands out: it alone moves, and what has not begun has no strip at all.
+    assert.match(art('Report').source,/twinkle-/);assert.doesNotMatch(art('Try').source+art('Send').source+art('Close').source,/@keyframes/);
+    for(const label of ['Send','Close'])assert.doesNotMatch(art(label).source,/<rect/);
+    for(const label of ['Read','Try','Report'])assert.match(art(label).source,/<rect/);
+    const track=find(tree,'Svg').find(node=>node.props.key==='meter-art:checklist').props.width;
+    if(surface==='desktop')assert.deepEqual([...new Set(['Read','Try','Send','Report','Close'].map(label=>art(label).width))],[track],'the strips end where the bar does');
+    assert.doesNotMatch(find(tree,'Svg').map(node=>node.props.source).join(''),/NaN|undefined/);
+  }
+  const lines=tree=>find(tree,'Box').filter(node=>String(node.props.key).startsWith('task:')).map(said);
+  assert.deepEqual(lines(await draw('terminal')),['✓ QA · Read 1m 23s','✗ Try · Failed 1m 23s','– Send · Skipped 1m 23s','◉ Report 05s','○ Close']);
+  // A task taken back before it was done has no time to show.
+  await save('back',[['Report','pending'],['Close','in_progress']]);
+  assert.deepEqual(lines(await draw('terminal')),['○ Report','◉ Close 00s']);
+  // However long the list, the one at work is in it.
+  for(let at=0;at<14;at++){
+    await save('long-'+at,Array.from({length:14},(_,index)=>['Step-'+index,index<at?'completed':index===at?'in_progress':'pending']));
+    for(const maxRows of [3,8,12]){
+      const tree=await draw('desktop',maxRows),shown=find(tree,'Box').filter(node=>String(node.props.key).startsWith('task:')).map(node=>Number(node.props.key.split('-').at(-1)));
+      assert.equal(shown.length,maxRows-2,`${at} ${maxRows}`);assert.ok(shown.includes(at),`${at} of 14 in ${maxRows}: ${shown}`);
+      assert.deepEqual(shown,shown.map((_,index)=>shown[0]+index));assert.ok(button(tree,'band-more'));
+      if(at<13&&maxRows>3)assert.ok(shown.includes(at+1),'and what comes next');
+    }
+  }
 });
 
 test('the list of one bar never draws more rows than it has room for',()=>{
