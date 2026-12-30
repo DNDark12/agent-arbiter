@@ -142,6 +142,8 @@ test('clearing an idle session does not borrow a background command from another
 // A plugin with its hooks on a fake host whose session can be swapped, as /clear does.
 async function hooked(t,first='first') {
   const {register}=await import('../plugins/agent-arbiter/hooks/register.js'),{$,command}=await world(t),hooks=new Map(),state={session:first};
+  // Arbiter's own files are not to be changed, so the project must not be the folder it is installed in.
+  $.plugin.root='/nowhere/agent-arbiter';
   $.session.id=async()=>state.session;$.session.version=async()=>({version:'2.1.358'});$.session.model=async()=>null;$.command={register:async()=>{}};$.ui={...$.ui,invalidate(){}};
   register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
   const pass=async event=>event,call=(event,answer=async()=>({result:{exitCode:0}}))=>hooks.get('tool.call')($,event,answer);
@@ -390,6 +392,14 @@ test('the list of the desktop app keeps its places, whatever a task is called',a
   assert.deepEqual(await list(),['n0 completed','n1 in_progress','n2 pending']);
   await plan({items:[{content:'A',status:'completed'},{content:'B',status:'skipped'},{content:'C',status:'failed'},{content:'D',status:'in_progress'}]});
   await call({tool:app+'wrap_up',tool_use_id:'w2',recap:'x'},ok);assert.deepEqual(await list(),['A completed','B skipped','C failed','D completed']);
+});
+
+test('/arbiter status still reports when the surfaces cannot be listed',async t=>{
+  const h=await hooked(t),status=surfaces=>{h.$.session.surfaces=surfaces;
+    return h.hooks.get('command.run')(h.$,{command:'arbiter',args:'status',origin:{kind:'composer'}}).then(answer=>answer.text);};
+  for(const [name,surfaces] of [['missing',undefined],['throws',()=>{throw new Error('no surfaces');}],['rejects',async()=>{throw new Error('no surfaces');}],['no list',async()=>null],['terminal',async()=>['terminal']]])
+    assert.match(await status(surfaces),/^Agent Arbiter · \w+\nEvents: \d+; /,name);
+  for(const surfaces of [[],['desktop'],['terminal','desktop']])assert.match(await status(async()=>surfaces),/\| Metric \| Count \|/,String(surfaces));
 });
 
 // A helper that broke a rule twice and is locked, in a session that then goes on by /clear.

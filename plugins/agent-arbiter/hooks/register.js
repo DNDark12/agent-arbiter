@@ -235,15 +235,17 @@ async function recordChecklist($, ctx, key, op) {
   return summary;
 }
 
-async function summary($, cleanup = false) {
+async function summary($, cleanup, markdown) {
   const ctx = await context($);
   const pruned = cleanup ? await pruneProject($, ctx) : null;
   const {events,invalid,parts,removed} = await readProject($, ctx, cleanup);
   const state = replay(events);
   const mode=(await currentEnforcement($,ctx)).mode;
   const counts = statusCounts(await disciplineState($, ctx, true), reduceReviews(events, ctx.projectId), Date.now(), ctx.preferences);
-  const lines = [t('cmd.status', { mode, events: state.eventCount, runs: state.runs.length, calls: state.toolCalls.length,
-    invalid: invalid.length, conflicts: state.conflicts.length, parts: parts.length, ...counts, failures })];
+  const metrics = { mode, events: state.eventCount, runs: state.runs.length, calls: state.toolCalls.length,
+    invalid: invalid.length, conflicts: state.conflicts.length, parts: parts.length, ...counts, failures };
+  if (markdown) return t('cmd.statusTable', { ...metrics, mode: t('pane.modeLabel.' + mode) });
+  const lines = [t('cmd.status', metrics)];
   if (cleanup) lines.push(t('cmd.cleanup', { parts: removed + (pruned.parts || 0), days: RETENTION_DAYS,
     removed: `${pruned.removed}${pruned.skipped ? ` (${pruned.skipped})` : ''}` }));
   return lines.join('\n');
@@ -790,8 +792,14 @@ export const register = (on, options = {}) => {
     await syncGlobalSwitch($);
     const answer = await handleCourt($, e), said = async text => ({ text: await editorOnly($) ? asMarkdown(text) : text });
     if (answer) return typeof answer.text === 'string' ? { ...answer, ...await said(answer.text) } : answer;
-    if (!['', 'status', 'verify', 'cleanup'].includes(e.args.trim())) return said(t('settings.help'));
-    try { return await said(await summary($, e.args.trim() === 'cleanup')); }
-    catch { await warn($); return { text: 'Agent Arbiter: ledger unavailable; no integrity result can be reported.' }; }
+    const command = e.args.trim();
+    if (!['', 'status', 'verify', 'cleanup'].includes(command)) return said(t('settings.help'));
+    try {
+      let surfaces = null;
+      if (command === 'status') try { surfaces = await $.session.surfaces(); } catch { /* Plain text reads everywhere. */ }
+      const markdown = Array.isArray(surfaces) && (!surfaces.length || surfaces.some(surface => surface !== 'terminal'));
+      const report = await summary($, command === 'cleanup', markdown);
+      return markdown ? { text: report } : await said(report);
+    } catch { await warn($); return { text: 'Agent Arbiter: ledger unavailable; no integrity result can be reported.' }; }
   });
 };

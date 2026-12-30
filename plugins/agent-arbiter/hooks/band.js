@@ -193,15 +193,15 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     terminalRow(h, row, columns, onPress, layout ?? terminalLayout([row]), layout?.actions ?? (tail ? GLYPH_ACTIONS : 0)), ...(tail ? [tail] : [])] });
   const free = columns - 4 - (tail || layout ? BUTTON_COLUMNS : 0);
   if (row.command) {
-    const drawn = agentStripSvg({ width: trackPixels(surface, free), effects, key: row.key, command: true }), words = { size: 'caption', maxLines: 1 };
+    const drawn = agentStripSvg({ width: trackPixels(surface, free), effects: effects && row.running, key: row.key, command: true, scope: layout?.svgScope }), words = { size: 'caption', maxLines: 1 };
     return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
       h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, minWidth: 0, children: [
         roleIcon(h, surface, row.role, BAND_ICON_PX, { animate: false }, row.alt),
         h.Box({ position: 'relative', flexShrink: 1, minWidth: 0, children: [
           Svg({ key: 'command-art:' + row.key, source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height }),
           h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row', alignItems: 'center',
-            justifyContent: 'space-between', gap: 1, paddingLeft: STRIP_LEFT_COLUMNS, paddingRight: 1, children: [
-              h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...words, wrap: 'truncate', children: row.pill })] }),
+            justifyContent: 'flex-start', gap: 1, paddingLeft: STRIP_LEFT_COLUMNS, paddingRight: 1, children: [
+              h.Box({ flexGrow: 1, flexShrink: 1, minWidth: 0, children: [h.Text({ ...words, wrap: 'truncate', children: row.pill })] }),
               h.Box({ flexShrink: 0, children: [commandClock(h, row, words)] }),
             ] }),
         ] }),
@@ -227,7 +227,7 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     const trackLabel = onPress ? badge : label;
     const width = onPress ? trackPixels(surface, trackColumns) : Math.max(pillWidth(label) + 24, trackPixels(surface, trackColumns));
     const left = layout?.agentTrackLeft ?? 0;
-    const drawn = pillTrackSvg({ label: trackLabel, color: row.color, value: row.value, max: row.max, width, left, moving: effects });
+    const drawn = pillTrackSvg({ label: trackLabel, color: row.color, value: row.value, max: row.max, width, left, moving: effects, check: row.key !== 'judge', key: row.key, scope: layout?.svgScope });
     const graphic = Svg({ key: 'meter-art:' + row.key, source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height,
       ...(row.value > 0 && row.max > 0 ? { isInteractive: true } : {}) });
     if (left) {
@@ -244,8 +244,10 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     children: [surface === 'desktop' && h.Client
       ? h.Client({ key: 'band-toggle-' + row.key, module: './band-hit.js', width: '100%', height: '100%' })
       : h.Button({ key: 'band-toggle-' + row.key, label: '⠀', plain: true, onPress })] }));
-  const bar = h.Box({ position: 'relative', flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, children: content });
-  return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
+  const trackBesideActions = Boolean(layout?.desktopAgentHeader && trackColumns && tail);
+  const bar = h.Box({ position: 'relative', flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: trackBesideActions ? 0 : 1, children: content });
+  return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: trackBesideActions ? 'flex-start' : 'space-between', gap: 1,
+    ...(trackBesideActions ? { position: 'relative', width: '100%' } : {}), children: [
     bar,
     ...(tail ? [tail] : []),
   ] });
@@ -272,10 +274,12 @@ function redrawAt($, at) {
   try { closing = { at, timer: $.clock.after(Math.max(0, at - Date.now()) + 50, () => { closing = null; redraw($); }) }; } catch { /* The next event redraws. */ }
 }
 
-// Running subagents lead the strips, newest first within each group.
+// Locked agents lead on Desktop, then running agents, newest first within each group.
 // Pressing a strip opens its run in the panel.
 const MAX_STRIPS = 6;
 const STRIP_LEFT_COLUMNS = 3;
+// An agent's strip starts that far in, and its words as far again: the same room for the mark as on a command.
+const STRIP_WORDS_COLUMNS = STRIP_LEFT_COLUMNS * 2;
 // The least of an agent's name worth showing beside its counts, about ten letters.
 const MIN_NAME_PX = 72;
 const shortModel = model => typeof model === 'string' ? model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '';
@@ -291,31 +295,34 @@ function stripFigure(agent, now) {
     agent.violations?.length ? t('history.violations', { count: agent.violations.length }) : ''].filter(Boolean).map(text => ' · ' + text).join('');
   return { calls: t('band.calls', { count: agent.calls }), activity, startedAt, time, after };
 }
-export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.now(), effects = true) {
+export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.now(), effects = true, { svgScope = '', commands = [] } = {}) {
   if (!agents?.length || room < 1) return [];
   const left = Math.round(trackPixels(surface, STRIP_LEFT_COLUMNS));
   const stripWidth = Math.min(4096, width) - left;
   const Svg = stripWidth >= MIN_STRIP_WIDTH ? svgOf(h, surface) : null;
-  const labelRoom = stripWidth - trackPixels(surface, 3);
+  const desktop = Boolean(Svg && surface === 'desktop');
+  const labelRoom = stripWidth - trackPixels(surface, STRIP_LEFT_COLUMNS + 1);
+  const priority = agent => desktop && agent.detained ? 2 : Number(agent.status === 'running');
   const listed = [...agents].sort((left, right) =>
-    Number(right.status === 'running') - Number(left.status === 'running') ||
+    priority(right) - priority(left) ||
     (right.endedAt ?? right.startedAt) - (left.endedAt ?? left.startedAt)).slice(0, MAX_STRIPS).map(agent => {
     const figure = stripFigure(agent, now), { calls, startedAt, time, after } = figure;
     // What it was asked to do says more than its type, which many share.
-    const name = [agent.task || agent.name, shortModel(agent.model)].filter(Boolean).join(' · '), separator = time ? ' · ' : '';
+    const task = agent.task || agent.name, model = shortModel(agent.model);
+    const name = [task, model].filter(Boolean).join(' · '), separator = time ? ' · ' : '';
     // Reserve room for a longer clock label so the count does not jump columns as it ticks.
     const clockLabel = Number.isFinite(startedAt) ? '59m 59s' : time;
     const countInside = Boolean(clockLabel) &&
       textWidth(calls + separator + clockLabel) + 12 > trackPixels(surface, BUTTON_COLUMNS);
-    const figures = (countInside ? ' · ' + calls : '') + after;
+    const figures = (desktop && agent.detained ? ' · ' + t('band.calls', { count: agent.calls }) : countInside ? ' · ' + calls : '') + after;
     const crowded = Boolean(Svg && figures) && textWidth(name + figures) > labelRoom;
     // On one line the name gives way to the counts; where too little of it would be
     // left the strip takes two lines, even if fewer strips then fit.
-    return { ...figure, agent, name, separator, countInside, figures, crowded,
+    return { ...figure, agent, task, model, name, separator, countInside, figures, crowded,
       lines: crowded && labelRoom - textWidth(figures) < MIN_NAME_PX ? 2 : 1 };
   });
   const allFit = listed.length === agents.length && listed.reduce((sum, words) => sum + words.lines, 0) <= room;
-  const limit = allFit || room === 1 && (agents.length === 1 || listed[0]?.agent.status === 'running') ? room : room - 1;
+  const limit = allFit || room === 1 && (agents.length === 1 || priority(listed[0].agent)) ? room : room - 1;
   const shown = [];
   let used = 0;
   for (const words of listed) {
@@ -330,7 +337,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
   // In a terminal the names share one column, so what each agent does starts at the same place.
   const nameColumns = Svg ? 0 : Math.min(Math.max(...shown.map(({ name }) => lengthOf(name))), Math.max(12, Math.floor(width / trackPixels(surface, 1) * .45)));
   const inColumn = name => { const kept = clipCells(name, nameColumns); return kept + ' '.repeat(Math.max(0, nameColumns - lengthOf(kept))); };
-  const rows = shown.map(({ agent, name, separator, countInside, figures, crowded, lines, calls, activity, startedAt, time, after }) => {
+  const rows = shown.map(({ agent, task, model, name, separator, countInside, figures, crowded, lines, calls, activity, startedAt, time, after }) => {
     const state = runState(agent);
     const onPress = () => onOpen(agent), key = 'strip:' + agent.agentId;
     const caption = { size: 'caption', maxLines: 1, wrap: 'truncate' };
@@ -343,29 +350,30 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
           ?? h.Text({ ...text, tabular: true, maxLines: 1, wrap: 'truncate', children: words }),
       ] });
     }
-    const drawn = agentStripSvg({ state, width: stripWidth, left, effects, key });
+    const drawn = agentStripSvg({ state, width: stripWidth, left, effects, key, scope: svgScope });
     const before = countInside ? '' : calls + separator;
     const wraps = lines === 2, beside = crowded && !wraps;
-    const runLabel = beside ? name : name + (wraps ? '' : figures) + (activity ? ' · ' + activity : '');
+    const metadata = (model ? (task ? ' · ' : '') + model : '') + (!wraps && !beside ? figures : '') + (!beside && activity ? ' · ' + activity : '');
     // Use the same full-width pointer surface as the summary bar on Desktop.
     return h.Box({ key: 'strip-row:' + agent.agentId, width: '100%', flexDirection: 'column', position: 'relative', children: [
       h.Box({ width: '100%', flexDirection: 'row', alignItems: 'center', children: [
         h.Box({ key: 'strip-track:' + agent.agentId, position: 'relative', flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
-          Svg({ key: 'strip-art:' + agent.agentId, source: drawn.source, alt: name, width: drawn.width, height: drawn.height }),
+          Svg({ key: 'strip-art:' + agent.agentId, source: drawn.source,
+            alt: state === 'unfinished' ? `${name} · ${t('history.status.unfinished')}` : name, width: drawn.width, height: drawn.height }),
           h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0,
             flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
-            paddingLeft: STRIP_LEFT_COLUMNS + 2, paddingRight: 1, children: [
-              h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...caption, children: runLabel })] }),
-              ...(beside ? [h.Box({ key: 'strip-figures:' + agent.agentId, flexShrink: 0, children: [h.Text({ size: 'caption', maxLines: 1, children: figures })] })] : []),
+            paddingLeft: STRIP_WORDS_COLUMNS, paddingRight: 1, children: [
+              h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...caption, children: [task, ...(metadata ? [h.Text({ dimColor: true, children: metadata })] : [])] })] }),
+              ...(beside ? [h.Box({ key: 'strip-figures:' + agent.agentId, flexShrink: 0, children: [h.Text({ size: 'caption', dimColor: true, maxLines: 1, children: figures })] })] : []),
             ] }),
         ] }),
         h.Box({ key: 'strip-stats:' + agent.agentId, width: BUTTON_COLUMNS, flexShrink: 0,
           flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingLeft: 'xs', gap: 'xs', children: [
             runningTime(h, 'strip-time:' + agent.agentId, { startedAt, before, text: { size: 'caption' } })
-              ?? h.Text({ ...caption, tabular: true, children: before + time }),
+              ?? h.Text({ ...caption, tabular: true, ...(agent.detained ? { color: COLORS.jail } : {}), children: (before + time).trim() }),
           ] }),
       ] }),
-      ...(wraps ? [h.Box({ key: 'strip-figures:' + agent.agentId, paddingLeft: STRIP_LEFT_COLUMNS + 2, children: [
+      ...(wraps ? [h.Box({ key: 'strip-figures:' + agent.agentId, paddingLeft: STRIP_WORDS_COLUMNS, children: [
         h.Text({ size: 'caption', dimColor: true, maxLines: 1, wrap: 'truncate', children: figures.replace(/^ · /, '') })] })] : []),
       h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, children: [
         surface === 'desktop' && h.Client
@@ -377,9 +385,31 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
   if (hidden > 0 && used < room) {
     const more = h.Button({ key: 'strip-more', plain: true, dimColor: true, label: t('band.moreAgents', { count: hidden }), onPress: () => onOpen(null) });
     rows.push(Svg ? h.Box({ paddingLeft: STRIP_LEFT_COLUMNS, children: [more] }) : more);
+    used++;
+  }
+  if (desktop) {
+    const visibleCommands = commands.slice(0, room - used);
+    for (const [index, row] of visibleCommands.entries()) {
+      const more = index === visibleCommands.length - 1 ? commands.length - visibleCommands.length : 0;
+      const art = agentStripSvg({ width: stripWidth, left, effects: effects && row.running, key: row.key, command: true, scope: svgScope });
+      const caption = { size: 'caption', maxLines: 1 };
+      rows.push(h.Box({ key: 'background-strip:' + row.key, flexDirection: 'row', alignItems: 'center', width: '100%', children: [
+        h.Box({ key: 'strip-track:' + row.key, position: 'relative', flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
+          Svg({ key: 'command-art:' + row.key, source: art.source, alt: row.alt, width: art.width, height: art.height }),
+          h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0,
+            flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
+            paddingLeft: STRIP_WORDS_COLUMNS, paddingRight: 1, children: [
+              h.Text({ ...caption, wrap: 'truncate', children: [row.pill, h.Text({ dimColor: true, children: ' · ' + t('band.background') })] }),
+            ] }),
+        ] }),
+        h.Box({ width: BUTTON_COLUMNS, flexShrink: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingLeft: 'xs', children: [
+          commandClock(h, { ...row, more }, caption),
+        ] }),
+      ] }));
+    }
   }
   return [h.Box({ key: 'agent-strips', flexDirection: 'column',
-    ...(Svg ? { width: '100%' } : { paddingLeft: STRIP_LEFT_COLUMNS }), children: rows })];
+    ...(Svg ? { width: '100%', ...(desktop ? { gap: 'xs' } : {}) } : { paddingLeft: STRIP_LEFT_COLUMNS }), children: rows })];
 }
 
 const outcomeText = outcome => t('note.' + (['approved', 'session-allow', 'refused', 'unanswered', 'denied-by-rule', 'retry-after-refusal'].includes(outcome) ? outcome : 'other'));
@@ -411,7 +441,7 @@ function sessionRows(snapshot, ctx, now) {
   for (const { id, label, startedAt, uncertain, changesAt } of backgroundCommands(ctx,now)) {
     const name = label || t('band.background');
     const shown=uncertain?t('band.backgroundUnknown',{name}):name;
-    rows.push({ key: 'background:' + id, command: true, pill: shown, alt: shown, running: !uncertain, role: 'main', color: COLORS.clean,
+    rows.push({ key: 'background:' + id, command: true, pill: shown, alt: shown, running: !uncertain, role: 'main', color: RUN_COLORS.command,
       startedAt, changesAt, time: durationText(Math.max(0, now - startedAt)), more: 0 });
   }
   return rows;
@@ -489,19 +519,16 @@ export function registerBand(on) {
     if (lines) lines.actions = worded ? wordColumns : keyed ? glyphColumns : columnsFor(() => 1, 0, 1);
     const icon = (key, label, onPress) => h.Button({ key, label: worded && names[key] ? t(names[key][0]) : label,
       ...(keyed && names[key] ? { hotkey: names[key][1] } : {}), plain: true, dimColor: true, onPress });
-    const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
-      ...(selected?.key === 'agents' && e.surface === 'desktop' ? { width: BUTTON_COLUMNS, justifyContent: 'flex-end' } : {}), children: [
-      ...(shownActions.includes('band-list') ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
-      icon('band-open', '↗', open),
-      icon('band-hide', '×', () => hideBand($, ctx)),
-    ] });
     const fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
     // The last line that fits counts the rows left out and opens them. They then stand without
     // gaps, and the surface scrolls what is still too tall, as it does when no line is free to count.
     const every = snapshot.expanded === 'all' || fit < 2, cut = expanded && !every && rows.length > fit;
     const gap = Svg && !(every && rows.length > fit) ? 1 : 0;
     const columns = bodyColumns ?? 80, visible = selected ? [selected] : !expanded ? [compact] : cut ? rows.slice(0, fit - 1) : rows;
-    const free = columns - 4 - BUTTON_COLUMNS;
+    const desktopAgentHeader = Boolean(Svg && e.surface === 'desktop' && visible.length === 1 && visible[0].key === 'agents');
+    // The Desktop Agents bar ends where its column of actions and stats begins: beside the title
+    // and the track, the row holds only the icon and two gaps, one of them counted below.
+    const free = columns - BUTTON_COLUMNS - (desktopAgentHeader ? 1 + BAND_ICON_PX / trackPixels(e.surface, 1) : 4);
     // Fixed meter titles set the shared gutter. Approval messages and other
     // changing text use their own row and cannot move the meters or strips.
     // If the common track cannot fit every badge, show counts beside the titles.
@@ -511,6 +538,7 @@ export function registerBand(on) {
     const trackColumns = Math.min(MAX_TRACK_COLUMNS, free - widestLabel - 1);
     const layout = Svg ? (trackColumns >= 4 && trackPixels(e.surface, trackColumns) >= widestBadge + 24
       ? { labelColumns: widestLabel, trackColumns } : { trackColumns: 0 }) : lines;
+    if (Svg) layout.svgScope = `${e.surface}:${ctx.sessionId}`;
     // A bar shown by itself lines up with no other: its dots run up to its own title, and it still
     // ends at the same place. Desktop cells are wide enough to spare one.
     if (layout?.trackColumns && visible.length === 1 && visible[0].max) {
@@ -518,20 +546,28 @@ export function registerBand(on) {
       layout.trackColumns += widestLabel - own;
       layout.labelColumns = own;
     }
-    if (selected?.key === 'agents' && layout?.trackColumns && e.surface === 'desktop') {
-      layout.agentTrackLeft = BAND_ICON_PX + Math.round(trackPixels(e.surface, layout.labelColumns + 2));
+    if (desktopAgentHeader && layout.trackColumns) {
+      layout.desktopAgentHeader = true;
+      if (selected) layout.agentTrackLeft = BAND_ICON_PX + Math.round(trackPixels(e.surface, layout.labelColumns + 2));
     }
+    const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
+      ...(layout?.desktopAgentHeader ? { position: 'absolute', top: 0, right: 0, bottom: 0,
+        width: BUTTON_COLUMNS, alignItems: 'center', justifyContent: 'flex-end' } : {}), children: [
+      ...(shownActions.includes('band-list') ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
+      icon('band-open', '↗', open),
+      icon('band-hide', '×', () => hideBand($, ctx)),
+    ] });
     const room = maxRows - 1, effects = ctx.preferences.effects !== false;
     const stripEdge = layout?.agentTrackLeft ? layout.agentTrackLeft + Math.round(trackPixels(e.surface, layout.trackColumns))
       : trackPixels(e.surface, columns - BUTTON_COLUMNS);
     const strips = selected?.key === 'agents'
-      ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects) : [];
+      ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects, { svgScope: layout?.svgScope, commands }) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
       row.command ? null : () => selectBandProgress($, ctx, row.key), layout, effects));
     if (cut && !selected) bars.push(h.Box({ key: 'band-rest', paddingLeft: STRIP_LEFT_COLUMNS, children: [
       icon('band-more-rows', t('band.moreRows', { count: rows.length - visible.length }), () => setBandExpanded($, ctx, 'all'))] }));
     if (!selected || room < 1) return h.Box({ flexDirection: 'column', gap, children: bars });
-    if (selected.key === 'agents') return h.Box({ flexDirection: 'column', children: [...bars, ...strips] });
+    if (selected.key === 'agents') return h.Box({ flexDirection: 'column', ...(e.surface === 'desktop' ? { gap: 'xs' } : {}), children: [...bars, ...strips] });
     if (selected.key === 'checklist') {
       const tasks = snapshot.checklist.tasks, more = tasks.length > room;
       const taskRows = checklistTaskRows(h, tasks.slice(0, room - Number(more)), true);
@@ -559,17 +595,47 @@ export function registerBand(on) {
     try { ctx = await contextOf($); snapshot = bandSnapshot(ctx); } catch { return below; }
     const count = waitingCount(ctx);
     const rate = snapshot?.active !== false && ctx.preferences.outputSpeed ? outputRate(ctx) : null;
-    if (!count && rate === null) return below;
+    const desktop = e.surface === 'desktop' && snapshot;
+    if (!count && rate === null && !desktop) return below;
     const h = $.ui.resolve(e);
+    const speed = rate === null ? [] : [h.Text({ key: 'arbiter-speed', dimColor: true, children: t('progress.rate', { rate: Math.round(rate) }) })];
+    if (desktop) {
+      const waits = snapshot.active === false ? [] : pendingWaits(ctx);
+      const approvals = waits.filter(wait => wait.kind === 'approval').length;
+      const questions = waits.length - approvals;
+      const locked = snapshot.active === false ? 0 : snapshot.detained || 0;
+      const reviews = snapshot.active === false ? 0 : snapshot.pending || 0;
+      const mode = snapshot.active === false ? 'off' : ctx.preferences.mode;
+      const openInbox = () => openAtWaiting($);
+      const Svg = svgOf(h, e.surface);
+      const marked = (icon, color, words, alt) => [...(Svg ? [Svg({ key: 'arbiter-footer-icon-' + icon, source: footerIconSvg(icon, color), alt,
+        width: FOOTER_ICON_PX, height: FOOTER_ICON_PX })] : []), h.Text({ color, tabular: true, children: words })];
+      const inline = { flexDirection: 'row', alignItems: 'center', gap: 'xs' };
+      // An icon stands for the words left out; the button's label always has them.
+      const metric = (key, icon, label, count, color, onPress) => h.Button({ key, plain: true, label, onPress,
+        children: [h.Box({ ...inline, children: marked(icon, color, Svg && count !== null ? String(count) : label, label) })] });
+      const pending = [['approval', approvals], ['question', questions], ['review', reviews]].filter(([, value]) => value);
+      const waiting = waits.length + reviews;
+      // Claude Desktop bounds this slot even in wide windows. Keep the mode and lock visible.
+      const [kind, value] = pending[0] ?? [];
+      const pendingLabel = pending.length > 1 ? t('menu.waiting', { count: waiting })
+        : kind ? t('footer.' + kind + (value === 1 ? '' : 's'), { count: value }) : null;
+      return h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, children: [
+        h.Box({ key: 'arbiter-footer-mode', ...inline,
+          children: marked(mode, mode === 'off' ? RUN_COLORS.unfinished : COLORS.clean, t('pane.modeLabel.' + mode), t('pane.mode')) }),
+        ...(locked ? [metric('arbiter-footer-jail', 'locked', t('band.jailShort', { count: locked }), locked, COLORS.jail,
+          () => openRulesPane($, ctx, 'violations', { kind: 'project-jail' }).catch(() => {}))] : []),
+        ...(pendingLabel ? [metric('arbiter-footer-' + (pending.length > 1 ? 'waiting' : kind), 'waiting', pendingLabel,
+          locked || pending.length > 1 ? waiting : null, COLORS.review, openInbox)] : []),
+        ...speed, ...(below ? [below] : []),
+      ] });
+    }
     const color = snapshot?.detained ? COLORS.jail : COLORS.review;
-    const Svg = svgOf(h, e.surface), kind = snapshot?.detained ? 'chain' : 'scales';
-    const mark = Svg ? [Svg({ key: 'arbiter-footer-icon', source: footerIconSvg(kind, color), alt: kind === 'chain' ? '⛓' : '⚖',
-      width: FOOTER_ICON_PX, height: FOOTER_ICON_PX })] : [];
-    const label = Svg ? String(count) : (snapshot?.detained ? '⛓ ' : '⚖ ') + count;
+    const label = (snapshot?.detained ? '⛓ ' : '⚖ ') + count;
     return h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, children: [
       ...(count ? [h.Button({ key: 'arbiter-footer', plain: true, label: t('menu.waiting', { count }), onPress: () => void openAtWaiting($),
-        children: [h.Box({ flexDirection: 'row', alignItems: 'center', gap: 'xs', children: [...mark, h.Text({ color, children: label })] })] })] : []),
-      ...(rate === null ? [] : [h.Text({ key: 'arbiter-speed', dimColor: true, children: t('progress.rate', { rate: Math.round(rate) }) })]),
+        children: [h.Text({ color, children: label })] })] : []),
+      ...speed,
       ...(below ? [below] : []),
     ] });
   });

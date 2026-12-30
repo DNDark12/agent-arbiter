@@ -3,7 +3,8 @@
 export function durationText(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '';
   const seconds = Math.round(ms / 1000);
-  return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`;
+  const part = String(seconds % 60).padStart(2, '0');
+  return seconds < 60 ? `${part}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${part}s` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`;
 }
 
 // props: { startedAt, before, after, text }, text being how the words are drawn.

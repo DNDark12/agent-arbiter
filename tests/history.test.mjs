@@ -30,7 +30,9 @@ test('session history accounts for the main thread and each agent’s own activi
   assert.equal(sessionTimeline(events,'p','s1',{now:520}).agents[2].status,'running','a run with recent signs of life and no end is running');
   assert.equal(sessionTimeline(events,'p','none'),null);
   assert.deepEqual(recentSessions(events,'p').map(item=>[item.sessionId,item.agents]),[['s1',3],['other',0]]);
-  assert.equal(durationText(125000),'2m 5s');
+  assert.equal(durationText(5000),'05s');
+  assert.equal(durationText(120000),'2m 00s');
+  assert.equal(durationText(125000),'2m 05s');
   assert.equal(timelineGutterText({lane:0,lanes:2,last:true}),'└─ ');
   assert.equal(timelineGutterText({lane:9,lanes:9}),'├─────── ','deep lanes share the last shown one');
 });

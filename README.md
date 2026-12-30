@@ -109,13 +109,11 @@ Choose a mode under **Settings → Project**.
 
 ### Progress band
 
-The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each agent appears with the title of the task it was given. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped. If Claude provides no terminal status, the band marks the status unavailable after 30 minutes and hides the entry after 24 hours. With status bar animations enabled, glints fade in and out across the full width of the running agent and background command strips.
+The bar above the message box shows agent progress and background commands. Run `/arbiter status` for a summary of project activity and record health.
 
-With animations enabled, a soft highlight also sweeps across completed agent strips.
+On Claude Desktop, the footer shows the current mode, locked agents, and items waiting for you. Hover over an icon for details, or select the waiting count to open the Inbox.
 
-Press **×** to hide the band. It returns when something new waits, or press **Show progress band** in the `/arbiter` panel. When several runs of one agent type are locked in the project, unlocking one also offers to unlock them all, including those from other sessions.
-
-Turn on **Session tasks** in **Settings → Project** to also show the task list Claude keeps, including the one in Claude Desktop. The list stays available in **Session history** after the run ends. Sessions in which Claude keeps no list have no **Session tasks** button there.
+Press **×** to hide the band, or **Show progress band** in `/arbiter` to bring it back. To see Claude’s task list, enable **Session tasks** in **Settings → Project**.
 
 ### Session history
 

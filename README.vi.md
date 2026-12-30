@@ -109,13 +109,11 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 
 ### Thanh trạng thái
 
-Thanh nằm phía trên ô nhập cho biết việc nào đang chờ bạn duyệt và việc nào đang chạy. Bấm mở để xem tên công việc của từng agent cùng mô tả và thời gian chạy của lệnh nền. Khi Claude báo lệnh đã xong, lỗi hoặc bị dừng, mục đó tự biến mất. Nếu Claude chưa báo kết quả, thanh hiện trạng thái chưa rõ sau 30 phút và ẩn mục đó sau 24 giờ. Khi bật hiệu ứng, các đốm sáng lần lượt hiện lên rồi mờ đi ở những vị trí khác nhau trên toàn chiều rộng của thanh agent đang chạy và thanh lệnh nền.
+Thanh phía trên ô nhập hiện tiến độ agent và các lệnh chạy nền. Dùng `/arbiter status` để xem tóm tắt hoạt động và tình trạng bản ghi của dự án.
 
-Khi bật hiệu ứng, một vệt sáng nhẹ cũng lướt qua thanh agent đã hoàn tất.
+Trên Claude Desktop, footer hiện chế độ hiện tại, số agent bị tạm khóa và các mục đang chờ bạn. Rê chuột lên biểu tượng để xem chi tiết, hoặc bấm số mục chờ để mở **Cần xử lý**.
 
-Bấm **×** để ẩn thanh. Thanh tự hiện lại khi có việc mới đang chờ, hoặc bạn bấm **Hiện thanh trạng thái** trong bảng `/arbiter`. Khi dự án có nhiều lượt chạy của cùng một loại agent đang bị khóa, lúc mở khóa một lượt bạn có thể chọn mở tất cả, kể cả lượt thuộc phiên khác.
-
-Muốn theo dõi thêm danh sách đầu việc, bật **Việc của phiên** ở **Cài đặt → Project**. Đây là danh sách Claude tự lập khi làm việc, gồm cả danh sách trong Claude Desktop. Sau khi phiên kết thúc, bạn có thể xem lại trong **Lịch sử phiên**. Phiên nào Claude không lập danh sách thì ở đó không có nút **Việc của phiên**.
+Bấm **×** để ẩn thanh hoặc chọn **Hiện thanh trạng thái** trong `/arbiter` để mở lại. Muốn xem danh sách đầu việc của Claude, bật **Việc của phiên** trong **Cài đặt → Project**.
 
 ### Lịch sử phiên
 

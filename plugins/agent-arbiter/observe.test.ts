@@ -132,6 +132,7 @@ test('startup registers the court command and verify reads the observed project'
   const w = world(on)
   let registered: { name?: string, argumentHint?: string } = {}
   on('command.register', (_$, e: any) => { registered = e; return { value: undefined } })
+  on('session.surfaces' as any, () => ({ value: [] }))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/fixture', surface: null, isInteractive: false })
   expect(registered).toMatchObject({ name: 'arbiter', argumentHint: 'empty: open panel | update | off | help' })
@@ -139,6 +140,11 @@ test('startup registers the court command and verify reads the observed project'
   const result = await $.command.run({ command: 'arbiter', args: 'verify' })
   expect(result.text).toContain('Events: 1')
   expect(result.text).toContain('Corrupt: 0')
+  const status = await $.command.run({ command: 'arbiter', args: 'status' })
+  expect(status.text).toMatch(/^\*\*Mode\*\* · (Enforce|Observe|Off)/)
+  expect(status.text).toContain('| Events | 1 |')
+  expect(status.text).toContain('| Corrupt records | 0 |')
+  expect(status.text).toContain('| Findings waiting | 0 |')
   expect(w.warnings).toHaveLength(0)
 })
 

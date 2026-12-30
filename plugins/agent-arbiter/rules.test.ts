@@ -84,15 +84,17 @@ test('the Rules tab lists trusted folders and removing one makes the gate ask ag
  await ui.unmount()
 })
 
-test('a command answered to an editor keeps its line breaks in markdown, and a terminal gets plain text',async($,on)=>{
+test('status uses a table in editors and on Desktop, and plain text in a terminal',async($,on)=>{
   world(on)
   let surfaces:string[]=[]
   on('session.surfaces' as any,()=>({value:surfaces}))
   const editor=(await $.command.run({command:'arbiter',args:'help commands'})).text
   expect(editor).toContain('- `/arbiter rules`')
-  expect((await $.command.run({command:'arbiter',args:'status'})).text).toMatch(/ {2}\n/)
+  expect((await $.command.run({command:'arbiter',args:'status'})).text).toContain('| Metric | Count |\n| --- | ---: |')
   surfaces=['terminal']
-  expect((await $.command.run({command:'arbiter',args:'status'})).text).not.toMatch(/ {2}\n/)
+  expect((await $.command.run({command:'arbiter',args:'status'})).text).toMatch(/^Agent Arbiter · enforce\nEvents: /)
+  surfaces=['desktop','terminal']
+  expect((await $.command.run({command:'arbiter',args:'status'})).text).toContain('| Metric | Count |\n| --- | ---: |')
 })
 
 test('a wide terminal pane shows the key of each tab, and VS Code draws every tab',async($,on)=>{

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js';
-import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows,textWidth} from '../plugins/agent-arbiter/hooks/visuals.js';
+import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,footerIconSvg,wrappedRows,textWidth,COLORS} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand,waitingLines} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
 import {timelineRow,historyCheckRows} from '../plugins/agent-arbiter/hooks/history-view.js';
@@ -24,7 +24,8 @@ const table=(withSvg=true)=>{
   return {Box:make('Box'),Text:make('Text'),Button:make('Button'),...(withSvg?{Svg:make('Svg')}:{})};
 };
 const texts=node=>!node||typeof node!=='object'?[]:Array.isArray(node)?node.flatMap(texts):
-  [...(node.type==='Text'&&typeof node.children==='string'?[node.children]:[]),...texts(node.children)];
+  node.type==='Text'?(Array.isArray(node.children)?node.children:[node.children]).flatMap(child=>typeof child==='string'?[child]:texts(child)):
+  texts(node.children);
 const find=(node,type)=>!node||typeof node!=='object'?[]:Array.isArray(node)?node.flatMap(item=>find(item,type)):
   [...(node.type===type?[node]:[]),...find(node.children,type)];
 
@@ -70,10 +71,10 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   assert.equal(find(full,'Svg').length,2);
   const meter=find(full,'Svg')[1].props.source;
   assert.ok(meter.includes('3 chờ xử lý · 6/9 đã xử lý'),'the figure rides inside the pill');
-  assert.match(meter,/fill="url\(#track-tint\)"/,'a tinted track that deepens toward the end');
-  assert.match(meter,/<pattern id="particles"/,'square particles fill the done part');
+  assert.match(meter,/fill="url\(#track-tint-\w+\)"/,'a tinted track that deepens toward the end');
+  assert.match(meter,/<pattern id="particles-\w+"/,'square particles fill the done part');
   assert.doesNotMatch(meter,/#FFFFFF"/i,'no white flashes');
-  assert.match(meter,/prefers-reduced-motion: reduce\)\{\.stream\{animation:none\}/,'reduced motion stills the track');
+  assert.match(meter,/prefers-reduced-motion: reduce\)\{\.stream-\w+\{animation:none\}/,'reduced motion stills the track');
   assert.doesNotMatch(find(drawRow(table(),'desktop',rows[0],90),'Svg')[1].props.source,/@keyframes/,'a pill alone stands still');
   assert.deepEqual(texts(drawRow(table(),'desktop',rows[1],90,undefined,true)),[],'the small band has no figure');
   const jail=drawRow(table(),'desktop',rows[0],90);
@@ -109,16 +110,107 @@ test('the pill sits at the fill end, opens the track when nothing is done, and s
   assert.doesNotMatch(pillTrackSvg({label:'<b>',color:'#F7B74E"/><script>'}).source,/<script>|<b>/);
 });
 
-test('a completed pill track fills the square end to the edge in its progress color',()=>{
-  const options={color:'#39BFBB',max:3,width:240};
-  const partial=pillTrackSvg({...options,label:'2/3',value:2}).source;
-  assert.match(partial,/<path [^>]*fill="url\(#pill-blend\)"/);
-  for (const label of ['3/3','']) {
-    const done=pillTrackSvg({...options,label,value:3}).source;
-    assert.match(done,/<rect width="240" height="20" fill="url\(#pill-blend\)"\/>/);
-    assert.match(done,/<stop offset="1" stop-color="#39BFBB"\/><\/linearGradient><\/defs>/);
-    assert.doesNotMatch(done,/<path [^>]*fill="url\(#pill-blend\)"/);
+test('a completed track keeps its color and sinks into a solid end with a check, and its one light does not come back',()=>{
+  for(const [label,width,color,ink] of [['3/3',240,'#39BFBB','#0F766E'],['47/47',340,'#F7B74E','#B45309'],['',240,'#39BFBB','#0F766E'],['128/128',100,'#9A86FF','#5B3FD9']]){
+    const draw=extra=>pillTrackSvg({color,max:3,label,width,value:3,...extra}),{source:done,width:total}=draw();
+    const stops=[...done.match(/<linearGradient id="track-fill-[^>]*>(.*?)<\/linearGradient>/)[1].matchAll(new RegExp(`offset="([\\d.]+)" stop-color="${color}" stop-opacity="([\\d.]+)"`,'g'))].map(match=>[Number(match[1]),Number(match[2])]);
+    assert.equal(stops.length,6);assert.equal(stops.at(-1)[1],1);
+    assert.ok(stops.every(([at,opacity],index)=>!index||at>=stops[index-1][0]&&opacity>stops[index-1][1]),'the fill only grows: '+stops);
+    const solid=stops.at(-1)[0]*total,check=Number(/<path d="M([\d.]+) [\d.]+l2\.4 2\.4 4\.6-5" fill="none" stroke="#1B1B1B"/.exec(done)[1]);
+    assert.ok(solid<=check&&check+7<total,`the check at ${check} stands on the solid end, from ${solid}`);
+    assert.equal(Math.round(solid),Number(/<rect class="stream-\w+" width="([\d.]+)"/.exec(done)[1]),'no square lies under the count');
+    const text=/<text x="([\d.]+)"[^>]*fill="#1B1B1B"[^>]*>([^<]*)<\/text>/.exec(done);
+    assert.equal(text?.[2],label||undefined);
+    if(label){const half=textWidth(label)/2;assert.ok(Number(text[1])-half>check+7&&Number(text[1])+half<total-4,'the count is clear of the check and of the end');}
+    assert.match(done,new RegExp(`prefers-color-scheme:light\\)\\{\\.grains-\\w+\\{fill:${ink}\\}`));
+    assert.match(done,/animation:track-sweep-\w+ 2s [^;{}]* 1 forwards/);assert.doesNotMatch(done,/infinite|NaN|undefined/);
+    assert.match(done,/@media \(prefers-reduced-motion: no-preference\)\{\.track-sweep-/);
+    assert.doesNotMatch(draw({moving:false}).source,/@keyframes|track-sweep/);
   }
+});
+
+test('a daily allowance that is used up has no check: full there does not mean finished',()=>{
+  const art=row=>find(drawRow(table(),'desktop',row,90,undefined,false,()=>{},{trackColumns:60}),'Svg').at(-1).props.source;
+  const [judge]=bandRows({judgedToday:20}),mark=/l2\.4 2\.4 4\.6-5/;
+  assert.deepEqual([judge.key,judge.value,judge.max],['judge',20,20]);
+  assert.match(art({...judge,key:'agents'}),mark);
+  assert.doesNotMatch(art(judge),mark);
+  assert.match(art(judge),new RegExp(`stop-color="${COLORS.judge}" stop-opacity="1"[^]*>20\\/20</text>`));
+});
+
+test('graphics that share a document have no id in common unless they are the same picture',()=>{
+  const names=svg=>[...svg.source.matchAll(/ id="([^"]+)"|@keyframes ([\w-]+)|\.((?:stream|grains|track-sweep|strip-mark|strip-glints|arbiter-done-sweep)-\w+)\{/g)].map(match=>match[1] ?? match[2] ?? match[3]).filter(name=>!/^arbiter-(?:glint|strip-spinner|strip-cursor)$/.test(name));
+  const bar={label:'1/2',color:'#39BFBB',value:1,max:2,width:240},strip={state:'done',width:300,key:'strip:a'};
+  for(const [draw,one,others] of [[pillTrackSvg,bar,[{color:'#F7B74E'},{label:'1/3'},{value:0},{width:260},{left:20},{moving:false},{max:null}]],[pillTrackSvg,{...bar,label:'2/2',value:2},[{color:'#F7B74E'},{width:260},{left:20},{label:''}]],
+    [agentStripSvg,strip,[{key:'strip:b'},{width:320},{left:20}]],[agentStripSvg,{...strip,state:'running'},[{key:'strip:b'},{command:true},{width:320},{left:20}]]]){
+    const own=new Set(names(draw(one)));assert.ok(own.size);assert.deepEqual([...new Set(names(draw(one)))],[...own],'the same picture keeps its names');
+    for(const other of others)assert.deepEqual(names(draw({...one,...other})).filter(name=>own.has(name)),[],JSON.stringify(other));
+  }
+});
+
+test('identical meters mounted for different rows and sessions use distinct stable SVG IDs',()=>{
+  const row={...bandRows({judgedToday:16})[0],value:5,max:5};
+  const draw=(key,svgScope)=>find(drawRow(table(),'desktop',{...row,key},90,undefined,false,()=>{},
+    {trackColumns:60,svgScope}),'Svg').at(-1).props.source;
+  const ids=source=>[...source.matchAll(/ id="([^"]+)"/g)].map(match=>match[1]);
+  const first=draw('judge','desktop:one');
+  assert.ok(ids(first).length>0);
+  for(const other of [draw('agents','desktop:one'),draw('judge','desktop:two')]){
+    assert.deepEqual(ids(other).filter(id=>ids(first).includes(id)),[]);
+  }
+  assert.equal(first,draw('judge','desktop:one'));
+});
+
+test('on a light window a bar keeps its own color and only dots and marks get darker',()=>{
+  const light=source=>[...source.matchAll(/@media\(prefers-color-scheme:light\)\{((?:[^{}]*\{[^{}]*\})*)\}/g)].map(match=>match[1]).join(''),inks=new Set();
+  for(const [color,ink] of [['#39BFBB','#0F766E'],['#F7B74E','#B45309'],['#9A86FF','#5B3FD9'],['#F76E72','#B91C1C']]){
+    for(const value of [0,1,2]){
+      const {source}=pillTrackSvg({label:value+'/2',color,value,max:2});
+      if(value)assert.match(light(source),new RegExp('\\.grains-\\w+\\{fill:'+ink));
+      assert.equal(/<rect[^>]*rx="10" fill="([^"]+)"/.exec(source)?.[1] ?? color,color);assert.doesNotMatch(light(source).replaceAll(ink,''),/#(?!384152)\w+/,'no color of another kind');
+    }
+    assert.doesNotMatch(light(pillTrackSvg({label:'2 locked',color}).source).replace('#384152',''),/#\w/);
+  }
+  for(const variant of [{},{command:true},{state:'stopped'},{state:'unfinished'},{state:'detained'}]){
+    const {source}=agentStripSvg({key:'a',...variant}),dark=/\.strip-mark-\w+\{color:(#\w+)\}/.exec(source)[1],ink=/\.strip-mark-\w+\{color:(#\w+)\}/.exec(light(source))[1];
+    assert.notEqual(dark,ink);inks.add(ink);
+    // The mark takes its color from there: one of its own would win over it.
+    const mark=/<g class="strip-mark-\w+">(.*)<\/g><\/svg>$/.exec(source)[1];assert.match(mark,/currentColor/);assert.doesNotMatch(mark,/#\w{6}/);
+  }
+  assert.equal(inks.size,5);
+});
+
+test('running agents animate a loading ring and commands blink only their cursor',()=>{
+  const mark=options=>/<g class="strip-mark-\w+">(.*?)<\/g><\/svg>/.exec(agentStripSvg({key:'a',...options}).source)[1];
+  const marks=[{},{command:true},{state:'stopped'},{state:'unfinished'},{state:'detained'}].map(mark);
+  assert.equal(new Set(marks).size,marks.length);
+  const {source}=agentStripSvg({key:'a'});
+  assert.match(source,/@media \(prefers-reduced-motion: no-preference\)[\s\S]*\.arbiter-strip-spinner\{[^}]*animation:/);
+  const command=agentStripSvg({key:'b',command:true}).source;
+  assert.match(command,/<path d="[^"]+"[^>]*\/><path class="arbiter-strip-cursor"/);
+  assert.match(command,/\.arbiter-strip-cursor\{animation:/);
+  for(const options of [{state:'stopped'},{effects:false},{command:true,effects:false}])
+    assert.doesNotMatch(agentStripSvg({key:'a',...options}).source,/@keyframes|arbiter-strip-spinner|arbiter-strip-cursor/);
+  assert.match(agentStripSvg({key:'a',state:'detained'}).source,/stroke-opacity="\.28"/);
+  assert.match(mark({state:'unfinished'}),/<circle[^>]+\/><path d="M[^"]+v[^h"]+h[^\"]+"/,'the unfinished marker has a clock face and hands');
+});
+
+test('a track is marked by its parts when they are few, else by quarters',()=>{
+  const ticks=options=>[...pillTrackSvg({label:'',color:'#39BFBB',value:0,width:400,...options}).source.matchAll(/<rect x="(\d+)"[^>]*track-tick/g)].map(match=>Number(match[1]));
+  assert.deepEqual(ticks({max:5}),[80,160,240,320]);assert.deepEqual(ticks({max:2}),[200]);assert.equal(ticks({max:10}).length,9);
+  for(const max of [1,11,20,2.5])assert.deepEqual(ticks({max}),[100,200,300],String(max));
+  assert.deepEqual(ticks({max:10,width:120}),[30,60,90],'too narrow for ten');
+  assert.deepEqual(ticks({label:'3/5',value:3,max:5}),[],'no isolated tick in the empty tail');
+  const agents=pillTrackSvg({key:'agents',label:'3/5',value:3,max:5,width:400,color:'#39BFBB'}).source;
+  assert.match(agents,/<linearGradient id="track-tint-[^"]+">[^]*?<stop offset="1" stop-color="#39BFBB" stop-opacity="\.16"\/>/);
+});
+
+test('an uncertain background row is left aligned and stays still',()=>{
+  const row={key:'background:unknown',command:true,running:false,role:'main',pill:'Status unavailable',time:''};
+  const tree=drawRow(table(),'desktop',row,90);
+  const art=find(tree,'Svg').find(node=>node.props.key==='command-art:background:unknown');
+  assert.doesNotMatch(art.props.source,/@keyframes|strip-glints/);
+  assert.equal(find(tree,'Box').find(node=>node.props.position==='absolute').props.justifyContent,'flex-start');
 });
 
 test('the same progress bar keeps its SVG across redraws',t=>{
@@ -136,14 +228,14 @@ test('the particle tile scrolls at a constant speed and loops by one tile width'
   const options={label:'16/20',color:'#9A86FF',value:16,max:20,width:430};
   const {source}=pillTrackSvg(options);
   assert.doesNotMatch(source,/steps\(|step-end/,'the stream should advance by a fraction of a pixel each frame');
-  assert.match(source,/animation:stream [\d.]+s linear infinite/);
+  assert.match(source,/animation:stream-\w+ [\d.]+s linear infinite/);
   const tile=/<pattern[^>]+width="(\d+)"/.exec(source)?.[1];
   assert.ok(tile);
   assert.ok(source.includes(`translateX(-${tile}px)`),'the start and end of the loop show the same tile');
   assert.doesNotMatch(pillTrackSvg({...options,moving:false}).source,/@keyframes/);
 });
 
-test('running strips place glints at changing positions across their full width',()=>{
+test('running strips place glints at changing positions, most of them past the words',()=>{
   const options={width:580,left:26};
   const source=agentStripSvg({...options,key:'strip:a'}).source;
   const glints=[...source.matchAll(/@keyframes twinkle-[\w-]+\{([^}]+\}[^@<]*)/g)];
@@ -151,7 +243,9 @@ test('running strips place glints at changing positions across their full width'
   const positions=glint=>[...glint[1].matchAll(/translate\((\d+)px,(\d+)px\)/g)].map(match=>Number(match[1]));
   assert.ok(glints.every(glint=>new Set(positions(glint)).size>1),'each glint reappears somewhere else');
   const x=glints.flatMap(positions);
-  assert.ok(Math.min(...x)<58 && Math.max(...x)>574,'glints cover both ends, including behind the time');
+  assert.ok(Math.min(...x)<140 && Math.max(...x)>574,'glints reach the end, including behind the time');
+  assert.ok(x.filter(at=>at>26+290).length>x.length*.55,'more of them in the second half');
+  assert.match(source,/<mask id="strip-words-\w+" maskUnits="userSpaceOnUse"/,'fainter where the words are');
   assert.ok(x.every(at=>at>=26 && at<604),'glints stay inside the strip');
   assert.equal(source,agentStripSvg({...options,key:'strip:a'}).source,'a redraw keeps the current animation');
   const other=agentStripSvg({...options,key:'strip:b'}).source;
@@ -166,9 +260,9 @@ test('only completed agent strips get a color sweep when animations are enabled'
   const options={state:'done',width:580,left:26,key:'strip:complete'};
   const completed=agentStripSvg(options), still=agentStripSvg({...options,effects:false});
   assert.deepEqual([completed.width,completed.height],[still.width,still.height]);
-  assert.match(completed.source,/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^@]*animation:arbiter-done-sweep/);
-  assert.match(completed.source,/<g clip-path="url\(#arbiter-done-edge-[^"]+\)"[^>]*><rect[^>]+class="arbiter-done-sweep"[^>]+opacity="0"/);
-  assert.match(completed.source,/@keyframes arbiter-done-sweep[^<]*translateX\(400%\)/);
+  assert.match(completed.source,/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^@]*animation:arbiter-done-sweep-\w+ 1\.35s [^;{}]* 1 forwards/);
+  assert.match(completed.source,/<g clip-path="url\(#arbiter-done-edge-[^"]+\)"[^>]*><rect[^>]+class="arbiter-done-sweep-\w+"[^>]+opacity="0"/);
+  assert.match(completed.source,/@keyframes arbiter-done-sweep-\w+[^<]*translateX\(773px\)/,'past the far edge');assert.doesNotMatch(completed.source,/infinite/);
   assert.equal(completed.source,agentStripSvg(options).source,'unrelated redraws keep the same animation');
   assert.match(still.source,/arbiter-done-check/);
   for(const variant of [{effects:false},{state:'stopped'},{state:'running',command:true},{state:'detained'}]){
@@ -179,7 +273,7 @@ test('only completed agent strips get a color sweep when animations are enabled'
 test('agent strips show more glints across their width than background commands',()=>{
   const count=svg=>[...svg.source.matchAll(/<rect class="twinkle-/g)].length;
   const options={width:580};
-  assert.deepEqual([count(agentStripSvg(options)),count(agentStripSvg({...options,command:true}))],[29,18]);
+  assert.deepEqual([count(agentStripSvg(options)),count(agentStripSvg({...options,command:true}))],[22,14]);
 });
 
 test('decided counts only reviews still in their waiting window',()=>{
@@ -271,7 +365,7 @@ test('a review the person marked wrong leaves the band average and dots, and its
   assert.deepEqual(progressItems({recentReviews},'judge',now).map(item=>item.status),['100/100','score withdrawn']);
 });
 
-test('subagent strips put running agents first before counting what does not fit',()=>{
+test('Desktop subagent strips put locked agents first before counting what does not fit',()=>{
   setLanguage('en');
   const now=10*60000,agent=(id,extra)=>({agentId:id,name:'agent-'+id,model:'claude-sonnet-4',status:'done',detained:false,endedAt:null,startedAt:0,calls:3,durationMs:1000,...extra});
   const list=bandAgents({agents:[agent('old',{endedAt:now-5*60000}),agent('fresh',{endedAt:now-30000}),agent('run',{status:'running',startedAt:now-65000,durationMs:null}),agent('held',{detained:true})]},now);
@@ -279,11 +373,11 @@ test('subagent strips put running agents first before counting what does not fit
   const opened=[];
   const rows=agentStrips(table(),'desktop',list,640,2,item=>opened.push(item?.agentId ?? 'all'),now);
   const buttons=find(rows,'Button');
-  assert.deepEqual(buttons.map(button=>button.props.key),['strip:run','strip-more'],'what does not fit is counted');
-  assert.match(find(rows,'Svg')[0].props.alt,/agent-run/);
+  assert.deepEqual(buttons.map(button=>button.props.key),['strip:held','strip-more'],'the locked agent stays visible when space runs out');
+  assert.match(find(rows,'Svg')[0].props.alt,/agent-held/);
   buttons[1].props.onPress();assert.deepEqual(opened,['all']);
   const running=texts(agentStrips(table(),'desktop',list,640,4,()=>{},now));
-  assert.ok(running.includes('agent-run · sonnet-4 · 3 call(s)') && running.includes('1m 5s'),running.join('|'));
+  assert.ok(running.join('').includes('agent-run · sonnet-4 · 3 call(s)') && running.includes('1m 05s'),running.join('|'));
   assert.match(agentStripSvg({name:'a',state:'running'}).source,/prefers-reduced-motion: no-preference/);
   assert.ok(texts(agentStrips(table(false),'terminal',list,0,4,()=>{},now)).some(text=>text.trim()==='◉'));
 });
@@ -383,7 +477,7 @@ test('the agents bar counts this session’s finished agents and lists them with
   assert.deepEqual([row.value,row.max,row.live,row.waiting],[1,2,true,false]);
   assert.equal(bandRows({detained:0,pending:0,decided:0,detainedAt:0,agents:[{...agents[0],endedAt:now-10*60000}]},now).length,0,'long-finished agents leave the band');
   const words=texts(agentStrips(table(),'desktop',agents,640,4,()=>{},now));
-  assert.ok(words.includes('reviewer · haiku-4-5 · 4 call(s) · 92/100') && words.includes('1m 0s'),words.join('|'));
+  assert.ok(words.join('').includes('reviewer · haiku-4-5 · 4 call(s) · 92/100') && words.includes('1m 00s'),words.join('|'));
   const model=bandDetailModel({agents},'agents');
   assert.deepEqual([model.waiting.length,model.settled.length],[1,1]);
 });
@@ -415,7 +509,7 @@ test('the expanded band shows an approval only while it waits for a response',as
   assert.equal(decisionNote('approval').outcome,'unanswered','the tool call still shows its decision note');
 });
 
-test('desktop agent strips share the summary right edge and keep statistics outside it',async t=>{
+test('desktop activity strips align with the summary and share its statistics column',async t=>{
   const {$}=await world(t),ctx=await observationContext($);
   $.ui={...$.ui,resolve:()=>table(),invalidate(){}};
   const hooks=[];
@@ -427,11 +521,12 @@ test('desktop agent strips share the summary right edge and keep statistics outs
   await emit($,ctx,'b','turn.complete','finished',{reason:'answer',durationMs:5000});
   await refreshStatus($,ctx);
   selectBandProgress($,ctx,'agents');
+  startBackgroundCommand($,ctx,'band-check',{description:'npm run test:e2e',startedAt:Date.now()-60000});
 
   let previousWidth=0;
   for(const columns of [42,90,220]){
     const tree=await draw(columns);
-    const track=find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"'));
+    const track=find(tree,'Svg').find(node=>/id="track-(?:tint|edge)-/.test(node.props.source));
     const boxes=find(tree,'Box');
     const strip=boxes.find(node=>node.props.key==='agent-strips');
     const actions=boxes.find(node=>node.props.key==='actions');
@@ -441,26 +536,38 @@ test('desktop agent strips share the summary right edge and keep statistics outs
     const width=Number(/viewBox="0 0 (\d+)/.exec(graphic.props.source)[1]);
     assert.equal(graphic.props.width,width);
     assert.equal(width,track.props.width,'both graphics end at the same coordinate');
+    // Cells are 8.5px. A very wide window stops at the longest track.
+    const edge=(columns-actions.props.width)*8.5;
+    assert.ok(width<=edge+1,`${columns}: ${width} runs under the actions, which begin at ${edge}`);
+    if(columns<220)assert.ok(width>=edge-1,`${columns}: ${width} stops short of ${edge}`);
     assert.ok(width>previousWidth);
     assert.equal(strip.props.width,'100%');
     assert.equal(strip.props.paddingLeft,undefined,'both graphics start at the same coordinate');
     assert.equal(stats.props.width,actions.props.width);
+    assert.equal(actions.props.justifyContent,'flex-end');
+    assert.equal(actions.props.right,0,'the action column is pinned to the right of the row');
+    assert.equal(boxes.find(node=>node.props.key==='agents').props.justifyContent,'flex-start');
     assert.equal(boxes.find(node=>node.props.key==='label-agents').props.width,'Agents'.length+1,'alone, the bar starts right after its own title');
     const [, paintedWidth, inset]=/<rect y="2" width="(\d+)" height="20" x="(\d+)"/.exec(graphic.props.source);
     assert.equal(Number(paintedWidth)+Number(inset),width);
-    assert.equal(Number(inset),Math.round(3*8.5));
+    assert.equal(Number(inset),Math.round(3*8.5),'the strips keep their left indent');
+    assert.equal(strip.props.gap,'xs','neighboring strips have room to breathe');
+    assert.equal(find(stripTrack,'Box').find(node=>node.props.paddingLeft).props.paddingLeft,6,'the words stand clear of the mark');
     assert.match(texts(stripTrack).join(' '),/0 call\(s\)/);
     assert.doesNotMatch(texts(stats).join(' '),/call\(s\)/);
     assert.equal(boxes.find(node=>node.props.key==='strip-stats:b').props.width,stats.props.width);
-    assert.deepEqual(texts(boxes.find(node=>node.props.key==='strip-stats:b')),['0 call(s) · 5s']);
+    assert.deepEqual(texts(boxes.find(node=>node.props.key==='strip-stats:b')),['0 call(s) · 05s']);
     assert.doesNotMatch(texts(boxes.find(node=>node.props.key==='strip-track:b')).join(' '),/call\(s\)/);
+    const command=boxes.find(node=>node.props.key==='strip-track:background:band-check');
+    assert.match(texts(command).join(' '),/npm run test:e2e/);
+    assert.equal(find(command,'Svg')[0].props.width,graphic.props.width);
     assert.notEqual(tree.props.children[0],strip);
     previousWidth=width;
   }
   const narrowColumns=42;
   const widthAt=async()=>{
     const tree=await draw(narrowColumns);
-    const track=find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"'));
+    const track=find(tree,'Svg').find(node=>/id="track-(?:tint|edge)-/.test(node.props.source));
     const strip=find(tree,'Box').find(node=>node.props.key==='agent-strips');
     return [track?.props.width,find(strip,'Svg')[0]?.props.source];
   };
@@ -478,11 +585,15 @@ test('a strip too narrow for its counts puts them on a second line',()=>{
   const draw=(agents,width,room)=>agentStrips(table(),'desktop',agents,width,room,()=>{},now)[0];
   const box=(tree,key)=>find(tree,'Box').find(node=>node.props.key===key);
   const narrow=draw([agent('a')],255,4);
-  assert.deepEqual(texts(box(narrow,'strip-track:a')),['security-integrity-reviewer · opus-4-6']);
+  assert.equal(texts(box(narrow,'strip-track:a')).join(''),'security-integrity-reviewer · opus-4-6');
   assert.deepEqual(texts(box(narrow,'strip-figures:a')),['12 call(s) · 92/100 · 2 violation(s)']);
   const wide=draw([agent('a')],900,4);
   assert.equal(box(wide,'strip-figures:a'),undefined);
-  assert.deepEqual(texts(box(wide,'strip-track:a')),['security-integrity-reviewer · opus-4-6 · 12 call(s) · 92/100 · 2 violation(s)']);
+  const [task,metadata]=find(box(wide,'strip-track:a'),'Text');
+  assert.equal(task.children[0],'security-integrity-reviewer');
+  assert.equal(task.props.dimColor,undefined);
+  assert.equal(metadata.children,' · opus-4-6 · 12 call(s) · 92/100 · 2 violation(s)');
+  assert.equal(metadata.props.dimColor,true);
   // One free row: the only agent takes it, rather than a line saying there is one more.
   assert.deepEqual(find(draw([agent('a')],255,1),'Button').map(node=>node.props.key),['strip:a']);
   // However many agents share the rows, each strip shown keeps all of its counts, and
@@ -523,7 +634,7 @@ test('unrelated progress and approvals do not move the selected agent track or s
   const geometry=async()=>{
     const tree=await draw();
     const label=find(tree,'Box').find(node=>node.props.key==='label-agents');
-    const track=find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"'));
+    const track=find(tree,'Svg').find(node=>/id="track-(?:tint|edge)-/.test(node.props.source));
     const strip=find(tree,'Box').find(node=>node.props.key==='agent-strips');
     return [label.props.width,track.props.width,find(strip,'Svg')[0].props.source];
   };
@@ -576,7 +687,7 @@ test('the collapsed band puts waiting items, running agents and the unfinished c
   openList(await draw());
   assert.deepEqual(rowKeys(await draw(42)),['reviews','agents','judge','checklist']);
   const meterSizes=async columns=>find(await draw(columns),'Svg')
-    .filter(svg=>svg.props.source.includes('id="track-tint"')).map(({props})=>[props.width,props.height]);
+    .filter(svg=>/id="track-(?:tint|edge)-/.test(svg.props.source)).map(({props})=>[props.width,props.height]);
   const medium=await meterSizes(42);
   assert.equal(medium.length,4);
   assert.deepEqual(medium,Array(4).fill(medium[0]),'sibling meters keep the same dimensions with a narrow shared track');
@@ -606,7 +717,7 @@ test('pressing the Agent summary lists the agents without resizing it, and ↗ o
   const draw=()=>render('AbovePrompt')($,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
   // The room of the label, and the drawn track: beside the label, or from the row's left edge under it.
   const edges=(tree,left)=>[find(tree,'Box').find(node=>node.props.key==='label-agents').props.width,
-    find(tree,'Svg').find(node=>node.props.source.includes('id="track-tint"')).props.width-left];
+    find(tree,'Svg').find(node=>/id="track-(?:tint|edge)-/.test(node.props.source)).props.width-left];
   const before=edges(await draw(),0),labelEnd=18+Math.round((before[0]+2)*8.5);
   selectBandProgress($,ctx,'agents');
   const band=await draw();
@@ -638,7 +749,7 @@ test('the meter titles leave room for all four meters at 42 columns in both lang
   for(const language of ['en','vi']){
     setLanguage(language);
     const tree=await render($,{surface:'desktop',props:{bodyColumns:42,maxRows:8,hasSurvey:false}},()=>null);
-    assert.equal(find(tree,'Svg').filter(svg=>svg.props.source.includes('id="track-tint"')).length,4,language);
+    assert.equal(find(tree,'Svg').filter(svg=>/id="track-(?:tint|edge)-/.test(svg.props.source)).length,4,language);
   }
 });
 
@@ -663,11 +774,12 @@ const drawnBand=async(t,{full=false}={})=>{
   }
   await review('first');
   const band=(surface='desktop',maxRows=8,bodyColumns=90,$=w.$,props={})=>{svg=surface==='desktop';return hook('ui.render','AbovePrompt')($,{surface,props:{bodyColumns,maxRows,hasSurvey:false,...props}},()=>null);};
-  const footer=async($=w.$)=>find(await hook('ui.render','SessionMode')($,{surface:'desktop',props:{}},async()=>null),'Button')[0]?.props.label ?? '';
+  const footerTree=($=w.$)=>hook('ui.render','SessionMode')($,{surface:'desktop',props:{}},async()=>null);
+  const footer=async($=w.$)=>find(await footerTree($),'Button').filter(node=>node.props.key!=='arbiter-footer').map(node=>node.props.label);
   const menuTree=($=w.$)=>hook('ui.render','ContextMenu')($,{surface:'desktop',props:{}});
   const menu=async($=w.$)=>texts(await menuTree($)).join(' ');
   const toggle=key=>hook('ui.message','AbovePrompt')(w.$,{element:'band-toggle-'+key,data:'toggle'},()=>null);
-  return {...w,ctx,review,band,footer,menu,menuTree,toggle};
+  return {...w,ctx,review,band,footer,footerTree,menu,menuTree,toggle};
 };
 const BAND_KEYS=['jail','reviews','waits','agents','judge','checklist'];
 const bandKeys=tree=>(tree?.children ?? []).map(node=>node.props.key).filter(key=>BAND_KEYS.includes(key));
@@ -790,22 +902,61 @@ test('an expanded band without room for every row counts the rest and opens it',
   assert.equal(button(await b.band('desktop',8,30),'band-more-rows').props.label,'+3 mục nữa');
 });
 
-test('the footer and the right-click menu show one number, for the session they are drawn in',async t=>{
+test('the footer labels and the right-click count use the session they are drawn in',async t=>{
   const b=await drawnBand(t),settle=beginWait(b.$,b.ctx,null,'ask','question');
   await b.band();
-  assert.equal(await b.footer(),'2 waiting');
+  assert.deepEqual(await b.footer(),['2 waiting']);
   assert.match(await b.menu(),/^2 waiting$/);
   const elsewhere={...b.$,session:{...b.$.session,id:async()=>'other-session'}};
   const moved={...b.$,session:{...b.$.session,root:async()=>b.root+'/elsewhere'}};
   for(const other of [elsewhere,moved])assert.doesNotMatch(await b.menu(other),/waiting/,'never drawn there yet');
   await b.band('desktop',8,90,elsewhere);await refreshStatus(elsewhere,await observationContext(elsewhere));
   // The finding is the project's; the question belongs to the first session.
-  assert.equal(await b.footer(elsewhere),'1 waiting');
+  assert.deepEqual(await b.footer(elsewhere),['1 review']);
   assert.match(await b.menu(elsewhere),/^1 waiting$/);
   assert.match(await b.menu(),/^2 waiting$/,'another session drawn since does not change this one');
   await settle();
-  assert.equal(await b.footer(),'1 waiting');assert.match(await b.menu(),/^1 waiting$/);
+  assert.deepEqual(await b.footer(),['1 review']);assert.match(await b.menu(),/^1 waiting$/);
   assert.doesNotMatch(await b.menu({...b.$,session:{...b.$.session,id:async()=>{throw new Error('no session');}}}),/waiting/);
+});
+
+test('the Desktop footer separates permissions, reviews and locked agents with actionable text',async t=>{
+  const b=await drawnBand(t,{full:true});
+  const finish=beginWait(b.$,b.ctx,null,'approve','approval');
+  const opened=[];
+  b.$.ui.open=async pane=>{opened.push(pane.id);return {isPlaced:true};};
+  const tree=await b.footerTree();
+  const drawn=(tree,key)=>{const [icon]=find(button(tree,key).props.children,'Svg'),[text]=find(button(tree,key).props.children,'Text');
+    assert.ok(icon.props.source.includes(`stroke="${text.props.color}"`),'the icon has the color of its text');
+    return [icon.props.key,text.children,text.props.color];};
+  // The icon and the number stand for the words, which a screen reader still gets.
+  for(const [key,icon,label,shown,color] of [['arbiter-footer-jail','locked','1 locked','1',COLORS.jail],['arbiter-footer-waiting','waiting','2 waiting','2',COLORS.review]]){
+    assert.equal(button(tree,key).props.label,label);
+    assert.deepEqual(drawn(tree,key),['arbiter-footer-icon-'+icon,shown,color]);
+  }
+  assert.equal(tree.children[0].props.key,'arbiter-footer-mode');
+  assert.deepEqual(texts(tree.children[0]),['Observe']);
+  const [eye]=find(tree.children[0],'Svg');assert.equal(eye.props.key,'arbiter-footer-icon-observe');assert.equal(eye.props.alt,'Mode');
+  for(const key of ['arbiter-footer-jail','arbiter-footer-waiting']) await button(tree,key).props.onPress();
+  assert.deepEqual(opened,['arbiter-rules','arbiter-rules']);
+  await finish();
+  assert.equal(button(await b.footerTree(),'arbiter-footer-review').props.label,'1 review');
+  assert.equal(drawn(await b.footerTree(),'arbiter-footer-review')[1],'1','beside a lock there is room for the number alone');
+  await saveProjectSettings(b.$,b.ctx,{mode:'observe',autoReviews:true});
+  await refreshStatus(b.$,b.ctx);
+  const permit=beginWait(b.$,b.ctx,null,'permit','approval');
+  assert.equal(button(await b.footerTree(),'arbiter-footer-approval').props.label,'1 approval');
+  await permit();
+  const free=await drawnBand(t),ask=beginWait(free.$,free.ctx,null,'ask','approval');
+  assert.equal(drawn(await free.footerTree(),'arbiter-footer-waiting')[1],'2');
+  await ask();
+  assert.equal(drawn(await free.footerTree(),'arbiter-footer-review')[1],'1 review','alone, an item says what it is');
+});
+
+test('each mode has a footer icon of its own',()=>{
+  const icons=['enforce','observe','off','locked','waiting'].map(kind=>footerIconSvg(kind,'#39BFBB'));
+  assert.equal(new Set(icons).size,icons.length);
+  for(const icon of icons)assert.match(icon,/^<svg [^>]*stroke="#39BFBB"[^>]*><(?:path|rect) (?!.*undefined).*<\/svg>$/);
 });
 
 test('a hidden band returns for a question or approval that began later, not for one that waited or ended',async t=>{
@@ -864,9 +1015,9 @@ test('the band keeps a background Bash job visible until its own native completi
   // Without a list, the newest is named and the others are counted. The list names each, newest first.
   await launched('bg-second', { description: 'Watch the build' });
   now += 5000;
-  assert.deepEqual(await commands(), ['Watch the build 5s · +1']);
+  assert.deepEqual(await commands(), ['Watch the build 05s · +1']);
   find(await draw(), 'Button').find(node => node.props.key === 'band-list').props.onPress();
-  assert.deepEqual(await commands(), ['Watch the build 5s', 'Run the randomised sweeps on the final code 2m 46s']);
+  assert.deepEqual(await commands(), ['Watch the build 05s', 'Run the randomised sweeps on the final code 2m 46s']);
   assert.ok(!find(await draw(), 'Client').some(node => String(node.props.key).startsWith('band-toggle-background')), 'a command opens nothing');
   await hook('turn.complete')($, { turnId: 'lead', reason: 'answer', answer: 'The tests are running.' }, async () => null);
   await notified('bg-first', 'completed', 'peer');
@@ -887,27 +1038,27 @@ test('the band keeps a background Bash job visible until its own native completi
     now += 60000;
     return { result: { backgroundTaskId: 'bg-build' } };
   });
-  assert.deepEqual(await commands(), ['Watch logs of <pod> in `__x__` 1m 0s', 'Build the app 2m 0s']);
+  assert.deepEqual(await commands(), ['Watch logs of <pod> in `__x__` 1m 00s', 'Build the app 2m 00s']);
   // Read as markdown in an editor, the name keeps its signs.
-  assert.deepEqual((await waitingLines($, ctx)).map(line => line.text), ["`Watch logs of <pod> in '__x__'` · 1m 0s", '`Build the app` · 2m 0s']);
+  assert.deepEqual((await waitingLines($, ctx)).map(line => line.text), ["`Watch logs of <pod> in '__x__'` · 1m 00s", '`Build the app` · 2m 00s']);
   await notified('bg-logs', 'completed');
   await notified('bg-build', 'completed');
 
   // One moved to the background later has run since its call; one sent there, since it was let through.
   await launched('bg-moved', { run_in_background: undefined, description: 'Build' }, 120000);
-  assert.deepEqual(await commands(), ['Build 2m 0s']);
+  assert.deepEqual(await commands(), ['Build 2m 00s']);
   await notified('bg-moved', 'completed');
   await launched('bg-asked', { description: 'Deploy' }, 60000);
-  assert.deepEqual(await commands(), ['Deploy 0s']);
+  assert.deepEqual(await commands(), ['Deploy 00s']);
   await notified('bg-asked', 'completed');
 
   // No description: the programs it runs, never the line itself. A secret in a description is masked.
   await launched('bg-bare', { command: 'npm run watch -- --token abc123' });
-  assert.deepEqual(await commands(), ['npm 0s']);
+  assert.deepEqual(await commands(), ['npm 00s']);
   await notified('bg-bare', 'completed');
   await launched('bg-secret', { description: 'Call the API\nwith password=hunter2hunter2' });
   const [masked] = await commands();
-  assert.match(masked, /^Call the API with password=\[REDACTED\] 0s$/);
+  assert.match(masked, /^Call the API with password=\[REDACTED\] 00s$/);
   await notified('bg-secret', 'completed');
 
   // A name too long for the row gives way to the time, and to the buttons in a terminal.
@@ -917,7 +1068,7 @@ test('the band keeps a background Bash job visible until its own native completi
   surface = 'terminal';
   for (columns of [30, 60, 120]) {
     const [line] = await commands();
-    assert.match(line, /^◉ Check.*… 11m 0s/, String(columns));
+    assert.match(line, /^◉ Check.*… 11m 00s/, String(columns));
     assert.ok([...line].length <= columns - 2, `${columns}: ${line}`);
   }
   // Where the surface runs a clock, the time counts there, from the start of the command.

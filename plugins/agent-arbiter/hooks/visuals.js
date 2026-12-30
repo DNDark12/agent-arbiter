@@ -8,21 +8,35 @@ export const COLORS = Object.freeze({
   trust: '#53C891', quality: '#5C9BFF', clean: '#39BFBB',
 });
 
+// How a run stands, and a background command beside the agents. A colour and, on a strip, a mark of its own.
+export const RUN_COLORS = Object.freeze({ running: '#9A86FF', done: '#39BFBB', stopped: '#F7B74E', unfinished: '#8F9BB1', detained: '#F76E72', command: '#5DA8C4' });
+// The same colours as ink on a light window, where the ones above are too pale for dots and marks.
+const LIGHT_INK = Object.freeze({ '#9A86FF': '#5B3FD9', '#39BFBB': '#0F766E', '#F7B74E': '#B45309', '#8F9BB1': '#52525B', '#F76E72': '#B91C1C', '#5DA8C4': '#0369A1' });
+const lightInk = color => LIGHT_INK[color.toUpperCase()] ?? color;
+const onLight = rules => `@media(prefers-color-scheme:light){${rules}}`;
+// Use a stable instance key when mounting graphics together, even when their artwork matches.
+function scopedId(seed, key = '', scope = '') {
+  let value = 2166136261;
+  for (const char of seed) value = Math.imul(value ^ char.codePointAt(0), 16777619) >>> 0;
+  const identity = key || scope ? JSON.stringify([scope, key]).replace(/[^a-z0-9]/giu, char => `_${char.codePointAt(0).toString(16)}_`) : '';
+  return value.toString(36) + identity;
+}
+
 // Every element table may list Svg; only the remote surfaces draw it.
 export const svgOf = (h, surface) => surface !== 'terminal' && h.Svg ? h.Svg : null;
 
-// The footer's mark beside its count, drawn as tall as the text: a font draws ⚖
-// and ⛓ well below the height of the digits. kind: 'scales' or 'chain'.
+// The footer's marks, drawn as tall as the text beside them.
 export const FOOTER_ICON_PX = 14;
-export function footerIconSvg(kind, color) {
-  const body = kind === 'chain'
-    ? `<g fill="none" stroke="${color}" stroke-width="1.7"><rect x="0.9" y="5.2" width="8.4" height="5" rx="2.5" transform="rotate(-35 5.1 7.7)"/>` +
-      `<rect x="6.7" y="5.8" width="8.4" height="5" rx="2.5" transform="rotate(-35 10.9 8.3)"/></g>`
-    : `<g fill="${color}"><circle cx="8" cy="2" r="1.3"/><rect x="7.3" y="2.5" width="1.4" height="10.5"/><rect x="4" y="13" width="8" height="1.6" rx="0.6"/>` +
-      `<rect x="1.6" y="3.6" width="12.8" height="1.3" rx="0.6"/><path d="M0.6 9.2h5a2.5 2.5 0 0 1-5 0zM10.4 9.2h5a2.5 2.5 0 0 1-5 0z"/></g>` +
-      `<path d="M3.1 4.6L1 9.2M3.1 4.6L5.2 9.2M12.9 4.6L10.8 9.2M12.9 4.6L15 9.2" stroke="${color}" stroke-width="0.8" fill="none"/>`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${body}</svg>`;
-}
+const SHIELD = '<path d="M8 1.9l5 1.8v4c0 3.1-2.1 5.3-5 6.4-2.9-1.1-5-3.3-5-6.4v-4z"/>';
+const FOOTER_ICONS = {
+  locked: '<rect x="3.2" y="7" width="9.6" height="6.8" rx="1.8"/><path d="M5.3 7V5a2.7 2.7 0 0 1 5.4 0v2"/>',
+  waiting: '<path d="M2.2 9.2h3.3l1 1.8h3l1-1.8h3.3M2.2 9.2l1.9-5.4a1 1 0 0 1 .9-.6h6a1 1 0 0 1 .9.6l1.9 5.4v2.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2z"/>',
+  enforce: SHIELD + '<path d="M5.8 7.9l1.6 1.6 2.9-3.1"/>',
+  observe: '<path d="M1.6 8S4 3.7 8 3.7 14.4 8 14.4 8 12 12.3 8 12.3 1.6 8 1.6 8z"/><circle cx="8" cy="8" r="1.9"/>',
+  off: SHIELD + '<path d="M2.6 2.6l10.8 10.8"/>',
+};
+export const footerIconSvg = (kind, color) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="${color}" ` +
+  `stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${FOOTER_ICONS[kind]}</svg>`;
 
 const hasRange = bar => Number.isFinite(bar.value) && Number.isFinite(bar.max) && bar.max > 0;
 export const fraction = bar => hasRange(bar) ? Math.min(1, Math.max(0, bar.value / bar.max)) : 0;
@@ -72,18 +86,15 @@ export const pillWidth = label => Math.round(textWidth(label) + 22);
 
 const hash = n => { const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
 
-function highlight(fill) {
+function highlight(fill, share = .28) {
   if (!/^#[0-9a-f]{6}$/i.test(fill)) return fill;
   const channels = fill.slice(1).match(/../g).map(value => {
     const channel = Number.parseInt(value, 16);
-    return Math.round(channel + (255 - channel) * .28);
+    return Math.round(channel + (255 - channel) * share);
   });
   return `rgb(${channels.join(',')})`;
 }
 
-const streamStyle = `<style>.stream{animation:stream 7.62s linear infinite}` +
-  `@keyframes stream{from{transform:translateX(0)}to{transform:translateX(-${STREAM_DISTANCE}px)}}` +
-  '@media (prefers-reduced-motion: reduce){.stream{animation:none}}</style>';
 const particleTile = (() => {
   const grains = [[], [], []];
   for (let column = 0; column < STREAM_COLUMNS; column++) {
@@ -101,54 +112,108 @@ const particleTile = (() => {
   return grains.map((group, index) => `<path opacity="${[.32, .57, .78][index]}" d="${group.join('')}"/>`).join('');
 })();
 
-function pixelStream(fill, start, end, moving) {
-  if (end < DOT + 2) return '';
-  const shoulder = start / end;
-  const stops = [[0,0],[.21*shoulder,.23],[.43*shoulder,.48],[.67*shoulder,.72],[shoulder,1],[1,start < end ? 0 : 1]];
+// The whole track once it is full: the same squares, closer together.
+const denseTile = (() => {
+  const grains = [[], [], []];
+  for (let column = 0; column < STREAM_COLUMNS; column++) for (let y = 0; y + DOT <= PILL_HEIGHT; y += PITCH) {
+    const roll = hash(column * 73 + y * 131 + 17);
+    if (roll <= .7) grains[roll < .32 ? 0 : roll < .52 ? 1 : 2].push(`M${column*PITCH} ${y}h${DOT}v${DOT}h-${DOT}z`);
+  }
+  return grains.map((group, index) => `<path opacity="${[.36, .68, 1][index]}" d="${group.join('')}"/>`).join('');
+})();
+
+// Squares up to end, shown as far as the stops of the fade let them.
+function pixelField(id, tile, fill, ink, end, stops, moving) {
   const fade = stops.map(([at, opacity]) => `<stop offset="${at}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
-  const definitions = `<defs><linearGradient id="particle-fade">${fade}</linearGradient>` +
-    `<mask id="particle-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="${end}" height="${PILL_HEIGHT}">` +
-    `<rect width="${end}" height="${PILL_HEIGHT}" fill="url(#particle-fade)"/></mask>` +
-    `<pattern id="particles" width="${STREAM_DISTANCE}" height="${PILL_HEIGHT}" patternUnits="userSpaceOnUse" fill="${highlight(fill)}">${particleTile}</pattern></defs>`;
-  return definitions + (moving ? streamStyle : '') +
-    `<g mask="url(#particle-mask)"><rect class="stream" width="${end + (moving ? STREAM_DISTANCE : 0)}" height="${PILL_HEIGHT}" fill="url(#particles)"/></g>`;
+  return `<defs><linearGradient id="particle-fade-${id}">${fade}</linearGradient>` +
+    `<mask id="particle-mask-${id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${end}" height="${PILL_HEIGHT}">` +
+    `<rect width="${end}" height="${PILL_HEIGHT}" fill="url(#particle-fade-${id})"/></mask>` +
+    `<pattern id="particles-${id}" class="grains-${id}" width="${STREAM_DISTANCE}" height="${PILL_HEIGHT}" patternUnits="userSpaceOnUse" fill="${fill}">${tile}</pattern></defs>` +
+    `<style>${onLight(`.grains-${id}{fill:${ink}}`)}` + (moving ? `.stream-${id}{animation:stream-${id} 6.8s linear infinite}` +
+      `@keyframes stream-${id}{from{transform:translateX(0)}to{transform:translateX(-${STREAM_DISTANCE}px)}}` +
+      `@media (prefers-reduced-motion: reduce){.stream-${id}{animation:none}}` : '') + '</style>' +
+    `<g mask="url(#particle-mask-${id})"><rect class="stream-${id}" width="${end + (moving ? STREAM_DISTANCE : 0)}" height="${PILL_HEIGHT}" fill="url(#particles-${id})"/></g>`;
 }
 
-export function pillTrackSvg({ label, color, value = 0, max = null, width = 240, left = 0, moving = true }) {
+function pixelStream(id, fill, start, end, moving) {
+  if (end < DOT + 2) return '';
+  const shoulder = start / end;
+  return pixelField(id, particleTile, highlight(fill), lightInk(fill), end,
+    [[0,0],[.21*shoulder,.23],[.43*shoulder,.48],[.67*shoulder,.72],[shoulder,1],[1,start < end ? 0 : 1]], moving);
+}
+
+// A light that passes once and does not come back: what is done asks for no more attention.
+const ONE_PASS = '1.35s cubic-bezier(.22,.61,.36,1) 1 forwards';
+
+const ON_FILL = '#1B1B1B';
+const countText = (label, x) => `<text x="${x}" y="${PILL_HEIGHT / 2 + 4}" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11.5" font-weight="650" fill="${ON_FILL}" style="font-variant-numeric: tabular-nums">${escapeText(label)}</text>`;
+
+// All done, in the track's own colour: the squares brighten to the right and sink into a solid end
+// that holds a check and the count.
+const CHECK_ROOM = 14, RAMP = 96;
+// check: false where a full track means used up, not finished.
+function completeTrack(id, fill, track, label, moving, check) {
+  const mid = PILL_HEIGHT / 2, room = check && label ? CHECK_ROOM : 0;
+  const left = track - (label ? pillWidth(label) + room : PILL_HEIGHT), solid = left + 4, ramp = Math.max(0, solid - RAMP);
+  const mark = left + (label ? 14 : mid), band = Math.max(36, Math.round(track * .22));
+  const along = share => ((ramp + (solid - ramp) * share) / track).toFixed(4);
+  const shade = (name, stops) => `<linearGradient id="${name}-${id}">${stops.map(([at, opacity]) => `<stop offset="${at}" stop-color="${fill}" stop-opacity="${opacity}"/>`).join('')}</linearGradient>`;
+  return `<defs><clipPath id="track-edge-${id}"><rect width="${track}" height="${PILL_HEIGHT}" rx="${mid}"/></clipPath>` +
+    shade('track-fill', [[0,.04],[along(0),.14],[along(.35),.28],[along(.65),.6],[along(.86),.9],[along(1),1]]) +
+    shade('track-rim', [[0,.06],[along(0),.3],[along(.6),.6],[along(1),1]]) +
+    `<linearGradient id="track-light-${id}"><stop stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".14"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>` +
+    `<g clip-path="url(#track-edge-${id})"><rect width="${track}" height="${PILL_HEIGHT}" fill="url(#track-fill-${id})"/>` +
+    pixelField(id, denseTile, highlight(fill, .36), lightInk(fill), solid, [[0,.12],[(ramp / solid * .5).toFixed(4),.4],[(ramp / solid).toFixed(4),.72],[((ramp + (solid - ramp) * .6) / solid).toFixed(4),1],[1,0]], false) +
+    (moving ? `<style>@media (prefers-reduced-motion: no-preference){.track-sweep-${id}{opacity:1;animation:track-sweep-${id} 2s ease-in-out 1 forwards}` +
+      `@keyframes track-sweep-${id}{from{transform:translateX(0)}to{transform:translateX(${track + band}px)}}}</style>` +
+      `<rect class="track-sweep-${id}" x="${-band}" width="${band}" height="${PILL_HEIGHT}" fill="url(#track-light-${id})" opacity="0"/>` : '') +
+    `</g><rect x=".5" y=".5" width="${track - 1}" height="${PILL_HEIGHT - 1}" rx="${mid - .5}" fill="none" stroke="url(#track-rim-${id})"/>` +
+    (check ? `<path d="M${mark - 3.5} ${mid + .2}l2.4 2.4 4.6-5" fill="none" stroke="${ON_FILL}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>` : '') +
+    (label ? countText(label, left + room + (track - left - room) / 2) : '');
+}
+
+// A mark for each part of a small total, else for each quarter.
+const MAX_PARTS = 10, MIN_PART = 16;
+const trackParts = (max, track) => Number.isInteger(max) && max >= 2 && max <= MAX_PARTS && track / max >= MIN_PART ? max : 4;
+
+export function pillTrackSvg({ label, color, value = 0, max = null, width = 240, left = 0, moving = true, check = true, key = '', scope = '' }) {
   const fill = paint(color), pill = label ? pillWidth(label) : 0, mid = PILL_HEIGHT / 2;
-  const pillShape = `<rect width="${pill}" height="${PILL_HEIGHT}" rx="${mid}" fill="${fill}"/>`;
-  const pillText = x => `<text x="${x + pill / 2}" y="${mid + 4}" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" font-size="11.5" font-weight="650" fill="#1B1B1B" style="font-variant-numeric: tabular-nums">${escapeText(label)}</text>`;
+  const id = scopedId([label, fill, value, max, Math.round(width), left, moving, check].join('|'), key, scope);
+  const pillShape = x => `<rect${x ? ` x="${x}"` : ''} width="${pill}" height="${PILL_HEIGHT}" rx="${mid}" fill="${fill}"/>`;
+  const pillText = x => countText(label, x + pill / 2);
   const svg = (w, body) => {
     const width = left + w;
     const artwork = left ? `<g transform="translate(${left} 0)">${body}</g>` : body;
     return { width, height: PILL_HEIGHT, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${PILL_HEIGHT}" viewBox="0 0 ${width} ${PILL_HEIGHT}"><style>:root{color-scheme:light dark}.track-tick{fill:#CED7E5}@media(prefers-color-scheme:light){.track-tick{fill:#384152}}</style>${artwork}</svg>` };
   };
-  if (!Number.isFinite(max) || max <= 0) return svg(pill, pillShape + pillText(0));
+  if (!Number.isFinite(max) || max <= 0) return svg(pill, pillShape(0) + pillText(0));
   const track = Math.max(pill + 24, Math.round(width));
   const free = track - pill, share = fraction({ value, max });
-  const complete = share === 1;
+  if (share === 1) return svg(track, completeTrack(id, fill, track, label, moving, check));
   // One decided item moves the pill even on a short track.
   const margin = Math.min(10, free / 2);
-  const start = complete ? free : share > 0 ? Math.min(free - margin, Math.max(margin, Math.round(share * free))) : 0;
+  const start = share > 0 ? Math.min(free - margin, Math.max(margin, Math.round(share * free))) : 0;
   const end = start + pill;
+  const tailOpacity = key === 'agents' ? '.16' : '.22';
   const parts = [
-    `<defs><linearGradient id="track-tint"><stop offset="0" stop-color="${fill}" stop-opacity="0"/><stop offset=".14" stop-color="${fill}" stop-opacity=".01"/><stop offset="1" stop-color="${fill}" stop-opacity=".22"/></linearGradient></defs>`,
-    `<rect width="${track}" height="${PILL_HEIGHT}" fill="url(#track-tint)"/>`,
+    `<defs><linearGradient id="track-tint-${id}"><stop offset="0" stop-color="${fill}" stop-opacity="0"/><stop offset=".14" stop-color="${fill}" stop-opacity=".01"/><stop offset="1" stop-color="${fill}" stop-opacity="${tailOpacity}"/></linearGradient></defs>`,
+    `<rect width="${track}" height="${PILL_HEIGHT}" fill="url(#track-tint-${id})"/>`,
   ];
   if (start > 0) {
     // The dots fade into a solid colour before reaching the first digit.
-    const shoulder = complete && !pill ? end - mid : start + Math.min(mid, pill / 4);
-    if (pill || complete) parts.push(
-      `<defs><linearGradient id="pill-blend" gradientUnits="userSpaceOnUse" x1="${Math.max(0,start-24)}" x2="${shoulder}"><stop stop-color="${fill}" stop-opacity="0"/><stop offset=".62" stop-color="${fill}" stop-opacity=".31"/><stop offset="1" stop-color="${fill}"/></linearGradient></defs>`,
-      complete ? `<rect width="${track}" height="${PILL_HEIGHT}" fill="url(#pill-blend)"/>`
-        : `<path d="M0 0H${end-mid}a${mid} ${mid} 0 0 1 0 ${PILL_HEIGHT}H0Z" fill="url(#pill-blend)"/>`);
-    parts.push(pixelStream(fill, Math.min(start, shoulder), shoulder, moving && start > 12));
+    const shoulder = start + Math.min(mid, pill / 4);
+    if (pill) parts.push(
+      `<defs><linearGradient id="pill-blend-${id}" gradientUnits="userSpaceOnUse" x1="${Math.max(0,start-24)}" x2="${shoulder}"><stop stop-color="${fill}" stop-opacity="0"/><stop offset=".62" stop-color="${fill}" stop-opacity=".31"/><stop offset="1" stop-color="${fill}"/></linearGradient></defs>`,
+      `<path d="M0 0H${end-mid}a${mid} ${mid} 0 0 1 0 ${PILL_HEIGHT}H0Z" fill="url(#pill-blend-${id})"/>`);
+    parts.push(pixelStream(id, fill, Math.min(start, shoulder), shoulder, moving && start > 12));
   }
-  for (let i = 1; i < 4; i++) {
-    const x = Math.round((i * track) / 4);
-    if (x > end + 6 && x < track - 6) parts.push(`<rect x="${x}" y="6" width="1.5" height="8" rx="0.75" class="track-tick" opacity="0.55"/>`);
+  const count = trackParts(max, track), ticks = [];
+  for (let i = 1; i < count; i++) {
+    const x = Math.round((i * track) / count);
+    if (x > end + 6 && x < track - 6) ticks.push(`<rect x="${x}" y="6" width="1.5" height="8" rx="0.75" class="track-tick" opacity="0.55"/>`);
   }
-  if (pill) parts.push(start===0 ? pillShape + pillText(start) : pillText(start));
+  if (ticks.length > 1 || count === 2 || !share) parts.push(...ticks);
+  if (pill) parts.push(start===0 ? pillShape(0) + pillText(start) : pillText(start));
   return svg(track, parts.join(''));
 }
 
@@ -186,8 +251,6 @@ export function levelRow(h, surface, metric, columns, tail) {
   ] });
 }
 
-// The timeline's colours by how a run ended.
-export const RUN_COLORS = Object.freeze({ running: '#9A86FF', done: '#39BFBB', stopped: '#F7B74E', unfinished: '#8F9BB1', detained: '#F76E72' });
 const LANE = 10, GUTTER_HEIGHT = 22, SHOWN_LANES = 4;
 
 // The left edge of one timeline row: the main thread as a line at the left, and
@@ -228,31 +291,29 @@ export function agentTreeGutterSvg({ parents = [], nextSibling = false, hasChild
 }
 
 // One subagent as a thin strip under the band's bar: tinted by how its run
-// stands, with glints while running and a sweep once done. Its words are native text over the picture,
+// stands, with a mark for each state, glints while running and one sweep once done. Its words are native text over the picture,
 // so the picture, and its animation, stays the same until the run's state changes.
 export const STRIP_HEIGHT = 20;
 export const MIN_STRIP_WIDTH = 80;
 // Room around a strip inside its picture, so strips stand apart from each other.
 const STRIP_PAD = 2;
-function stripGlints(key, left, width, color, command) {
+function stripGlints(id, key, left, width, color, command) {
   // Seed each row once by identity so redraws keep the same animation. A glint
   // moves to its next position while invisible and fades in only after it arrives.
   let seed = 0;
   for (const char of key) seed = (Math.imul(seed, 31) + char.codePointAt(0)) >>> 0;
-  const scope = `${seed.toString(36)}-${left}-${width}`;
-  const clip = `strip-edge-${scope}`;
-  const styles = [], dots = [], slots = 10;
-  const spacing = command ? 32 : 20;
-  const count = Math.min(command ? 20 : 32, Math.max(5, Math.round(width / spacing)));
+  const styles = [], dots = [], slots = 8;
+  const count = Math.min(command ? 14 : 22, Math.max(4, Math.round(width / (command ? 36 : 26))));
   for (let index = 0; index < count; index++) {
-    const name = `twinkle-${scope}-${index}`, offset = seed + index * 5171;
-    const pulse = 1700 + Math.floor(hash(offset + 5) * 600);
+    const name = `twinkle-${id}-${index}`, offset = seed + index * 5171;
+    const pulse = 1900 + Math.floor(hash(offset + 5) * 700);
     const duration = pulse * slots;
     const delay = -Math.floor(hash(offset + 19) * duration);
     const frames = [];
     for (let slot = 0; slot < slots; slot++) {
       const sample = offset + slot * 101;
-      const x = left + Math.floor(hash(sample + 37) * (width - DOT));
+      // More of them toward the end, away from the words.
+      const x = left + Math.floor((.12 + .87 * hash(sample + 37) ** .72) * (width - DOT));
       const y = STRIP_PAD + 2 + Math.floor(hash(sample + 59) * (STRIP_HEIGHT - DOT - 3));
       frames.push(`${slot * 100 / slots}%{transform:translate(${x}px,${y}px)}`);
     }
@@ -260,43 +321,61 @@ function stripGlints(key, left, width, color, command) {
       `arbiter-glint ${pulse}ms ease-in-out ${delay % pulse}ms infinite}@keyframes ${name}{${frames.join('')}}`);
     dots.push(`<rect class="${name}" width="${DOT}" height="${DOT}" opacity="0"/>`);
   }
-  return `<defs><clipPath id="${clip}"><rect x="${left}" y="${STRIP_PAD}" width="${width}" height="${STRIP_HEIGHT}" rx="${STRIP_HEIGHT / 2}"/></clipPath></defs>` +
-    `<style>@media (prefers-reduced-motion: no-preference){${styles.join('')}` +
-    '@keyframes arbiter-glint{0%,85%,100%{opacity:0}42%{opacity:.65}}' +
-    '.arbiter-strip-dot{animation:arbiter-strip-dot 1.6s ease-in-out infinite}@keyframes arbiter-strip-dot{50%{opacity:.9}}}</style>' +
-    `<g clip-path="url(#${clip})" fill="${highlight(color)}">${dots.join('')}</g>`;
+  const box = `x="${left}" y="${STRIP_PAD}" width="${width}" height="${STRIP_HEIGHT}"`;
+  // The words stand over the first part, about 160 px of them: glints are fainter there.
+  const words = Math.min(.55, Math.max(.25, 160 / width)).toFixed(2);
+  return `<defs><clipPath id="strip-edge-${id}"><rect ${box} rx="${STRIP_HEIGHT / 2}"/></clipPath>` +
+    `<linearGradient id="strip-fade-${id}"><stop stop-color="#fff" stop-opacity=".22"/><stop offset="${words}" stop-color="#fff" stop-opacity=".42"/><stop offset="1" stop-color="#fff"/></linearGradient>` +
+    `<mask id="strip-words-${id}" maskUnits="userSpaceOnUse" ${box}><rect ${box} fill="url(#strip-fade-${id})"/></mask></defs>` +
+    `<style>${onLight(`.strip-glints-${id}{fill:${lightInk(color)}}`)}@media (prefers-reduced-motion: no-preference){${styles.join('')}` +
+    '@keyframes arbiter-glint{0%,86%,100%{opacity:0}42%{opacity:.65}}}</style>' +
+    `<g clip-path="url(#strip-edge-${id})" mask="url(#strip-words-${id})"><g class="strip-glints-${id}" fill="${highlight(color)}"${command ? ' opacity=".65"' : ''}>${dots.join('')}</g></g>`;
 }
 
-function doneSweep(left, width, radius) {
-  const edge = `arbiter-done-edge-${left}-${width}`;
-  const band = width / 3;
-  // Move from just outside the left edge to just outside the right, then rest.
-  return `<defs><clipPath id="${edge}"><rect x="${left + 1}" y="${STRIP_PAD + 1}" width="${width - 2}" height="${STRIP_HEIGHT - 2}" rx="${radius - 1}"/></clipPath>` +
-    '<linearGradient id="arbiter-done-light"><stop stop-color="#70BCEB" stop-opacity="0"/>' +
+function doneSweep(id, left, width, radius) {
+  const band = Math.round(width / 3);
+  // From just outside the left edge to just outside the right, once.
+  return `<defs><clipPath id="arbiter-done-edge-${id}"><rect x="${left + 1}" y="${STRIP_PAD + 1}" width="${width - 2}" height="${STRIP_HEIGHT - 2}" rx="${radius - 1}"/></clipPath>` +
+    `<linearGradient id="arbiter-done-light-${id}"><stop stop-color="#70BCEB" stop-opacity="0"/>` +
     '<stop offset=".31" stop-color="#81BBFF" stop-opacity=".20"/><stop offset=".54" stop-color="#B5F5E0" stop-opacity=".29"/>' +
     '<stop offset=".78" stop-color="#88E9BF" stop-opacity=".16"/><stop offset="1" stop-color="#88E9BF" stop-opacity="0"/></linearGradient></defs>' +
-    '<style>@media(prefers-reduced-motion:no-preference){.arbiter-done-sweep{opacity:1;transform-box:fill-box;animation:arbiter-done-sweep 4.8s linear infinite}' +
-    '@keyframes arbiter-done-sweep{0%{transform:translateX(0)}52%,100%{transform:translateX(400%)}}}</style>' +
-    `<g clip-path="url(#${edge})"><rect class="arbiter-done-sweep" x="${left - band}" y="${STRIP_PAD}" width="${band}" height="${STRIP_HEIGHT}" fill="url(#arbiter-done-light)" opacity="0"/></g>`;
+    `<style>@media(prefers-reduced-motion:no-preference){.arbiter-done-sweep-${id}{opacity:1;animation:arbiter-done-sweep-${id} ${ONE_PASS}}` +
+    `@keyframes arbiter-done-sweep-${id}{from{transform:translateX(0)}to{transform:translateX(${width + band}px)}}}</style>` +
+    `<g clip-path="url(#arbiter-done-edge-${id})"><rect class="arbiter-done-sweep-${id}" x="${left - band}" y="${STRIP_PAD}" width="${band}" height="${STRIP_HEIGHT}" fill="url(#arbiter-done-light-${id})" opacity="0"/></g>`;
 }
 
-export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true, key = '', command = false }) {
-  const color = paint(RUN_COLORS[state] ?? RUN_COLORS.done), w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
+// The state without its colour: a prompt, a lock, a square, a clock or a dot.
+function stripMark(state, command, x, y, moving) {
+  const line = 'fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"';
+  if (state === 'detained') return `<rect x="${x - 3.2}" y="${y - .6}" width="6.4" height="4.6" rx="1" fill="currentColor"/><path d="M${x - 1.9} ${y - .6}v-1.4a1.9 1.9 0 0 1 3.8 0v1.4" ${line} stroke-width="1.3"/>`;
+  if (state === 'stopped') return `<rect x="${x - 2.8}" y="${y - 2.8}" width="5.6" height="5.6" rx="1.2" fill="currentColor"/>`;
+  if (state === 'unfinished') return `<circle cx="${x}" cy="${y}" r="3.6" ${line} stroke-width="1.15"/>` +
+    `<path d="M${x} ${y - 1.7}v1.9h1.5" ${line} stroke-width="1.15"/>`;
+  if (command) return `<path d="M${x - 3.4} ${y - 2.6}l2.6 2.6-2.6 2.6" ${line} stroke-width="1.4"/>` +
+    `<path${moving ? ' class="arbiter-strip-cursor"' : ''} d="M${x + .6} ${y + 2.6}h3" ${line} stroke-width="1.4"/>`;
+  return `<circle${moving ? ' class="arbiter-strip-still"' : ''} cx="${x}" cy="${y}" r="3" fill="currentColor"/>` +
+    (moving ? `<circle class="arbiter-strip-spinner" cx="${x}" cy="${y}" r="3.4" pathLength="100" ${line} stroke-width="1.5" stroke-dasharray="68 32" display="none"/>` : '');
+}
+
+export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true, key = '', command = false, scope = '' }) {
+  const color = RUN_COLORS[command && state === 'running' ? 'command' : state] ?? RUN_COLORS.done, w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
   const height = STRIP_HEIGHT + STRIP_PAD * 2, mid = height / 2, moving = effects && state === 'running';
-  const total = left + w, marker = left + r + 2;
+  const total = left + w, marker = left + r + 2, edge = state === 'detained' ? .5 : 0, id = scopedId([state, command, w, left, effects].join('|'), key, scope);
   if (state === 'done') {
     return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">` +
-      '<defs><linearGradient id="arbiter-done-fill"><stop stop-color="#69C6A5" stop-opacity=".20"/>' +
-      '<stop offset=".55" stop-color="#61ABA8" stop-opacity=".14"/><stop offset="1" stop-color="#8A9BD5" stop-opacity=".10"/></linearGradient></defs>' +
-      '<style>@media(prefers-color-scheme:light){.arbiter-done-check{stroke:#287C64}}</style>' +
-      `<rect x="${left + .5}" y="${STRIP_PAD + .5}" width="${w - 1}" height="${STRIP_HEIGHT - 1}" rx="${r - .5}" fill="url(#arbiter-done-fill)" stroke="#70BBA7" stroke-opacity=".30"/>` +
-      (effects ? doneSweep(left, w, r) : '') +
+      `<style>${onLight(`.arbiter-done-check{stroke:${lightInk(color)}}`)}</style>` +
+      `<rect x="${left + .5}" y="${STRIP_PAD + .5}" width="${w - 1}" height="${STRIP_HEIGHT - 1}" rx="${r - .5}" fill="#45B899" fill-opacity=".12" stroke="#70BBA7" stroke-opacity=".22"/>` +
+      (effects ? doneSweep(id, left, w, r) : '') +
       `<path class="arbiter-done-check" d="M${marker - 3.5} ${mid}l2.3 2.3 4.8-5" fill="none" stroke="#8BE0C0" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` };
   }
+  const markMotion = !moving ? '' : command
+    ? '.arbiter-strip-cursor{animation:arbiter-strip-cursor 1.2s ease-in-out infinite}@keyframes arbiter-strip-cursor{50%{opacity:.25}}'
+    : '.arbiter-strip-still{display:none}.arbiter-strip-spinner{display:inline;transform-box:fill-box;transform-origin:center;animation:arbiter-strip-spinner 1s linear infinite}@keyframes arbiter-strip-spinner{to{transform:rotate(360deg)}}';
   return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">` +
-    `<rect y="${STRIP_PAD}" width="${w}" height="${STRIP_HEIGHT}" x="${left}" rx="${r}" fill="${color}" fill-opacity=".15"/>` +
-    (moving ? stripGlints(key, left, w, color, command) : '') +
-    `<circle cx="${marker}" cy="${mid}" r="3" fill="${color}"${moving ? ' class="arbiter-strip-dot"' : ''}/></svg>` };
+    `<style>.strip-mark-${id}{color:${color}}${onLight(`.strip-mark-${id}{color:${lightInk(color)}}`)}${markMotion ? `@media (prefers-reduced-motion: no-preference){${markMotion}}` : ''}</style>` +
+    `<rect y="${STRIP_PAD + edge}" width="${w - 2 * edge}" height="${STRIP_HEIGHT - 2 * edge}" x="${left + edge}" rx="${r - edge}" fill="${color}" fill-opacity=".15"${edge ? ` stroke="${color}" stroke-opacity=".28"` : ''}/>` +
+    (moving ? stripGlints(id, key, left, w, color, command) : '') +
+    `<g class="strip-mark-${id}">${stripMark(state, command, marker, mid, moving)}</g></svg>` };
 }
 
 // A time that counts by itself where the surface can run one, else null.

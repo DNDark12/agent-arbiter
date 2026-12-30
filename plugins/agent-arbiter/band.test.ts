@@ -35,12 +35,13 @@ test('a new detention shows in the band once, flashes, and Open goes to it witho
   await settle(() => toasts.length > 0)
   expect(toasts.at(-1)).toContain('1 agent(s) locked')
 
-  // On the desktop the mark is drawn as tall as the text beside it; the terminal keeps the character.
+  // Desktop's compact footer shows a colored icon and count alongside the current mode.
   const footer = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
-  const [mark] = await footer.findAll({ type: 'Svg' })
-  expect(mark?.props).toMatchObject({ alt: '⛓', width: 14, height: 14 })
-  expect(String(mark?.props.source)).toContain('#F76E72')
-  expect((await footer.find({ type: 'Text', text: '1' }))?.text).toBe('1')
+  expect((await footer.find({ key: 'arbiter-footer-jail' }))?.props.label).toBe('1 locked')
+  expect((await footer.find({ type: 'Text', text: '1' }))?.props.color).toBe('#F76E72')
+  const icons = await footer.findAll({ type: 'Svg' })
+  expect(icons.map(icon => icon.props.alt)).toEqual(['Mode', '1 locked'])
+  expect(String(icons[1]?.props.source)).toContain('#F76E72')
   await footer.unmount()
   const terminalFooter = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
   expect((await terminalFooter.find({ type: 'Text', text: '⛓ 1' }))?.text).toBe('⛓ 1')
