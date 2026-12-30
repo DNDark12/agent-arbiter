@@ -312,8 +312,8 @@ function stripGlints(id, key, left, width, color, command) {
     const frames = [];
     for (let slot = 0; slot < slots; slot++) {
       const sample = offset + slot * 101;
-      // More of them toward the end, away from the words.
-      const x = left + Math.floor((.12 + .87 * hash(sample + 37) ** .72) * (width - DOT));
+      // Anywhere along the strip, under the words too.
+      const x = left + Math.floor(hash(sample + 37) * (width - DOT));
       const y = STRIP_PAD + 2 + Math.floor(hash(sample + 59) * (STRIP_HEIGHT - DOT - 3));
       frames.push(`${slot * 100 / slots}%{transform:translate(${x}px,${y}px)}`);
     }
@@ -322,14 +322,10 @@ function stripGlints(id, key, left, width, color, command) {
     dots.push(`<rect class="${name}" width="${DOT}" height="${DOT}" opacity="0"/>`);
   }
   const box = `x="${left}" y="${STRIP_PAD}" width="${width}" height="${STRIP_HEIGHT}"`;
-  // The words stand over the first part, about 160 px of them: glints are fainter there.
-  const words = Math.min(.55, Math.max(.25, 160 / width)).toFixed(2);
-  return `<defs><clipPath id="strip-edge-${id}"><rect ${box} rx="${STRIP_HEIGHT / 2}"/></clipPath>` +
-    `<linearGradient id="strip-fade-${id}"><stop stop-color="#fff" stop-opacity=".22"/><stop offset="${words}" stop-color="#fff" stop-opacity=".42"/><stop offset="1" stop-color="#fff"/></linearGradient>` +
-    `<mask id="strip-words-${id}" maskUnits="userSpaceOnUse" ${box}><rect ${box} fill="url(#strip-fade-${id})"/></mask></defs>` +
+  return `<defs><clipPath id="strip-edge-${id}"><rect ${box} rx="${STRIP_HEIGHT / 2}"/></clipPath></defs>` +
     `<style>${onLight(`.strip-glints-${id}{fill:${lightInk(color)}}`)}@media (prefers-reduced-motion: no-preference){${styles.join('')}` +
     '@keyframes arbiter-glint{0%,86%,100%{opacity:0}42%{opacity:.65}}}</style>' +
-    `<g clip-path="url(#strip-edge-${id})" mask="url(#strip-words-${id})"><g class="strip-glints-${id}" fill="${highlight(color)}"${command ? ' opacity=".65"' : ''}>${dots.join('')}</g></g>`;
+    `<g clip-path="url(#strip-edge-${id})"><g class="strip-glints-${id}" fill="${highlight(color)}"${command ? ' opacity=".65"' : ''}>${dots.join('')}</g></g>`;
 }
 
 function doneSweep(id, left, width, radius) {

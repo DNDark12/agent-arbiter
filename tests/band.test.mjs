@@ -235,7 +235,7 @@ test('the particle tile scrolls at a constant speed and loops by one tile width'
   assert.doesNotMatch(pillTrackSvg({...options,moving:false}).source,/@keyframes/);
 });
 
-test('running strips place glints at changing positions, most of them past the words',()=>{
+test('running strips place glints at changing positions all along the strip',()=>{
   const options={width:580,left:26};
   const source=agentStripSvg({...options,key:'strip:a'}).source;
   const glints=[...source.matchAll(/@keyframes twinkle-[\w-]+\{([^}]+\}[^@<]*)/g)];
@@ -244,8 +244,6 @@ test('running strips place glints at changing positions, most of them past the w
   assert.ok(glints.every(glint=>new Set(positions(glint)).size>1),'each glint reappears somewhere else');
   const x=glints.flatMap(positions);
   assert.ok(Math.min(...x)<140 && Math.max(...x)>574,'glints reach the end, including behind the time');
-  assert.ok(x.filter(at=>at>26+290).length>x.length*.55,'more of them in the second half');
-  assert.match(source,/<mask id="strip-words-\w+" maskUnits="userSpaceOnUse"/,'fainter where the words are');
   assert.ok(x.every(at=>at>=26 && at<604),'glints stay inside the strip');
   assert.equal(source,agentStripSvg({...options,key:'strip:a'}).source,'a redraw keeps the current animation');
   const other=agentStripSvg({...options,key:'strip:b'}).source;
@@ -254,6 +252,24 @@ test('running strips place glints at changing positions, most of them past the w
     'each row keeps its own motion when SVGs share a document');
   assert.doesNotMatch(agentStripSvg({...options,effects:false}).source,/@keyframes/);
   assert.doesNotMatch(agentStripSvg({...options,state:'done'}).source,/twinkle-/);
+});
+
+test('glints fall evenly along a strip, at every moment and as bright under the words',()=>{
+  const strip=(key,options)=>agentStripSvg({state:'running',key,...options}).source,rows=Array.from({length:60},(_,index)=>'row-'+index);
+  for(const options of [{width:436,command:true},{width:604},{width:200,left:22}]){
+    const {width,left=0}=options,shares=place=>{
+      const fifths=[0,0,0,0,0];for(const x of place)fifths[Math.floor((x-left)/width*5)]++;
+      return fifths.map(count=>count/place.length);
+    };
+    const tracks=rows.flatMap(key=>[...strip(key,options).matchAll(/ (\d+)ms steps\(1,end\) -(\d+)ms infinite.*?@keyframes twinkle-[\w-]+\{((?:[^{}]*\{[^{}]*\})*)\}/g)]
+      .map(match=>({duration:Number(match[1]),delay:Number(match[2]),x:[...match[3].matchAll(/translate\((\d+)px/g)].map(at=>Number(at[1]))})));
+    assert.ok(tracks.length>=rows.length*4);
+    for(const time of [0,3000,9000]){
+      const seen=shares(tracks.map(({duration,delay,x})=>x[Math.floor((time+delay)%duration/duration*x.length)]));
+      assert.ok(seen.every(share=>share>.12&&share<.28),`${width} px after ${time} ms: ${seen}`);
+    }
+    assert.doesNotMatch(strip('row-0',options),/<mask/,'no part of the strip is dimmed');
+  }
 });
 
 test('only completed agent strips get a color sweep when animations are enabled',()=>{
