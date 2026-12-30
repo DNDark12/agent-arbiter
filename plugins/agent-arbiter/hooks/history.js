@@ -66,17 +66,26 @@ export function chainedChecks(command) {
 const MAX_RUNS = 8, MAX_OUTPUT = 200000, MAX_LINE = 300;
 const ITEMS = String.raw`(\d+ [a-z]+(?:, \d+ [a-z]+)*)`;
 const PYTEST = new RegExp(`^(?:=+ )?${ITEMS} in \\d[\\d.]*s\\b`);
+// A test file that did not load, a snapshot, a crash: no test that was counted failed, yet the run did.
+const RUN_FAILED = /^(?:(?:Test Suites:|Test Files|Snapshots:)\s.*\b[1-9]\d* failed\b|Errors\s+[1-9]\d* errors?$|error: (?:test failed|\d+ targets? failed)\b|(?:npm (?:ERR!|error) )?(?:Test failed\b|Lifecycle script `test\S*` failed))/;
+const TROUBLE = /^(?:FAIL(?:ED)?\b|--- FAIL|error:|npm (?:ERR!|error)\b|ELIFECYCLE)|threshold.* not met|does not meet|didn't exit successfully|exit(?:ed)?(?: with)? (?:code|status):? [1-9]|Segmentation fault|\btruncated\b.*\]/;
 const counted = (text, word) => Number(new RegExp(`\\b(\\d+) ${word}\\b`).exec(text)?.[1] ?? 0);
 const labelled = (text, word) => Number(new RegExp(`\\b${word}: (\\d+)`).exec(text)?.[1] ?? 0);
-export function testCounts(reply) {
+export const testCounts = reply => readOutput(reply).runs;
+// failed: it also printed that the run failed as a whole. doubt: something is wrong or missing in what is shown.
+function readOutput(reply) {
   const result = reply?.result;
   const output = typeof result === 'string' ? result : typeof result?.stdout === 'string' ? `${result.stdout}\n${result.stderr ?? ''}` : reply?.text;
-  if (typeof output !== 'string') return [];
+  if (typeof output !== 'string') return { runs: [], failed: false, doubt: false };
   const runs = [];
+  let failed = false, doubt = output.length > MAX_OUTPUT, files = false;
   for (const raw of output.slice(-MAX_OUTPUT).split('\n')) {
     if (raw.length > MAX_LINE) continue;
     const line = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
     let match;
+    if (RUN_FAILED.test(line)) failed = true;
+    if (TROUBLE.test(line)) doubt = true;
+    if (/^(?:Test Suites:|Test Files)\s/.test(line)) files = true;
     // node --test and Bun print one number a line, the passed ones first.
     if ((match = /^(?:[ℹ#] (pass|fail|cancelled) (\d+)|(\d+) (pass|fail))$/.exec(line))) {
       const kind = match[1] ?? match[4], number = Number(match[2] ?? match[3]), last = runs.at(-1);
@@ -87,6 +96,8 @@ export function testCounts(reply) {
     // Pest, Jest and Vitest; pytest; Cargo.
     } else if ((match = /^Tests:?\s+(\d+ (?:passed|failed|skipped|todo|risky|warnings?|incomplete|deprecated)\b.*)$/.exec(line) ?? PYTEST.exec(line) ??
         /^test result: (?:ok|FAILED)\. (\d+ passed; \d+ failed;)/.exec(line))) {
+      // Jest and Vitest name the files that did not load on a line of their own.
+      if (/ total$| \(\d+\)$/.test(line)) { if (!files) doubt = true; files = false; }
       if (/\d (?:passed|failed|errors?)\b/.test(match[1])) runs.push([counted(match[1], 'passed'), counted(match[1], 'failed') + counted(match[1], 'errors?')]);
     } else if ((match = /^OK \((\d+) tests?, \d+ assertions?\)/.exec(line))) runs.push([Number(match[1]), 0]);
     else if ((match = /^Tests: (\d+), Assertions: \d+/.exec(line))) {
@@ -94,7 +105,12 @@ export function testCounts(reply) {
       runs.push([Math.max(0, Number(match[1]) - failed - labelled(line, 'Skipped') - labelled(line, 'Incomplete')), failed]);
     }
   }
-  return runs.slice(-MAX_RUNS);
+  // Of too many, the first are added up: a failure among them still counts.
+  if (runs.length > MAX_RUNS) {
+    const first = runs.splice(0, runs.length - MAX_RUNS + 1), sum = at => first.reduce((total, run) => total + (run[at] ?? 0), 0);
+    runs.unshift([first.every(run => run[0] === null) ? null : sum(0), sum(1) || (first.some(run => run[1] === null) ? null : 0)]);
+  }
+  return { runs, failed, doubt };
 }
 
 // The pairs in words, or '' when they are not such pairs, as in a damaged record.
@@ -128,9 +144,10 @@ function checkPart(part) {
   return check && { ...check, label: (sail ? 'sail ' : container ? 'Docker · ' : '') + check.label };
 }
 
+const PARTS = /&&|\|\||[;|\n]/;
 function findCheck(command) {
   if (typeof command !== 'string') return null;
-  for (const part of command.split(/&&|\|\||[;|\n]/)) {
+  for (const part of command.split(PARTS)) {
     if (part.length > MAX_PART) continue;
     const check = checkPart(part);
     if (check) return check;
@@ -151,10 +168,10 @@ export async function verificationCheck(command, scope) {
 
 export function verificationResult(check, reply) {
   const result = reply?.result;
-  if (!check.key) return { outcome: 'unknown', reason: 'compound' };
   if (result?.interrupted) return { outcome: 'unknown', reason: 'interrupted' };
   if (result?.timedOutAfterMs) return { outcome: 'unknown', reason: 'timedOut' };
   if (result?.backgroundTaskId) return { outcome: 'unknown', reason: 'background' };
+  if (!check.key) return { outcome: 'unknown', reason: 'compound' };
   if (!result) return { outcome: 'unknown', reason: 'unreported' };
   if (Number.isInteger(result.exitCode)) {
     if (result.exitCode !== 0) return { outcome: 'failed', exitCode: result.exitCode };
@@ -169,22 +186,51 @@ export function verificationResult(check, reply) {
     ? { outcome: 'passed' } : { outcome: 'unknown', reason: 'unreported' };
 }
 
+// What the history shows of the checks in a longer command, whose exit code belongs to all of it: a line joined by
+// && that succeeded ran each of its parts, and otherwise the numbers the test runner printed tell. runs: those numbers.
+export function combinedResults(check, command, reply) {
+  const parts = command.split(PARTS).map(text => ({ text: text.trim(), check: text.length <= MAX_PART ? checkPart(text) : null }));
+  const found = parts.filter(part => part.check), tests = found.filter(part => part.check.kind === 'test');
+  const others = new Map(found.filter(part => part.check.kind !== 'test').map(part => [part.check.label, part.check]));
+  // Which of several test commands printed a number cannot be told, so they are one entry.
+  const all = [...(tests.length ? [{ kind: 'test', label: [...new Set(tests.map(part => part.check.label))].slice(0, 4).join(', ') }] : []), ...others.values()].slice(0, 6);
+  const whole = verificationResult({ key: true }, reply).outcome, chained = whole === 'passed' ? chainedChecks(command) : [];
+  return (all.length ? all : [check]).map(({ kind, label }) => ({ kind, label, key: null, ...(chained.includes(kind) ? { outcome: 'passed', reason: 'chained' } :
+    kind === 'test' ? printedResult(command, reply, whole, tests.length === 1 && !parts.some(part => !part.check && !QUIET.test(part.text) && RUNNER.test(part.text))) :
+      { outcome: 'unknown', reason: 'compound' }) }));
+}
+// Another program that may run tests as well, and those that only pass on what others print.
+const RUNNER = /(?:^|[\s/:._-])(?:tests?|specs?|e2e|jest|vitest|mocha|ava|jasmine|karma|cypress|playwright|tox|nox|rspec|ctest|coverage|verify)(?=$|[\s:._-])/;
+const QUIET = /^(?:cd|echo|printf|export|set|sleep|true|ls|wc|tail|head|e?grep|rg|sed|awk|tee|cat|sort|uniq|cut|tr|rm|mkdir|cp|mv|git)(?:\s|$)/;
+// alone: nothing else in the command may have printed these numbers.
+function printedResult(command, reply, whole, alone) {
+  const { runs, failed, doubt } = readOutput(reply), sum = at => runs.reduce((total, run) => total + (run[at] ?? 0), 0);
+  if (!runs.length) return failed ? { outcome: 'failed', reason: 'summary' } : { outcome: 'unknown', reason: 'compound' };
+  // The exit code is that of the tests when they came last and did run.
+  const last = whole === 'failed' && alone && checkPart(joined(andChain(command)?.at(-1) ?? []))?.kind === 'test';
+  if (sum(1) || failed || last) return { outcome: 'failed', reason: 'printed', runs };
+  // A number that was not shown may be a failure nobody sees.
+  return { outcome: whole === 'passed' && alone && !doubt && sum(0) && runs.every(run => run[1] !== null) ? 'passed' : 'unknown', reason: 'printed', runs };
+}
+
 export const verificationOutcome = (check, reply) => verificationResult(check, reply).outcome;
 
 export function verificationHistory(events) {
   const checks = new Map();
   for (const event of events) {
     if (event.kind !== 'progress.check' || !event.data) continue;
-    const { kind, key, outcome, label, reason, exitCode } = event.data;
+    const { kind, key, outcome, label, reason, exitCode, runs } = event.data;
     if (!CHECKS.some(([name]) => name === kind) || !['passed', 'failed', 'unknown'].includes(outcome)) continue;
     // Old events recorded only the check kind. Summarize those observations
     // without implying they were retries of the same command.
     const legacy = !key && !label && !reason && outcome === 'unknown';
     const id = key ? JSON.stringify([event.agentId ?? null, key]) :
-      legacy ? JSON.stringify(['legacy', event.agentId ?? null, kind]) : event.id;
-    const earlier = checks.get(id), at = event.occurredAt;
+      legacy ? JSON.stringify(['legacy', event.agentId ?? null, kind]) :
+      // Runs that tell nothing are one row with their number, not a page of them.
+      outcome === 'unknown' && !countsText(runs) ? JSON.stringify(['untold', event.agentId ?? null, kind, label ?? null, reason ?? null]) : event.id;
+    const earlier = checks.get(id), at = event.occurredAt, untold = !key && !legacy && id !== event.id;
     checks.set(id, { id: earlier?.id ?? event.id, kind, key, outcome, label: label ?? earlier?.label,
-      reason, exitCode, at, agentId: event.agentId ?? null, legacy, attempts: (earlier?.attempts ?? 0) + 1,
+      reason, exitCode, ...(countsText(runs) && { runs }), at, agentId: event.agentId ?? null, legacy, untold, attempts: (earlier?.attempts ?? 0) + 1,
       previousOutcome: earlier?.outcome ?? null, previousAt: earlier?.at ?? null,
       lastKnownOutcome: earlier?.outcome !== 'unknown' ? earlier?.outcome : earlier.lastKnownOutcome,
       lastKnownAt: earlier?.outcome !== 'unknown' ? earlier?.at : earlier.lastKnownAt,
@@ -346,6 +392,8 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
     }
   }
   const { periods, periodOf } = mainPeriods(byAgent.get(null) ?? [], currentModel);
+  // A process records its start: what it had not seen working was left behind by the one before.
+  const restarted = list.findLast(event => event.kind === 'session.start')?.occurredAt ?? 0;
   const working=new Set(runningAgents);
   for(const agentId of working){
     const parent=spawns.get(agentId)?.first.agentId;
@@ -373,7 +421,7 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
       ?? agentReviews.findLast(item => !item.plaintiff && (!end?.data.turnId || !item.turnId)) ?? null;
     const startedAt = request?.occurredAt ?? first.occurredAt, lastSeen = Math.max(own.at(-1)?.occurredAt ?? 0, latest.occurredAt);
     const status = end ? (end.data.isAborted || (end.data.reason && end.data.reason !== 'answer') ? 'stopped' : 'done')
-      : working.has(agentId) || now - lastSeen < STALE_MS ? 'running' : 'unfinished';
+      : working.has(agentId) || lastSeen >= restarted && now - lastSeen < STALE_MS ? 'running' : 'unfinished';
     return {
       agentId, parentAgentId: request && request.agentId !== first.agentId ? undefined : first.agentId,
       period: periodOf.get(request ?? first) ?? null,
@@ -393,11 +441,14 @@ export function sessionTimeline(events, projectId, sessionId, { discipline = nul
         item.findings.filter(finding => ['open', 'confirmed'].includes(finding.state)).map(finding => ({ ref: finding.ref, state: finding.state, severity: finding.severity, claim: finding.claim }))),
     };
   });
-  const active = activityOf(list);
+  const active = activityOf(list), pruned = list[0].occurredAt < now - RETENTION_DAYS * 86400_000;
+  let metrics = includeProgress ? sessionMetrics(list) : null;
+  // Times measured over what was kept would pass for those of the whole session.
+  if (metrics && pruned) metrics = { ...metrics, elapsedMs: metrics.elapsedMs || null, waitMs: metrics.waitMs || null, partial: true };
   return {
     sessionId, startedAt: active[0].occurredAt, endedAt: active.at(-1).occurredAt,
-    periods, agents,
-    ...(includeProgress ? { metrics: sessionMetrics(list), checks: verificationHistory(list) } : {}),
+    periods, agents, pruned,
+    ...(includeProgress ? { metrics, checks: verificationHistory(list) } : {}),
   };
 }
 
@@ -440,7 +491,7 @@ export function agentTreeRows(agents, periods = []) {
 }
 
 // The project's sessions, newest first, with how many agents each sent.
-export function recentSessions(events, projectId, limit = 20) {
+export function recentSessions(events, projectId, limit = 20, now = Date.now()) {
   const sessions = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.projectId !== projectId || typeof event.sessionId !== 'string') continue;
@@ -453,8 +504,10 @@ export function recentSessions(events, projectId, limit = 20) {
     if (event.kind === 'tool.request') entry.calls += 1;
     sessions.set(event.sessionId, entry);
   }
+  // pruned: routine records of this age may be gone, so the calls are only those still kept.
   return [...sessions.values()].sort((left, right) => right.endedAt - left.endedAt).slice(0, limit)
-    .map(({ agentIds, settled: _, ...session }) => ({ ...session, agents: agentIds.size }));
+    .map(({ agentIds, settled: _, ...session }) => ({ ...session, agents: agentIds.size,
+      pruned: session.startedAt < now - RETENTION_DAYS * 86400_000 }));
 }
 
 const SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;

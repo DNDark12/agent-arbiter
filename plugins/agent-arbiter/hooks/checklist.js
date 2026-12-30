@@ -10,7 +10,9 @@ const LIMIT = 40;
 const STATES = ['pending', 'in_progress', 'completed', 'skipped', 'failed'];
 const queues = new Map();
 export const CHECKLIST_TOOL = 'mcp__agent-arbiter__session_progress';
-export const NATIVE_TASKS = new Set(['TaskCreate', 'TaskUpdate', 'TaskList', 'TodoWrite']);
+// The desktop app keeps the list under Claude's message with tools of its own.
+const APP_PLAN = 'mcp__ccd_turn__update_plan', APP_DONE = 'mcp__ccd_turn__wrap_up';
+export const NATIVE_TASKS = new Set(['TaskCreate', 'TaskUpdate', 'TaskList', 'TodoWrite', APP_PLAN, APP_DONE]);
 
 function label(value) {
   if (typeof value !== 'string' || value.length > 512) throw new Error('Use short, plain task labels.');
@@ -48,7 +50,34 @@ export function reportedOperation(input) {
   return { type: 'patch', source: 'report', task: taskOf(input.task, 'report') };
 }
 
-export async function nativeOperation(input, reply) {
+// A whole list as it is given: a task keeps its ID as long as its words stay the same.
+async function listedTasks(list) {
+  const ids = new Map(), tasks = [];
+  for (const { content, status } of list.slice(0, LIMIT)) {
+    // The app took this list as it is, so a task whose words cannot be used still keeps its place.
+    const subject = label(typeof content === 'string' ? content.slice(0, 512) : '') || '…', key = (await digest(subject)).slice(0, 32);
+    const position = (ids.get(key) ?? 0) + 1;
+    ids.set(key, position);
+    tasks.push({ id: key + '-' + position, label: subject, status: STATES.includes(status) ? status : 'pending' });
+  }
+  return replaceTasks(tasks, 'native', list.length > LIMIT);
+}
+// The app's tools move on in the list they were given: which task that is only the list so far tells.
+function movedOn(input, state) {
+  if (state?.source !== 'native' || !state.tasks.length) return null;
+  const done = new Set(Array.isArray(input.done) ? input.done : []), finished = input.tool === APP_DONE;
+  let tasks = state.tasks.map((task, index) => finished && !['failed', 'skipped'].includes(task.status) || done.has(index + 1) ||
+    (input.advance === true || Number.isInteger(input.start)) && task.status === 'in_progress' && input.start !== index + 1 ? { ...task, status: 'completed' } : task);
+  const next = Number.isInteger(input.start) ? input.start - 1 : input.advance === true ? tasks.findIndex(task => task.status === 'pending') : -1;
+  tasks = tasks.map((task, index) => index === next ? { ...task, status: 'in_progress' } : task);
+  return { type: 'replace', source: 'native', tasks: tasks.map(({ id, label, stage, status }) => ({ id, label, ...(stage !== undefined && { stage }), status })), ...(state.truncated && { truncated: true }) };
+}
+
+export async function nativeOperation(input, reply, state = null) {
+  if ([APP_PLAN, APP_DONE].includes(input.tool)) {
+    if (!reply || reply.deny !== undefined || reply.isError) return null;
+    return input.tool === APP_PLAN && Array.isArray(input.items) ? listedTasks(input.items) : movedOn(input, state);
+  }
   const result = reply?.result;
   if (reply?.deny !== undefined || reply?.isError || !result) return null;
   if (input.tool === 'TaskCreate' && result.task) {
@@ -63,16 +92,7 @@ export async function nativeOperation(input, reply) {
   if (input.tool === 'TaskList' && Array.isArray(result.tasks)) {
     return replaceTasks(result.tasks.slice(0, LIMIT).map(task => ({ id: task.id, label: task.subject, status: task.status })), 'native', result.tasks.length > LIMIT);
   }
-  if (input.tool === 'TodoWrite' && Array.isArray(result.newTodos)) {
-    const ids = new Map(), todos = [];
-    for (const todo of result.newTodos.slice(0, LIMIT)) {
-      const subject = label(todo.content), key = (await digest(subject)).slice(0, 32);
-      const position = (ids.get(key) ?? 0) + 1;
-      ids.set(key, position);
-      todos.push({ id: key + '-' + position, label: subject, status: todo.status });
-    }
-    return replaceTasks(todos, 'native', result.newTodos.length > LIMIT);
-  }
+  if (input.tool === 'TodoWrite' && Array.isArray(result.newTodos)) return listedTasks(result.newTodos);
   return null;
 }
 
@@ -134,13 +154,16 @@ export function checklistSummary(state) {
     endedAt: !state?.truncated && completed && completed === tasks.length ? Math.max(...tasks.map(task => task.endedAt ?? 0)) : null };
 }
 
-export function saveChecklist($, ctx, id, operation) {
+// operation: or what makes one of the list as it is by then; null leaves the list alone.
+export function saveChecklist($, ctx, id, wanted) {
   const scope = canonical([ctx.archiveRoot, ctx.projectId, ctx.sessionId]);
   const previous = queues.get(scope);
   const next = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
     const { events } = await readProjectShared($, ctx), state = checklistOf(events, ctx.sessionId);
     const operationId = await digest(id);
     if (events.some(event => event.kind === 'progress.tasks' && event.sessionId === ctx.sessionId && event.data.operationId === operationId)) return state;
+    const operation = typeof wanted === 'function' ? await wanted(state) : wanted;
+    if (!operation) return state;
     if (operation.type === 'patch' && operation.source === 'report' && !operation.task.label &&
         !state.tasks.some(task => task.id === operation.task.id)) throw new Error('Unknown task ID.');
     const updated = apply(state, operation, Date.now());

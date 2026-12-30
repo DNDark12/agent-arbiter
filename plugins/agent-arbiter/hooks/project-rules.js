@@ -110,7 +110,8 @@ function validate(input) {
     if (!ACTIONS.includes(rule.action) || !EFFECTS.includes(rule.effect)) throw new Error('Invalid user rule action or effect');
     if (typeof rule.target !== 'string' || !rule.target.trim() || rule.target.length > (rule.action === 'file.write' && rule.target.endsWith('/**') ? 514 : 512) || /[\x00-\x1f\x7f]/.test(rule.target)) throw new Error('Invalid target pattern');
     ids.add(rule.id);
-    const raw = rule.target.trim(), folder = rule.action === 'file.write' && /[\\/]$/.test(raw);
+    // As a shell would have it: "src/**", $PWD/src/**.
+    const given = rule.target.trim(), raw = PATH_ACTIONS.has(rule.action) ? given.replace(/^(["'])([^"']+)\1$/, '$2').replace(/^\$(?:PWD|\{PWD\})\/(?=.)/, '') : given, folder = rule.action === 'file.write' && /[\\/]$/.test(raw);
     const target = rule.action === COMMAND_ACTION ? normalizeCommand(raw) : normalizeTarget(folder ? raw + '**' : raw);
     return { id: rule.id, action: rule.action, target, effect: rule.effect };
   });
@@ -167,22 +168,28 @@ function salvage(input) {
 
 // The last valid preferences this process read, by file.
 const lastGood = new Map();
-// Projects whose data the person deletes while Arbiter is off there: without a file they stay off in
-// this process, until one is saved.
-const leftOff = new Set();
-export function keepOff(ctx) { leftOff.add(settingsPath(ctx)); }
-// Whether Arbiter is off in a project, for a deletion. The Gate goes on without a file it cannot read just
-// now; here a guess would delete the person's choice. A damaged file says no more than the Gate goes by.
-export async function isOff($, ctx) {
-  const { settings, problem } = await gateSettings($, ctx);
+// What the person said no to in projects whose data they delete: without a file it holds in this process,
+// until one is saved. Off means no checks at all; without the judge nothing is sent to a model.
+const leftOff = new Map();
+export async function keepOff($, ctx, choices) {
+  const path = settingsPath(ctx);
+  // The file says it for itself, unless the deletion failed after it was gone.
+  if (await $.fs.exists(path).catch(() => false)) leftOff.delete(path);
+  else leftOff.set(path, choices);
+}
+// Those choices in a project, for a deletion. The Gate goes on without a file it cannot read just now; here
+// a guess would delete the person's choice. A damaged file says no more than the Gate goes by.
+export async function choicesToKeep($, ctx) {
+  const { settings: read, problem } = await gateSettings($, ctx);
   if (problem && problem.error?.code !== INVALID_PREFERENCES) throw new Error(t('cmd.purgeUnread', { path: settingsPath(ctx) }));
-  return settings.mode === 'off';
+  const settings = await withAutoReviews($, ctx, read);
+  return { ...(settings.mode === 'off' && { mode: 'off' }), ...(settings.judge === false && { judge: false }), ...(settings.autoReviews === false && { autoReviews: false }) };
 }
 // All that a deletion leaves of such a project's preferences, for the sessions that come later.
-export async function saveOnlyOff($, ctx) { await replaceFile($, ctx, settingsPath(ctx), JSON.stringify({ mode: 'off' }) + '\n'); }
+export async function saveOnlyChoices($, ctx, choices) { await replaceFile($, ctx, settingsPath(ctx), JSON.stringify(choices) + '\n'); }
 async function readPreferences($, ctx) {
   const path = settingsPath(ctx), good = input => { const value = validate(input); lastGood.set(path, value); return value; };
-  const none = () => good(leftOff.has(path) ? { mode: 'off' } : {});
+  const none = () => good(leftOff.get(path) ?? {});
   if (!await $.fs.exists(path)) return none();
   // Read each time: changes made by another session must take effect immediately,
   // even when the file's size and filesystem timestamp have not changed.
@@ -442,10 +449,27 @@ function expressionOf(pattern, anyCase) {
 const matches = (pattern, target, path) => path ? expressionOf(pattern.normalize('NFC'), true).test(normalizeTarget(target).normalize('NFC')) : expressionOf(pattern, false).test(normalizeTarget(target));
 export const PATH_ACTIONS = new Set(['file.write', 'fs.remove', 'git.discard', 'file.external', 'file.protected', 'file.arbiter']);
 
-// A command pattern is literal text where * stands for any run of characters.
+// A command pattern is literal text where * stands for any run of characters. Each part is looked for once, after the
+// one before it: a regular expression with several .* can take for ever on a long command.
 function matchesCommand(pattern, command) {
-  const expression = pattern.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
-  return new RegExp(`^${expression}$`).test(normalizeCommand(command));
+  const text = normalizeCommand(command), [first, ...parts] = pattern.split('*'), last = parts.pop();
+  if (last === undefined) return text === first;
+  if (!text.startsWith(first) || text.length < first.length + last.length || !text.endsWith(last)) return false;
+  let at = first.length;
+  for (const part of parts) {
+    at = text.indexOf(part, at);
+    if (at < 0) return false;
+    at += part.length;
+  }
+  return at <= text.length - last.length;
+}
+// src: a rule against removing a folder is about all that lies in it. One about writing src is about that name alone.
+const below = pattern => pattern.split('/').at(-1).includes('*') || pattern === '.' || pattern === '/' ? null : pattern + '/**';
+// What a path pattern cannot say, though it looks as if it did: such a rule would never hold.
+const unsupported = ({ action, target }) => PATH_ACTIONS.has(action) && typeof target === 'string' && (/\?|\{[^{}]*,[^{}]*\}/.test(target) || /[*\/][^,]*,\s*\S*[*\/]/.test(target));
+function supported(rule) {
+  if (unsupported(rule)) throw new Error('Unsupported target pattern');
+  return rule;
 }
 
 export function ruleApplies(rule, action) {
@@ -453,13 +477,13 @@ export function ruleApplies(rule, action) {
   const target = typeof action.target === 'string' ? action.target : '';
   if (rule.action === COMMAND_ACTION) return matchesCommand(rule.target, target);
   if (['git.push','git.force-push'].includes(rule.action)) {
-    if (action.bulkTags && rule.target.startsWith('refs/tags/')) return true;
     const branch = target.replace(/^(?:refs\/)?heads\//, '');
     const pattern = rule.target.replace(/^(?:(?:refs\/)?heads\/|refs\/remotes\/origin\/|origin\/)/, '');
     return matches(rule.target, target, false) || matches(pattern, branch, false) ||
       (typeof action.relativeTarget === 'string' && matches(rule.target, action.relativeTarget, false));
   }
-  const path = PATH_ACTIONS.has(rule.action);
+  const path = PATH_ACTIONS.has(rule.action), inside = rule.action === 'fs.remove' && below(rule.target);
+  if (inside && (matches(inside, target, true) || typeof action.relativeTarget === 'string' && matches(inside, action.relativeTarget, true))) return true;
   // hits: the rules the gate has found to name this place by another path.
   return Boolean(action.hits?.includes(rule.id)) || matches(rule.target, target, path) ||
     (typeof action.relativeTarget === 'string' && matches(rule.target, action.relativeTarget, path));
@@ -482,7 +506,7 @@ export function matchRules(actions, settings, exempt = () => false) {
 
 export function createUserRule(settings, rule) {
   const value=validate(settings);
-  return validate({...value,rules:[...value.rules,rule]});
+  return validate({...value,rules:[...value.rules,supported(rule)]});
 }
 function editableRule(settings,id,expected) {
   const value=validate(settings),rule=value.rules.find(item=>item.id===id);
@@ -491,8 +515,10 @@ function editableRule(settings,id,expected) {
   return {value,rule};
 }
 export function updateUserRule(settings,id,changes,expected) {
-  const {value,rule}=editableRule(settings,id,expected);
-  return validate({...value,rules:value.rules.map(item=>item.id===id?{...rule,...changes,id}:item)});
+  const {value,rule}=editableRule(settings,id,expected),next={...rule,...changes,id};
+  // One saved by an earlier version can still get another effect.
+  if(next.target!==rule.target || next.action!==rule.action)supported(next);
+  return validate({...value,rules:value.rules.map(item=>item.id===id?next:item)});
 }
 export function deleteUserRule(settings,id,expected) {
   const {value}=editableRule(settings,id,expected);

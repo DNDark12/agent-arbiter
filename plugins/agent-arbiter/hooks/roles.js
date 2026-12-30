@@ -43,13 +43,17 @@ const BRIEF_ROLES = [
   ['explore', /\b(find where|locate|search (the )?(code|repo)|explore|map the)\b/g],
   ['dev', /\b(implement|fix|add|build|refactor|create|update|write (the )?(code|function|module|class))\b/g],
 ];
+const BUILDS = /(?:^|[.!?:;,\n]\s*|\b(?:please|then|and|to)\s+)(?:add|implement|fix|build|create|update|refactor|write)\b/;
+const EXAMINES = /\b(review|audit\w*|pentest|threat|(?<!\b(?:a|an|the)\s(?:\w+\s)?)check|scan|verify|assess|analy[sz]e|investigate|inspect|find|look for|search for)\b(?!\s+(?:log\w*|trail)\b)/;
 const HARD = /\b(concurren\w*|race|deadlock|transactions?|migrations?|security|performance|optimi[sz]\w*|refactor\w*|algorithm\w*|distributed|caching|cache invalidation|idempoten\w*|backfill|encryption|parser|compiler)\b/gi;
 
 export function briefProfile(prompt) {
   const text = typeof prompt === 'string' ? prompt.toLowerCase() : '';
+  // A security word names the subject of work to be done, unless the brief asks to look for faults.
+  const subject = BUILDS.test(text) && !EXAMINES.test(text) ? 'security' : null;
   let runRole = 'other', best = 0;
   for (const [role, pattern] of BRIEF_ROLES) {
-    const count = (text.match(pattern) ?? []).length;
+    const count = role === subject ? 0 : (text.match(pattern) ?? []).length;
     if (count > best) { best = count; runRole = role; }
   }
   // The opening assignment takes precedence over its subject and follow-up checks.

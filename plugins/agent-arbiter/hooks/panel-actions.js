@@ -1,14 +1,15 @@
 // Domain operations shared by commands and the native pane. Callers enforce
 // provenance: this module never manufactures a human command origin.
-import {isOff,keepOff,saveOnlyOff,updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUSY} from './project-rules.js';
+import {choicesToKeep,keepOff,saveOnlyChoices,updateProjectSettings,resetProjectRules,withProjectLock,PROJECT_LOCK_BUSY} from './project-rules.js';
 import {forgetCaches} from './events.js';
-import {resetDiscipline} from './discipline.js';
+import {forgetDiscipline} from './discipline.js';
 import {resetJudge} from './judge.js';
 import {emergencyStopped,resetEnforcement,setEmergencyOff,setMasterEnabled,sessionAllows,consentScope} from './control-state.js';
 import {forgetSnapshots,refreshStatus,setSounds} from './status.js';
 import {setLanguage,t} from './i18n.js';
 import {checkRuleIndex,purgeManagedRuleFiles,withRuleLock,RULE_LOCK_PROJECT} from './rule-files.js';
 import {forgetActivity} from './notes.js';
+import {shownError} from './rules-pane.js';
 
 export async function changeProjectMode($,ctx,mode) {
   if (!['enforce','observe','off'].includes(mode)) throw new Error('Invalid project mode');
@@ -99,8 +100,24 @@ async function noLinks($,paths) {
     await noLinks($,entries.filter(entry=>entry.kind==='dir').map(entry=>`${path}/${entry.name}`));
   }
 }
-function withProjectLocks($,ctx,ids,work) {
-  return ids.length ? withProjectLock($,{...ctx,projectId:ids[0]},({held})=>withProjectLocks($,{...ctx,held},ids.slice(1),work)) : work(ctx);
+// Some at a time: with hundreds of projects, one after another would hold the first locks for too long.
+const AT_ONCE=16;
+async function eachOf(list,work) {
+  for (let at=0;at<list.length;at+=AT_ONCE) await Promise.all(list.slice(at,at+AT_ONCE).map(work));
+}
+async function withProjectLocks($,ctx,ids,work) {
+  const holds=[],tasks=[];
+  let release;
+  const done=new Promise(resolve=>{release=resolve;});
+  const take=id=>new Promise((taken,failed)=>{
+    const task=withProjectLock($,{...ctx,held:undefined,projectId:id},async ({held})=>{holds.push(held);taken();await done;});
+    tasks.push(task);
+    task.catch(failed);
+  });
+  try {
+    await eachOf(ids,take);
+    return await work({...ctx,held:async()=>{await ctx.held?.();await Promise.all(holds.map(held=>held()));}});
+  } finally { release(); await Promise.allSettled(tasks); }
 }
 
 async function purgeScope($,root,id,all) {
@@ -144,7 +161,7 @@ export async function purgeData($,ctx,all=false) {
   // first: a session that took over a lock meanwhile finds nothing a rule could rest on, and what
   // it saved before is still in the catalog that says which lines are Arbiter's. The project's own
   // folder goes last, except the lock in it, which stays until it is released.
-  // A project that is off stays off: that word is all that is left of its settings.
+  // A project that is off stays off, and one without a judge stays without: those words are all that is left of its settings.
   const SAVED='preferences.json',LOCK=SAVED+'.lock';
   const late=new Set();
   const clear=async (folder,keep)=>{
@@ -159,7 +176,10 @@ export async function purgeData($,ctx,all=false) {
       const now=await purgeScope($,root,ctx.projectId,true);
       if (now.ids.some(id=>!selected.has(id)) || now.stores.some(store=>!stores.includes(store))) return false;
     }
-    for (const id of ids) if (await isOff($,{...ctx,projectId:id})) off.add(id); else if (id!==ctx.projectId || !emergencyStopped()) off.delete(id);
+    await eachOf(ids,async id=>{
+      const choices={...await choicesToKeep($,{...ctx,projectId:id}),...(id===ctx.projectId && emergencyStopped() && {mode:'off'})};
+      if (Object.keys(choices).length) kept.set(id,choices); else kept.delete(id);
+    });
     deleting=true;
     // Remove only entries in the locked scope. A new project can write in any of these folders.
     const keepLate=name=>{
@@ -172,13 +192,14 @@ export async function purgeData($,ctx,all=false) {
       else await remove(folder,ids);
     }
     await held();
-    const kept=await purgeManagedRuleFiles($,ctx,all);
+    const found=await purgeManagedRuleFiles($,ctx,all);
     // What an earlier try could tell is told too: this one may have found the catalogs gone.
-    left=left?{skipped:joined(left.skipped,kept.skipped),unsure:joined(left.unsure,kept.unsure),unsureRules:joined(left.unsureRules,kept.unsureRules),
-      movedRules:joined(left.movedRules,kept.movedRules),moved:[...left.moved,...kept.moved],unplaced:left.unplaced ?? kept.unplaced}:kept;
+    left=left?{skipped:joined(left.skipped,found.skipped),unsure:joined(left.unsure,found.unsure),unsureRules:joined(left.unsureRules,found.unsureRules),
+      movedRules:joined(left.movedRules,found.movedRules),moved:[...left.moved,...found.moved],unplaced:left.unplaced ?? found.unplaced}:found;
     await held();
-    for (const id of off) await saveOnlyOff($,{...locked,projectId:id});
-    for (const id of ids) await clear(`v1/projects/${id}`,name=>name===LOCK || (off.has(id) && name===SAVED));
+    // held once for all of them: each would look at every lock.
+    await eachOf([...kept],([id,choices])=>saveOnlyChoices($,{...locked,held:undefined,projectId:id},choices));
+    await eachOf(ids,id=>clear(`v1/projects/${id}`,name=>name===LOCK || (kept.has(id) && name===SAVED)));
     if (all) {
       await clear(`v1/projects/${RULE_LOCK_PROJECT}`,name=>name===LOCK);
       await clear('v1/projects',name=>keepLate(name) || PROJECT.test(name) || name===RULE_LOCK_PROJECT);
@@ -191,7 +212,7 @@ export async function purgeData($,ctx,all=false) {
     return true;
   };
   const joined=(before,after)=>[...new Set([...before,...after])];
-  const off=new Set(emergencyStopped()?[ctx.projectId]:[]);
+  const kept=new Map(emergencyStopped()?[[ctx.projectId,{mode:'off'}]]:[]);
   let left=null;
   try {
     // Whoever took a lock over may have written since: once it is done, all of it is deleted again.
@@ -205,12 +226,14 @@ export async function purgeData($,ctx,all=false) {
       catch (error) {
         if (error?.code===PROJECT_LOCK_BUSY && begun && attempt<2) continue;
         // The catalogs may be gone by now, so what they said is told with the failure.
-        throw left?new Error([error.message,...leftLines(left)].join('\n')):error;
+        throw deleting?Object.assign(new Error([t('cmd.purgeHalf',{error:shownError(error)}),...(left?leftLines(left):[])].join('\n')),{code:error?.code}):error;
       }
     }
-  } finally { forgetCaches();resetDiscipline();resetJudge();forgetSnapshots();
+  } finally { forgetCaches();forgetSnapshots();
+    // Where nothing was deleted, every lock and refusal stands as before.
+    if (deleting) { forgetDiscipline();resetJudge(); }
     // A deletion that failed halfway may have taken the settings that said off.
-    for (const id of off) keepOff({...ctx,projectId:id});
+    for (const [id,choices] of kept) await keepOff($,{...ctx,projectId:id},choices);
   }
   if (all) {
     const folders=[...plan.ids.map(id=>`v1/projects/${id}`),`v1/projects/${RULE_LOCK_PROJECT}`,'v1/projects',
@@ -221,8 +244,10 @@ export async function purgeData($,ctx,all=false) {
   resetEnforcement(all?null:ctx);
   try { $.ui.status(undefined); } catch { /* Best effort. */ }
   await refreshStatus($,ctx); // The band counts again: nothing it showed is left.
+  const count=(...keys)=>[...kept.values()].filter(choices=>keys.some(key=>key in choices)).length;
   return {deleted:true,text:[t('cmd.purged',{scope:all?t('cmd.purgeSnapshot'):scope}),
-    ...(off.size?[t(all?'cmd.purgeOffAll':'cmd.purgeOff',{count:off.size})]:[]),
+    ...(count('mode')?[t(all?'cmd.purgeOffAll':'cmd.purgeOff',{count:count('mode')})]:[]),
+    ...(count('judge','autoReviews')?[t(all?'cmd.purgeJudgeOffAll':'cmd.purgeJudgeOff',{count:count('judge','autoReviews')})]:[]),
     ...(late.size?[t('cmd.purgeLate',{count:late.size})]:[]),...leftLines(left)].join('\n')};
 }
 // What a purge left of Arbiter's lines, or could not tell.

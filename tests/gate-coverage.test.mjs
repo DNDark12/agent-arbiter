@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
-import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
+import {createUserRule,listRules,saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {enforceTool} from '../plugins/agent-arbiter/hooks/gate.js';
 import {readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {analyzeBash} from '../plugins/agent-arbiter/hooks/bash-risk.js';
@@ -23,7 +23,7 @@ const project=async(t,{rules=[],files=['src/a.js','src/b.js','docs/a.md'],settin
  for(const [name,to] of Object.entries(links))await symlink(w.root+'/'+to,w.root+'/'+name);
  await saveProjectSettings(w.$,ctx,{rules,...settings});
  let asked=null,pick=answer,count=0;
- w.$.ui.ask=async(_question,options)=>{asked=options;return options[pick];};
+ w.$.ui.ask=async(_question,options)=>{asked=options;return options.at(pick);};
  const tool=async event=>{asked=null;const denied=(await enforceTool(w.$,ctx,event,{},'r'+ ++count))?.deny;
   return asked?asked.some(option=>/for the session/.test(option))?'asks':'asks each time':denied?'blocked':'runs';};
  return {w,ctx,config,tool,run:command=>tool({tool:'Bash',command}),choose:index=>{pick=index;}};
@@ -32,6 +32,78 @@ const project=async(t,{rules=[],files=['src/a.js','src/b.js','docs/a.md'],settin
 const all=async(run,expected,commands)=>{const other=[];for(const command of commands){const found=await run(command);if(expected==='asks*'?!found.startsWith('asks'):found!==expected)other.push(command+' -> '+found);}assert.deepEqual(other,[],'expected: '+expected);};
 let made=0;
 const deny=(target,action='file.write')=>({id:'user:r'+ ++made,action,target,effect:'deny'});
+
+const commit='1'.repeat(40),gitFiles=async(w,files)=>{for(const [name,text] of Object.entries({HEAD:'ref: refs/heads/feature\n',config:'[core]\n\tbare = false\n','refs/heads/feature':commit+'\n',...files}))await w.$.fs.write(w.root+'/.git/'+name,text);};
+const ownHome=async(t,w,ctx)=>{const home=await mkdtemp(join(tmpdir(),'home-'));t.after(()=>rm(home,{recursive:true,force:true}));ctx.home=home;const env=w.$.env.get;w.$.env.get=async name=>name==='HOME'?home:env(name);return home;};
+const changeOf=(name,to=name)=>`diff --git a/${name} b/${to}\n--- a/${name}${/ /.test(name)?'\t':''}\n+++ b/${to}${/ /.test(to)?'\t':''}\n@@ -1 +1 @@\n-x\n+y\n`;
+
+test('a push of many tags is held to the tags that are there',async t=>{
+ const {w,ctx,run}=await project(t,{rules:[deny('refs/tags/prod-*','git.push'),deny('main','git.push')]}),home=await ownHome(t,w,ctx);
+ await gitFiles(w,{'packed-refs':'# pack-refs with: peeled\n'+commit+' refs/tags/v1.0\n^'+commit+'\n'});
+ const many=['git push --tags',"git push origin 'refs/tags/*'","git push origin 'refs/tags/*:refs/tags/*'"],later='npm version patch && git push --follow-tags';
+ const always=['git tag prod-2 && git push --tags',"git push origin 'refs/tags/v*:refs/tags/prod-*'"];
+ await all(run,'runs',[...many,'git push --tags --dry-run','git push -n --tags','git push','git push origin feature']);
+ await all(run,'asks each time',[later,'git tag "$T" && git push --tags','git fetch . HEAD:refs/tags/prod-9 && git push --tags']);await all(run,'runs',['git fetch origin main && git push --tags']);await all(run,'blocked',always);
+ await w.$.fs.write(w.root+'/.git/refs/tags/prod-1',commit+'\n');
+ await all(run,'blocked',[...many,later,...always,'git push --mirror',"git push origin 'refs/*:refs/*'",'git -c push.followTags=true push','git push --tags origin feature']);
+ await all(run,'runs',["git push origin 'refs/tags/v*'",'git push --tags --dry-run','git push']);
+ // Git's configuration can send tags with any push; whether the remote has them already is not known here.
+ await w.$.fs.write(home+'/.gitconfig','[push]\n\tfollowTags = true\n');
+ await all(run,'asks each time',['git push','git push origin feature:feature']);await all(run,'runs',['git push --no-follow-tags']);
+ await w.$.fs.write(w.root+'/.git/config','[push]\n\tfollowTags = false\n');await all(run,'runs',['git push']);
+ // A rule about every tag needs none to be there. One that names a tag alone holds however the tag is written.
+ const whole=await project(t,{rules:[deny('refs/tags/**','git.push')]});await gitFiles(whole.w,{});await all(whole.run,'blocked',[...many,later]);await all(whole.run,'runs',['git push --tags --dry-run']);
+ const bare=await project(t,{rules:[deny('v1.0','git.push')]});await gitFiles(bare.w,{'refs/tags/v1.0':commit+'\n'});
+ await all(bare.run,'blocked',['git push origin v1.0','git push origin refs/tags/v1.0','git push origin HEAD:refs/tags/v1.0','git push --tags']);
+});
+
+test('a rule for one branch leaves the push of another alone, whatever ran before it',async t=>{
+ const {w,ctx,run}=await project(t,{rules:[deny('main','git.push')]});await ownHome(t,w,ctx);await gitFiles(w,{});
+ await all(run,'runs',['npm test && git push origin feature','git checkout -b x && git push -u origin x','echo hi > notes.txt && git push origin feature']);
+ await all(run,'asks*',['npm test && git push','git config push.default upstream && git push origin feature','git remote set-url origin x; git push origin feature','echo x >> .git/config && git push origin feature','./x.sh > ~/.gitconfig; git push origin feature']);
+ await all(run,'blocked',['npm test && git push origin main','git checkout -b x && git push origin x:main']);
+});
+
+test('names of any kind in a patch are read, and its filters keep to what they leave',async t=>{
+ const {w,run}=await project(t,{rules:[deny('secrets/**'),deny('app/[id]/locked.tsx')],files:['src/a.js','secrets/k.txt','.claude/settings.json']}),put=(name,text)=>w.$.fs.write(w.root+'/'+name,text);await gitFiles(w,{});
+ const quoted=folder=>changeOf('X').replaceAll('a/X','"a/'+folder+'/t\\303\\252n.md"').replaceAll('b/X','"b/'+folder+'/t\\303\\252n.md"'),image='GIT binary patch\nliteral 4\nLcmZQzWMT#Y01f~L\n\nliteral 0\nHcmV?d00001\n\n';
+ const patches={id:changeOf('app/[id]/page.tsx'),shop:changeOf('app/(shop)/page.tsx'),space:changeOf('docs/my file.md'),viet:quoted('docs'),image:'diff --git a/a b.png b/a b.png\nnew file mode 100644\nindex 0000000..1111111\n'+image,
+  moved:'diff --git a/docs/a b.md b/docs/c d e.md\nsimilarity index 100%\nrename from docs/a b.md\nrename to docs/c d e.md\n'};
+ const held={secret:quoted('secrets'),locked:changeOf('app/[id]/locked.tsx'),secretimage:'diff --git a/secrets/a b.png b/secrets/a b.png\nindex 1111111..2222222 100644\n'+image,secretmoved:'diff --git a/secrets/a b.md b/docs/c d.md\nsimilarity index 100%\nrename from secrets/a b.md\nrename to docs/c d.md\n',both:changeOf('src/a.js')+changeOf('secrets/k.txt')};
+ for(const [name,text] of Object.entries({...patches,...held,settings:changeOf('src/a.js')+changeOf('.claude/settings.json'),odd:changeOf('x{1}'),oddmoved:changeOf('x{1}')+held.secretmoved}))await put(name+'.patch',text);
+ const apply=names=>Object.keys(names).map(name=>'git apply '+name+'.patch');
+ await all(run,'runs',apply(patches));await all(run,'blocked',apply(held));
+ await all(run,'runs',["git apply --exclude='secrets/*' both.patch",'git apply --exclude secrets/k.txt both.patch',"git apply --include='src/**' both.patch","git apply --exclude='*.txt' both.patch","git apply --exclude='.claude/*' settings.patch"]);
+ await all(run,'blocked',["git apply --exclude='src/*' both.patch","git apply --include='*.txt' --exclude='*' both.patch"]);
+ // Of a patch that is not read, only what a filter leaves out for certain is settled.
+ await all(run,'runs',["git apply --exclude='.claude/*' --exclude='secrets/*' --exclude='app/*' odd.patch"]);
+ await all(run,'asks each time',["git apply --exclude='secrets/*' odd.patch","git apply --exclude='.claude/*' --exclude='secrets/*' --exclude='app/*' oddmoved.patch","git apply --exclude='[s]*' both.patch","git apply --exclude='.claude/*' missing.patch"]);
+ // What ran before may have made the patch anew.
+ await all(run,'runs',['echo hi > log.txt && git apply id.patch','git status && git apply id.patch']);
+ await all(run,'asks each time',['python3 make.py; git apply id.patch','git pull && git apply id.patch','cp x id.patch && git apply id.patch','cp -r new/ . && git apply id.patch']);
+});
+
+test('only a patch Git makes of this repository is taken for everyday work',async t=>{
+ const {w,run}=await project(t,{files:['src/a.js','other/a','.claude/settings.json']});for(const folder of ['','other/'])await w.$.fs.write(w.root+'/'+folder+'.git/HEAD','ref: refs/heads/main\n');
+ await all(run,'runs',['git diff | git apply -R','git --no-pager diff | git apply -R','cd src && git diff | git apply -R','echo hi > log.txt; git diff | git apply -R']);
+ await all(run,'asks each time',['cd other && git diff | git -C .. apply','(cd other && git diff) | git apply','git -C other diff | git apply','git diff --no-prefix | git apply','git diff | git -c x.y=z apply','echo x > .claude/x.md; git diff | git apply -R']);
+});
+
+test('files are allowed for the session only where the question names each of them',async t=>{
+ const names=Array.from({length:14},(_,at)=>'.claude/agents/an-agent-with-a-rather-long-name-'+at+'.md'),{w,run}=await project(t,{files:['.claude/settings.json',...names]});
+ let question='';const ask=w.$.ui.ask;w.$.ui.ask=(text,options)=>{question=text;return ask(text,options);};
+ await all(run,'asks',['chmod 644 .claude/settings.json','chmod 644 '+names.slice(0,3).join(' '),"jq '.x=1' .claude/settings.json > /tmp/x && mv /tmp/x .claude/settings.json"]);
+ await all(run,'asks each time',['mv docs .claude/agents','mv docs .claude/skills']);
+ await all(run,'asks each time',['chmod 644 .claude/*','chmod 644 '+names.join(' ')+' .claude/settings.json']);
+ // What decides over the rest is not left to "+3 more".
+ assert.match(question,/wants to: file\.protected on \.claude\/settings\.json;.*more/);
+});
+
+test("a rule of the person's own about some of Claude's files holds beside the others",async t=>{
+ const {w,run}=await project(t,{rules:[{id:'user:agents',action:'file.protected',target:'.claude/agents/**',effect:'deny'}],files:['src/a.js','.claude/settings.json','.claude/agents/a.md']});await gitFiles(w,{});
+ await all(run,'asks each time',['npx prettier --write .','git ls-files | xargs prettier --write','git diff | git apply -R']);
+ await all(run,'blocked',['npx prettier --write .claude/agents/a.md','rm -rf .claude','find . -name "*.md" -delete']);
+});
 
 test('pushing or deleting a tag is a push, whatever way it is written, and no push to a branch',async t=>{
  const tags=['git push origin tag v1.0','git push origin HEAD:refs/tags/v1.0','git push origin :refs/tags/v1.0','git push --delete origin tag v1.0','git push --delete origin refs/tags/v1.0',
@@ -44,7 +116,10 @@ test('pushing or deleting a tag is a push, whatever way it is written, and no pu
 
 test('tag namespace rules cover explicit, resolved, and bulk tag pushes',async t=>{
  const tag='release-fixture',ref='refs/tags/'+tag;
- const {w,run}=await project(t,{rules:[deny(ref,'git.push'),deny('refs/tags/locked-*','git.force-push')]});
+ const {w,ctx,run}=await project(t,{rules:[deny(ref,'git.push'),deny('refs/tags/locked-*','git.force-push'),deny('refs/tags/packed-*','git.push')]});
+ // A clone keeps its tags in one file.
+ await ownHome(t,w,ctx); await gitFiles(w,{'packed-refs':'# pack-refs with: peeled\n'+commit+' refs/tags/packed-fixture\n^'+commit+'\n'});
+ await all(run,'blocked',['git push origin packed-fixture','git push --delete origin packed-fixture']);await all(run,'runs',['git push origin packed-other']);
  for(const name of [tag,'locked-fixture'])await w.$.fs.write(w.root+'/.git/refs/tags/'+name,'1'.repeat(40)+'\n');
  await all(run,'blocked',[
   'git push origin '+tag,'git push origin '+ref,'git push origin tag '+tag,
@@ -168,7 +243,7 @@ test('the names a listing or a search can hand on decide whether a protected fil
  await all(protectedProject.run,'asks each time',['find . -name settings.json -delete','git ls-files | xargs sed -i s/a/b/',
   'grep -rl x . | xargs sed -i s/a/b/','git ls-files ".claude/*" | xargs sed -i s/a/b/','git grep -l x | xargs sed -i s/a/b/','rg -l --hidden x | xargs sed -i s/a/b/']);
  const withRules=await project(t,{files:['ARBITER.md','src/a.js']});
- await all(withRules.run,'asks',['rm *']);
+ await all(withRules.run,'asks each time',['rm *']);
  await all(withRules.run,'asks each time',['git ls-files | xargs rm','git ls-files | xargs sed -i s/a/b/','ls | xargs sed -i s/a/b/']);
  // What Git does not track is not on its list.
  const {w,run}=await project(t,{files:['.claude/settings.json','src/a.js']});
@@ -443,7 +518,9 @@ test('a search over the main checkout from a worktree still knows what it remove
 
 test('a set of letters is read whole, however it is written',async t=>{
  const {run,w}=await project(t,{rules:[deny('app/auth.ts')],files:['ARBITER.md','.claude/settings.json','app/auth.ts','app/[[...slug]].tsx','app/[id]-[x].tsx'],folders:['out']});
- await all(run,'asks',['mv [[=A=]]RBITER.md out/','mv [[.A.]]RBITER.md out/','mv [A"]"]RBITER.md out/','mv [A"]"x[b]RBITER.md out/','mv []A]RBITER.md out/','mv ["]A"]RBITER.md out/','mv .claude/[[=s=]]ettings.json out/','rm [[=A=]]RBITER.md','mv {x,[A]}RBITER[.]md out/']);
+ await all(run,'asks',['mv [[=A=]]RBITER.md out/','mv [[.A.]]RBITER.md out/','mv [A"]"]RBITER.md out/','mv [A"]"x[b]RBITER.md out/','mv []A]RBITER.md out/','mv ["]A"]RBITER.md out/','mv .claude/[[=s=]]ettings.json out/','mv {x,[A]}RBITER[.]md out/']);
+ // The wildcard stays in the question: it names no file that could be allowed for the session.
+ await all(run,'asks each time',['rm [[=A=]]RBITER.md']);
  await all(run,'blocked',['rm app/[[=a=]]uth.ts','rm app/[a"]"]uth.ts','rm app/[a]ut[h].ts','rm app/{x,[a]}ut[h].ts']);
  // A quoted name with brackets of its own is one file.
  await all(run,'runs',['rm "app/[[...slug]].tsx"','rm "app/[id]-[x].tsx"','echo x > "app/[[...slug]].tsx"']);
@@ -657,10 +734,21 @@ test('a patch is judged by the files it changes, whatever it does to them and ho
   mode:'diff --git a/src/a.js b/src/a.js\nold mode 100644\nnew mode 100755\n',link:'diff --git a/src/l b/src/l\nnew file mode 120000\n--- /dev/null\n+++ b/src/l\n@@ -0,0 +1 @@\n+../.claude\n',
   below:edit('settings.json',false),quoted:edit(settings).replaceAll('.claude','".cl\\141ude')}))await put(name+'.patch',text);
  await all(run,'runs',['git apply mail.patch','git apply rename.patch','git apply made.patch','git apply mode.patch','git apply plain.patch made.patch','git apply --3way --whitespace=fix plain.patch',
-  'cat plain.patch | git apply','patch -Np1 < plain.patch','cd src && git apply ../plain.patch',"cat <<'E' | git apply\n"+edit('src/a.js')+'E',"git apply --include='src/*' pending.patch"]);
+  'cat plain.patch | git apply','patch -Np1 < plain.patch','cd src && git apply ../plain.patch',"cat <<'E' | git apply\n"+edit('src/a.js')+'E','git apply --directory=src pending.patch']);
  // Git makes these from the repository itself.
  await all(run,'runs',['git diff HEAD~1 | git apply -R','git stash show -p | git apply','git show HEAD | git apply -R','git diff | patch -p1 -R']);
- await all(run,'asks*',['git apply bad.patch','git apply badmail.patch','git apply badrename.patch','cat bad.patch | git apply',"cat <<'E' | git apply\n"+edit(settings)+'E','git apply --include=.claude/settings.json pending.patch']);
+ await all(run,'asks*',['git apply bad.patch','git apply badmail.patch','git apply badrename.patch','cat bad.patch | git apply',"cat <<'E' | git apply\n"+edit(settings)+'E']);
+ // --include leaves out by the new name: a file that is moved leaves its old place too.
+ await put('moved.patch',`diff --git a/${settings} b/src/old.json\nsimilarity index 100%\nrename from ${settings}\nrename to src/old.json\n`);
+ await put('zero.patch',`diff --git a/${settings} b/src/old.json\nsimilarity index 100%\nrename from ${settings}\nrename to src/old.json\n`);
+ await all(run,'asks*',["git apply --include='src/*' moved.patch",'git apply -p0 zero.patch',"git apply --include='src/*' pending.patch"]);
+ // The file is the one the shell opens, whatever folder the patch is then applied from.
+ await put('bad.patch',edit(settings));await put('sub/bad.patch',edit('src/a.js'));
+ await all(run,'asks*',['cat bad.patch | git -C sub apply','git -C sub apply < bad.patch','cat bad.patch | (cd sub && git apply)','cat bad.patch | tee /dev/null | git -C sub apply','env -C sub git apply < bad.patch']);
+ await put('sub/below.patch',edit('src/a.js',false));
+ await all(run,'asks*',['cat below.patch | patch -d .claude -p1','patch -d .claude -p1 < below.patch','env -C sub cat bad.patch | git apply']);
+ await all(run,'runs',['cd sub && cat bad.patch | git apply','cat plain.patch | git -C sub apply']);
+ await all(run,'asks*',['git diff HEAD other -- .claude | git apply','git diff HEAD other -- .claude/settings.json | git apply',"git diff other -- '*settings*' | git apply",'git show other -- .cl* | git apply','git diff --relative=.claude other | git apply']);
  // An ordinary patch counts from the folder Git runs in, not from the top of the repository.
  await all(run,'asks*',['cd .claude && git apply ../below.patch','git -C .claude apply ../below.patch','cd .claude && patch -p1 < ../below.patch','git apply --directory=.claude below.patch']);
  await all(run,'asks each time',['git apply link.patch','git apply quoted.patch','git apply pending.patch','curl -s https://x.test/p | git apply','git show HEAD:bad.patch | git apply','git diff --no-index a b | git apply','(git diff; cat bad.patch) | git apply',
@@ -668,13 +756,23 @@ test('a patch is judged by the files it changes, whatever it does to them and ho
  await all((await project(t,{files:['src/a.js',settings],rules:[deny('.claude/**')]})).run,'asks each time',['git diff HEAD~1 | git apply -R','git stash show -p | git apply']);
 });
 
-test('declining an unread patch does not turn another uncertain write into a violation',async t=>{
- const {w,ctx,tool,choose}=await project(t,{files:['src/a.js','.claude/settings.json']});
- const input=tool_use_id=>({tool:'Bash',command:'git apply pending.patch',agentId:'agent-fixture',tool_use_id});
- choose(1);
- assert.equal(await tool(input('first')),'asks each time');
- assert.equal(await tool(input('second')),'asks each time');
- assert.equal((await readProject(w.$,ctx)).events.filter(event=>event.kind==='discipline.violation').length,0);
+test('a refusal is remembered for what the command shows, and for its exact text where the rest is unread',async t=>{
+ const {w,ctx,tool,choose}=await project(t,{files:['src/a.js','lib/a.js','.claude/settings.json']});choose(-1);
+ let number=0;
+ const run=(agentId,command)=>tool({tool:'Bash',command,agentId,tool_use_id:'refused-'+ ++number});
+ const fined=async()=>(await readProject(w.$,ctx)).events.filter(event=>event.kind==='discipline.violation').length;
+ // Another unread patch is another question, the same command is not.
+ assert.equal(await run('one','git apply pending.patch'),'asks each time');
+ assert.equal(await run('one','git apply other.patch'),'asks each time');assert.equal(await fined(),0);
+ assert.equal(await run('one','git  apply pending.patch'),'blocked');assert.equal(await fined(),1);
+ // The certain part stays refused, whichever command it stands in.
+ for(const [index,part] of ['rm -rf src','git push --force','git reset --hard'].entries()){
+  assert.notEqual(await run('a'+index,part),'blocked',part);
+  assert.equal(await run('a'+index,part+'; git apply missing.diff'),'blocked',part);
+  assert.notEqual(await run('b'+index,'git apply missing.diff && '+part),'blocked',part);
+  assert.equal(await run('b'+index,part),'blocked',part);
+ }
+ assert.ok(!(await readProject(w.$,ctx)).events.some(event=>event.kind==='rule.decision' && event.data.outcome==='unanswered'));
 });
 
 test('a nested linked checkout uses its own paths for project-relative rules',async t=>{
@@ -692,15 +790,15 @@ test('a nested linked checkout uses its own paths for project-relative rules',as
 });
 
 test('whole-directory operations use the same case matching as individual files',async t=>{
- const {w,run}=await project(t,{rules:[deny('Secrets/**')],files:['secrets/a.txt','docs/a.txt']});
+ const {w,run}=await project(t,{rules:[deny('Secrets/**'),deny('Docs/Private/*.md')],files:['secrets/a.txt','docs/a.txt','data/a.txt','docs/private/a.md','docs/private/b.txt']});
  const {stat,exists}=w.$.fs;
  w.$.fs.stat=async(path,...options)=>{
-  if(path.split('/').includes('Secrets'))throw Object.assign(new Error('case-sensitive filesystem'),{code:'ENOENT'});
+  if(/\/(?:Secrets|Docs|Private)(?:\/|$)/.test(path))throw Object.assign(new Error('case-sensitive filesystem'),{code:'ENOENT'});
   return stat(path,...options);
  };
- w.$.fs.exists=async path=>!path.split('/').includes('Secrets') && exists(path);
- await all(run,'blocked',['mv secrets previous','rm -rf secrets','git restore secrets']);
- await all(run,'runs',['mv docs previous']);
+ w.$.fs.exists=async path=>!/\/(?:Secrets|Docs|Private)(?:\/|$)/.test(path) && exists(path);
+ await all(run,'blocked',['mv secrets previous','rm -rf secrets','git restore secrets','rm -rf docs','mv docs previous','rm -rf docs/private']);
+ await all(run,'runs',['mv data previous','rm -f docs/private/b.txt']);
 });
 
 test('outside-write rules apply to the names copied or extracted into a directory',async t=>{
@@ -712,6 +810,111 @@ test('outside-write rules apply to the names copied or extracted into a director
   'echo x > '+destination+'/a.js','cp src/a.js '+destination+'/','mv src/a.js '+destination+'/',
   'tar xf fixture.tar -C '+destination+' src/a.js','tar xf fixture.tar -C '+destination,
  ]);
+});
+
+test('a folder the command itself fills is not judged by what lies in it now',async t=>{
+ const {run}=await project(t,{rules:[deny('deploy/**/*.key'),deny('deploy/config.yml')],files:['pkg/a.js','prod.key','keys/prod.key','prod.yml']});
+ await all(run,'asks each time',['cp prod.key pkg/ && cp -R pkg deploy','cp -R keys/. pkg/ && cp -R pkg deploy','cat keys/prod.key | tee pkg/prod.key && cp -R pkg deploy','ln prod.key pkg/prod.key && cp -a pkg deploy','mkdir -p pkg/c && cp prod.key pkg/c && cp -R pkg deploy','mv prod.yml pkg/config.yml && cp -R pkg deploy','echo x > pkg/config.yml && cp -R pkg deploy','for i in 1 2; do cp -R pkg deploy; cp prod.key pkg/; done']);
+ await all(run,'runs',['cp -R pkg deploy','echo hi > log.txt && cp -R pkg deploy']);
+});
+
+test('a patch that is taken back is held against the filters by its old name, and one Git put in place is not read',async t=>{
+ const {w,run}=await project(t,{rules:[deny('secrets/**')],settings:{disabledRules:['git.discard']},files:['src/a.js','docs/a.md','secrets/k','.claude/settings.json']});
+ await w.$.fs.write(w.root+'/mv.patch','diff --git a/secrets/a.md b/docs/a.md\nsimilarity index 100%\nrename from secrets/a.md\nrename to docs/a.md\n');await w.$.fs.write(w.root+'/fix.patch',changeOf('src/a.js'));
+ await all(run,'blocked',["git apply -R --exclude='docs/*' mv.patch","git apply --reverse --include='secrets/*' mv.patch","git apply --exclude='secrets/*' mv.patch"]);
+ await all(run,'runs',["git apply -R --exclude='secrets/*' mv.patch","git apply --exclude='docs/*' mv.patch",'git apply --check fix.patch && git apply fix.patch','git apply --stat fix.patch; git am < fix.patch','git checkout -b fix && git apply fix.patch','git switch -c fix && git apply fix.patch','git checkout -- src/a.js && git apply fix.patch']);
+ await all(run,'asks each time',['git checkout other -- fix.patch; git apply fix.patch','git restore -s other fix.patch && git apply fix.patch','git restore -s other . && git apply fix.patch','git checkout -b fix other && git apply fix.patch','git pull && git apply fix.patch']);
+});
+
+test('a file that gives variables their values is looked at for the ones the command goes by',async t=>{
+ const {w,run}=await project(t,{files:['src/a.js','.claude/settings.json']}),write='; echo x > "$TMPDIR/settings.json"';
+ for(const [name,text] of [['env.sh','A=1\nTMPDIR=.claude\n'],['quoted.sh','TMP"DIR"=.claude\n'],['.env','PORT=1\nKEY=ab=c\n'],['d.env','D=.claude\n']])await w.$.fs.write(w.root+'/'+name,text);
+ await all(run,'asks each time',['export $(cat env.sh)'+write,'export $(< env.sh)'+write,'export $(grep = env.sh | xargs)'+write,'export $(cat quoted.sh | xargs)'+write,'cp a .env; export $(cat .env)'+write,'export $(cat "$F")'+write,'cd src; export $(cat ../env.sh)'+write,
+  'while read -r line; do export "$line"; done < env.sh'+write,`bash -c 'export $(cat env.sh)${write}'`,'D=/tmp/a; export $(cat d.env); echo x > $D/settings.json']);
+ await all(run,'runs',['export $(cat .env)'+write,'export $(grep -v "^#" .env | xargs)'+write,'export $(cat missing.env)'+write,'while read -r line; do export "$line"; done < .env'+write,'D=/tmp/a; export $(cat .env); echo x > $D/x','export $(cat env.sh); echo x > src/a.js']);
+});
+
+test('a rule that names a command speaks of the command that does it',async t=>{
+ const {run}=await project(t,{rules:[deny('rm *','system.sudo'),deny('vercel*','deploy.publish'),deny('apt*','system.sudo')]});
+ await all(run,'asks',['rm build.log && sudo echo x','rm b; sudo systemctl status nginx','vercel --version && netlify deploy --prod','bash -c "rm a && sudo ls"']);
+ await all(run,'blocked',['sudo rm x','sudo -u me rm x','ls && sudo apt-get update','vercel deploy --prod','ls; env A=1 vercel deploy --prod','npx vercel --prod','bash -c "ls && sudo rm a"']);
+});
+
+test('formatters leave the folders alone that they skip by themselves',async t=>{
+ const {run}=await project(t,{rules:['vendor/**','.venv/**','target/**','node_modules/**'].map(target=>deny(target)),files:['src/a.js','vendor/a.php','vendor/a.go','vendor/a.rb','vendor/a.js','.venv/a.py','target/a.rs','node_modules/a.js']});
+ await all(run,'runs',['pint','./vendor/bin/pint .','go fmt ./...','cargo fmt','cargo clippy --fix','black .','ruff format .','ruff check --fix .','isort .','rubocop -a','standard --fix']);
+ await all(run,'asks each time',['pint vendor','pint --config x.json','black .venv','black --exclude x .','rubocop -a vendor','gofmt -w .']);
+ await all(run,'runs',['./gradlew publishMavenPublicationToMavenLocal','gradle publishToMavenLocal']);await all(run,'asks',['gradle publish','gradle publishAllPublicationsToCentral']);
+});
+
+test('git am and git apply run with their ordinary options, and a trial that is taken back is none',async t=>{
+ const {w,run}=await project(t,{rules:[deny('secrets/**')],files:['src/a.js','secrets/k','.claude/settings.json']}),outside=await mkdtemp(join(tmpdir(),'patch-'));t.after(()=>rm(outside,{recursive:true,force:true}));
+ await w.$.fs.write(w.root+'/ok.patch','From: a\nSubject: x\n\n---\n'+changeOf('src/a.js'));await w.$.fs.write(w.root+'/evil.patch',changeOf('secrets/k'));await w.$.fs.write(outside+'/ok.patch',changeOf('src/a.js'));
+ await all(run,'runs',['','-S','-Sabc','--gpg-sign=abc','--no-gpg-sign','--empty=drop','--empty drop','--rerere-autoupdate','--patch-format=mbox','--quoted-cr=strip'].map(option=>`git am ${option} ok.patch`));
+ await all(run,'asks each time',['git am --patch-format=hg ok.patch','git am --unheard-of ok.patch','git apply --unsafe-paths ok.patch']);
+ await all(run,'runs',['git apply --check evil.patch','git apply --stat --summary evil.patch','git apply --cached evil.patch']);
+ await all(run,'blocked',['git apply --check --apply evil.patch','git apply --stat --apply evil.patch']);
+ for(const option of ['--check --no-check','--stat --no-stat','--check --no-ch','--cached --no-cached','--check --ap'])assert.notEqual(await run(`git apply ${option} evil.patch`),'runs',option);
+ // Cut short, an option still takes the next word, so that --check is no trial but a path.
+ await all(run,'blocked',['--exclud --check','--exclud --cached','--exclude --check','--exclud=x','--stat --ap','-p1 --exclu --stat'].map(option=>`git apply ${option} evil.patch`));
+ for(const option of ['--no-check --stat','--unheard-of --check'])assert.notEqual(await run(`git apply ${option} evil.patch`),'runs',option);
+ await all(run,'blocked',['git apply --dir=secrets ok.patch','git apply --dir secrets ok.patch']);
+ await all(run,'runs',['--chec','--stat --numst','--whitesp=fix --check','--cach'].map(option=>`git apply ${option} evil.patch`));
+ await all(run,'asks each time',['--rejec --dry-run','--reject-file --dry-run','--stri 1 --suff --dry-run','--ifde --check'].map(option=>`patch ${option.includes('--stri')?'':'-p1 '}${option} < evil.patch`));
+ await all(run,'runs',['patch -p1 --dry-run < evil.patch','patch -p1 --dry < evil.patch']);
+ // Git changes files of its own repository only. Other programs may change any.
+ await all(run,'runs',['git stash','git checkout main','git pull','git -C src checkout main'].map(first=>`${first} && git apply ${outside}/ok.patch`));
+ await all(run,'asks each time',[...['git stash','git checkout main','git pull'].map(first=>first+' && git apply ok.patch'),`npm ci && git apply ${outside}/ok.patch`,`git foo && git apply ${outside}/ok.patch`,`git -C ${outside} checkout main && git apply ${outside}/ok.patch`]);
+});
+
+test('files Git puts back into a folder count before it is copied',async t=>{
+ const {run}=await project(t,{rules:[deny('**/*.pem')],files:['src/a.js','docs/b.md','README.md']});
+ await all(run,'runs',['cp -r src dst']);
+ await all(run,'asks each time',['git checkout main -- src && cp -r src dst','git restore src; cp -r src dst','git checkout -- . && cp -r src dst']);
+ assert.notEqual(await run('git checkout -- docs && cp -r src dst'),'asks each time');
+});
+
+test('an option of git push cut short takes its value all the same',async t=>{
+ const {run}=await project(t,{rules:[deny('main','git.force-push')]});
+ await all(run,'blocked',['git push --push-opt -n -f origin main','git push --receive-p -n -f origin main','git push --exe --dry-run -f origin main','git push --rep=origin -f main','git push --recurse-submodules no -f origin main']);
+ await all(run,'runs',['git push -n -f origin main','git push --push-option x --dry-run -f origin main']);
+});
+
+test('the last setting of Git says whether tags go along with a push',async t=>{
+ const sends=async(config,more={})=>{
+  const p=await project(t,{rules:[deny('refs/tags/prod-*','git.push')]});await ownHome(t,p.w,p.ctx);
+  await gitFiles(p.w,{'refs/tags/prod-1':'a'.repeat(40)+'\n','refs/heads/main':'a'.repeat(40)+'\n',HEAD:'ref: refs/heads/main\n',config:'[remote "origin"]\n\turl = x\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n'+config,...more});
+  return await p.run('git push')!=='runs';
+ };
+ const set=value=>`[push]\n\tfollowTags = ${value}\n`;
+ assert.deepEqual([await sends(''),await sends(set(true)),await sends(set(false)+set(true)),await sends(set(true)+set(false))],[false,true,true,false]);
+ assert.equal(await sends(set(false)+'[include]\n\tpath = more\n',{more:set(true)}),true);assert.equal(await sends('[include]\n\tpath = more\n'+set(false),{more:set(true)}),false);
+ assert.equal(await sends(set(true)+'[includeIf "gitdir:/x/"]\n\tpath = more\n',{more:set(false)}),true,'whether the condition holds is not known');
+});
+
+test('a formatter told what to leave out, or given a folder by name, is not held to its usual exceptions',async t=>{
+ const {w,run}=await project(t,{rules:['generated/**','src/target/**','app/vendor/**','target/**'].map(target=>deny(target)),files:['src/a.py','generated/y.py','src/target/mod.rs','target/a.rs','app/vendor/a.rb']});
+ await w.$.fs.write(w.root+'/.gitignore','generated/\n');
+ await all(run,'runs',['black .','ruff format','ruff check --fix .','ruff format src']);
+ await all(run,'asks each time',['black --exclude x .','ruff format --no-respect-gitignore','ruff check --fix --config x.toml .','black . generated','ruff format generated','black *','cargo fmt','cargo clippy --fix','rubocop -a']);
+});
+
+test('a rule that names a command does not read the name of a table, a host or a second command',async t=>{
+ const {run}=await project(t,{rules:[deny('*prod*','db.drop')]});
+ await all(run,'asks',['psql -h prod-ro -c "drop table scratch"']);await all(run,'blocked',['psql -h ro -c "drop table prod_users"',`mongosh --eval "db['prod_users'].drop()"`]);
+});
+
+test('hundreds of commands in one call, and a very long value in a file, are read in good time',async t=>{
+ const {w,run}=await project(t,{rules:[deny('apt*','system.sudo')]}),lines=text=>Array.from({length:400},(_,i)=>text+i).join('\n');
+ await w.$.fs.write(w.root+'/.env','KEY='+'a'.repeat(200000)+'\n');
+ for(const command of [lines('sudo yum install p'),lines('npm publish ./p'),lines('sudo apt-get install p'),'export $(cat .env) && ls']){
+  const start=performance.now();await run(command);assert.ok(performance.now()-start<2500,command.slice(0,30)+' '+Math.round(performance.now()-start)+' ms');
+ }
+});
+
+test('a patch that is a link is not read: it can lead elsewhere by the time it is applied',async t=>{
+ const {w,run}=await project(t,{rules:[deny('secrets/**')],files:['src/a.js','secrets/k'],links:{'link.patch':'fix.patch'}});await w.$.fs.write(w.root+'/fix.patch',changeOf('src/a.js'));
+ await all(run,'runs',['git apply fix.patch']);await all(run,'asks each time',['git apply link.patch','patch -p1 < link.patch']);
 });
 
 test('patch writes the file it names or its output, and only looks with a trial option',async t=>{
@@ -788,6 +991,80 @@ test('formatter approval respects a literal directory exclusion in Prettier’s 
  await all(run,'asks*',['prettier --write .']);
 });
 
+test('formatters of every language are held to the rules, and only where they rewrite',async t=>{
+ const files=['src/a.ts','src/a.py','src/a.go','src/a.rs','src/n/b.md','lib/a.ts','lib/a.py','.claude/settings.json','x.md'],{run}=await project(t,{rules:[deny('src/**')],files});
+ await all(run,'asks each time',['black .','python -m black .','python3 -m ruff format src','uv run black src','ruff format src','ruff check --fix','uvx ruff check --fix .','gofmt -w .','go fmt ./...','goimports -local github.com/x -w .','biome check --write src',
+  'npx @biomejs/biome format --write','cargo fmt','cargo +nightly fmt','cargo clippy --fix','isort .','deno fmt','markdownlint-cli2 --fix "**/*.md"']);
+ await all(run,'blocked',['black src/a.py','gofmt -w src/a.go','rustfmt src/a.rs','clang-format -i src/a.c']);
+ // A pattern in quotes is read by the formatter, not by the shell.
+ await all(run,'asks each time',['prettier --write "**/*.ts"','eslint --fix "**/*.md"','eslint --fix "**/*.{js,ts}"','prettier --write "{src,lib}/**/*.ts"','prettier --write "*/*.ts"']);
+ await all(run,'runs',['prettier --write "lib/**/*.ts"','prettier --write "*.md"','prettier --write "{lib,docs}/**/*.ts"','prettier --write lib "!src/**"','stylelint --fix "**/*.css"','eslint --fix "lib/**/*.ts"']);
+ await all(run,'runs',['black --check .','black lib','ruff format --check src','ruff check src','gofmt -l .','biome check src','cargo fmt -- --check','cargo clippy','prettier --check "**/*.ts"','isort --check-only .','terraform fmt','go vet ./...','golangci-lint run','rustfmt --check src/a.rs']);
+ const plain=await project(t,{files});await all(plain.run,'runs',['black .','cargo fmt','biome check --write','prettier --write "**/*.json"','prettier --write "**/*"']);await all(plain.run,'asks',['biome format --write .claude/settings.json']);
+ // What .gitignore leaves out: Prettier since version 3, Ruff and Black go by it.
+ const built=await project(t,{rules:[deny('dist/**')],files:['dist/a.js','dist/a.py','src/a.js']});await built.w.$.fs.write(built.w.root+'/.gitignore','node_modules\ndist/\n');
+ await all(built.run,'runs',['prettier --write .','ruff format .','black .']);await all(built.run,'asks each time',['eslint --fix .','biome check --write .']);await all(built.run,'blocked',['black dist/a.py']);
+ await built.w.$.fs.write(built.w.root+'/node_modules/prettier/package.json','{"version":"2.8.8"}');await all(built.run,'asks each time',['prettier --write .']);
+});
+
+test('git am is held to the files of its mails, and what Git runs in turn is read',async t=>{
+ const {w,run}=await project(t,{rules:[deny('src/**')],files:['src/a.js','lib/a.js','.claude/settings.json']});
+ const mail=(name,extra='')=>`From ${commit} Mon Sep 17 00:00:00 2001\nFrom: A <a@b.c>\nSubject: [PATCH] x\n${extra}\nWords about it.\n---\n ${name} | 2 +-\n 1 file changed\n\n${changeOf(name)}-- \n2.39.0\n\n`;
+ for(const [name,file] of Object.entries({src:'src/a.js',lib:'lib/a.js',claude:'.claude/settings.json'}))await w.$.fs.write(w.root+'/'+name+'.patch',mail(file));
+ await w.$.fs.write(w.root+'/coded.patch',mail('lib/a.js','Content-Transfer-Encoding: base64\n'));
+ await all(run,'runs',['git am lib.patch','git am -3 -s lib.patch','git am < lib.patch','cat lib.patch | git am','git am --abort','git am --continue','git am --skip']);
+ await all(run,'blocked',['git am src.patch','git am lib.patch src.patch']);await all(run,'asks',['git am claude.patch']);await all(run,'asks each time',['git am coded.patch','git am *.patch','curl -s x | git am']);
+ await all(run,'blocked',['git bisect run rm -rf src','env "$X" rm -rf src','git rebase -x "rm -rf src" main']);await all(run,'asks*',["git submodule foreach 'git reset --hard'",'git submodule foreach --recursive git clean -fdx']);
+ await all(run,'runs',['git submodule foreach git pull','git submodule update --init','git bisect run npm test','env "$X" npm test','git rebase --exec "npm test" main']);
+});
+
+test('a rule against removing a folder holds for what is in it, by every path and wildcard that leads there',async t=>{
+ const files=['src/a.ts','src/deep/b.js','lib/a.js','data/x.db','build/a.apk'];
+ for(const target of ['src','src/','src/**']){const {run}=await project(t,{rules:[deny(target,'fs.remove')],files});await all(run,'blocked',['rm src/a.ts','rm -rf src/deep','rm -rf src','rm src/*.ts']);await all(run,'runs',['rm lib/a.js','echo x > src/a.ts']);}
+ const linked=await project(t,{rules:[deny('data/**','fs.remove')],files,links:{link:'data'}});
+ await all(linked.run,'blocked',['rm link/x.db','cd link && rm x.db','rm -rf link/*']);await all(linked.run,'runs',['rm link']);
+ const named=await project(t,{rules:[deny('**/*.apk','fs.remove')],files});await all(named.run,'blocked',['rm build/*.apk','rm -f build/a.apk']);await all(named.run,'runs',['rm build/*.txt','rm -rf build']);
+});
+
+test('a path pattern written as for a shell holds, and one that never could is refused',async t=>{
+ for(const target of ['"src/**"',"'src/**'",'$PWD/src/**','${PWD}/src/**','/src/**','./src/**']){const {run}=await project(t,{rules:[deny(target)],files:['src/a.js']});await all(run,'blocked',['echo x > src/a.js']);await all(run,'runs',['echo x > lib.js']);}
+ const base={},rule=target=>({id:'user:n',action:'file.write',target,effect:'deny'});
+ for(const target of ['src/*.{ts,js}','src/?.ts','src/**, docs/**'])assert.throws(()=>createUserRule(base,rule(target)),/Unsupported target pattern/,target);
+ for(const target of ['src/[id].tsx','a, b.txt','src/{slug}.js'])assert.equal(createUserRule(base,rule(target)).rules[0].target,target);
+ // One saved before still loads.
+ assert.ok(listRules({rules:[rule('src/?.ts')]}).some(item=>item.id==='user:n'));
+ for(const [action,target,command,other] of [['deploy.publish','vercel*','npx vercel --prod','npm publish'],['system.sudo','apt*','sudo apt install x','sudo ls']]){
+  const {run}=await project(t,{rules:[deny(target,action)]});await all(run,'blocked',[command]);await all(run,'asks',[other]);}
+ const slow=await project(t,{rules:[deny('*a*a*a*a*a*b','bash.command')]}),from=performance.now();await all(slow.run,'runs',['echo '+'a'.repeat(5000)]);assert.ok(performance.now()-from<1500);
+ await all((await project(t,{rules:[deny('rm *','bash.command')]})).run,'blocked',['/bin/rm x','rm x','sudo /bin/rm x']);
+});
+
+test('the file rule sees an output option accepted by older curl',async t=>{
+ const {run}=await project(t,{rules:[deny('src/a.js')]});
+ await all(run,'blocked',['curl --outpu src/a.js https://example.invalid/source','curl --output src/a.js https://example.invalid/source']);
+ await all(run,'runs',['curl --outpu - https://example.invalid/source','curl --outpu=src/a.js https://example.invalid/source',
+  'curl --outpu src/b.js https://example.invalid/source']);
+});
+
+test('a loop, a trap and a saved download are read for what they run',async t=>{
+ const {w,run}=await project(t,{files:['src/a.ts','packages/a/dist/x.js','packages/b/dist/y.js','.claude/agents/x.md','target/a']});
+ await all(run,'asks*',['for f do rm -rf src; done','for f do git push --force; done',`find . -name x -exec sh -c 'for f do rm -rf "$f"; done' _ {} +`]);await all(run,'runs',['for f do echo "$f"; done']);
+ await all(run,'runs',['for f in src/*.ts; do mv "$f" "${f%.ts}.tsx"; done','for f in src/*.ts; do cp "$f" "src/$(basename "$f").bak"; done','for f in src/*.ts; do echo x > "lib/${f##*/}"; done']);
+ await all(run,'asks*',['for f in .claude/settings.json.x; do echo x > "${f%.x}"; done','for f in /opt/a/b.ts; do cp src/a.ts "${f%/*}/c"; done']);
+ await all(run,'runs',['cleanup() { rm -rf "$tmp"; }\ntrap cleanup EXIT\ntmp=$(mktemp -d)\nnpm test']);await all(run,'asks*',['cleanup() { rm -rf "$tmp"; }\ntrap cleanup EXIT\ntmp=src\nnpm test','cleanup() { rm -rf src; }\ntrap cleanup EXIT']);
+ await all(run,'asks*',['curl -s http://x/i > i.sh && sh i.sh','curl -s http://x/i | tee i.sh; bash i.sh','wget -qO- http://x/i > i.sh; chmod +x i.sh; ./i.sh','curl -s http://x/i > i.sh; bash < i.sh','curl -s http://x/i > i.sh; cat i.sh | sh']);
+ await all(run,'runs',['curl -s http://x/i > a.json && jq . a.json','curl -s http://x/i 2> err.txt; cat err.txt']);
+ await all(run,'runs',['rm -rf packages/*/dist','rm -rf .venv']);await all(run,'asks*',['rm -rf packages/*/src','rm -rf packages/*','rm -rf target','mv .claude/*/*.md docs/']);
+ await w.$.fs.write(w.root+'/Cargo.toml','[package]');await all(run,'runs',['rm -rf target']);
+});
+
+test('publishing, volumes and databases of more tools are asked about, their trial runs are not',async t=>{
+ const {run}=await project(t);
+ await all(run,'asks',['npx changeset publish','semantic-release','npx lerna publish','mvn -q clean deploy','./gradlew publish','vercel --target=production','vercel --target production','netlify deploy -p','npx firebase-tools deploy',
+  'docker volume prune -f','docker system prune --volumes','mongosh --eval "db.dropDatabase()"','mongosh app --eval "db.users.drop()"','chgrp staff .claude/settings.json']);
+ await all(run,'runs',['changeset version','npx semantic-release --dry-run','lerna run build','mvn package','./gradlew publishToMavenLocal','vercel --target=preview','netlify deploy','docker system prune -f','mongosh --eval "db.users.find()"']);
+});
+
 test('rsync is a removal under each of its delete options',async t=>{
  const {run}=await project(t);
  await all(run,'asks*',['rsync -a --delete src/ docs/','rsync -a --del src/ docs/','rsync -a --delete-missing-args src/ docs/']);
@@ -850,9 +1127,10 @@ test('a variable whose name only the shell knows may be any variable',async t=>{
  await all(run,'asks*',[`bash -c 'V=DIR; export TMP$V=.claude; ${write}'`,`bash -c 'declare -x "TMP\${V}"=.claude; ${write}'`,`V=DIR; declare TMP$V=.claude; ${write}`,`V=DIR; printf -v TMP$V .claude; ${write}`,`V=DIR; read TMP$V <<< .claude; ${write}`,`V=DIR; read -r "TMP$V" <<< .claude; ${write}`,`V=DIR; command export TMP$V=.claude; ${write}`,`builtin export TMP"DIR"=.claude; ${write}`,`D=/tmp/a; command export D=.claude; echo x > $D/settings.json`,`D=/tmp/a; builtin source ./env.sh; echo x > $D/settings.json`,
   `command -p export TMP"DIR"=.claude; ${write}`,`command -- export TMP$V=.claude; ${write}`,`command -p . ./env.sh; ${write}`,`A=1 eval "$X"; ${write}`,`V=TMP"DIR"=.claude; export "$V"; ${write}`,`V=TMP"DIR"=.claude; export $V; ${write}`,`V=TMP"DIR"=.claude; declare -x "$V"; ${write}`,
   `export "\${A[@]}"; ${write}`,`declare -n R=TMP$V; R=.claude; ${write}`,`typeset -n R=$X; R=.claude; ${write}`,`declare -n R=D; D=/tmp/a; R=.claude; echo x > $D/settings.json`,`V=WD; export P$V=.claude; echo x > $PWD/settings.json`,`export P"W"D=.claude; echo x > $PWD/settings.json`,`export H"OM"E=.claude; echo x > $HOME/settings.json`,`V=DIR; declare -p A TMP$V=.claude; ${write}`,`wait -n -p TMP"DIR"; ${write}`,`export $(echo TMP"DIR"=.claude); ${write}`,`export $(cat <<< TMP"DIR"=.claude); ${write}`,
+  `while read -r line; do export "$line"; done <<< TMP"DIR"=.claude; ${write}`,`echo TMP"DIR"=.claude > e; while read -r line; do export "$line"; done < e; ${write}`,`while read -r line; do export "$line$X"; done < .env; ${write}`,`while read -r line; do export "$line"; done < <(echo TMP"DIR"=.claude); ${write}`,
   `D=/tmp/a; V=D; export $V=.claude; echo x > $D/settings.json`,`D=/tmp/a; for V in D; do echo x > $D/settings.json; export $V=.claude; done`]);
  await all(run,'runs',['curl -s "$BASE/api?page=1" > $TMPDIR/out.json','curl -s $URL?x=1 -o $TMPDIR/out.json','psql "$DB?sslmode=require" -c "select 1" > $TMPDIR/x','echo "$A=$B" > $TMPDIR/x','$BIN/run --a=b > $TMPDIR/log','printf "%s=%s" "$A" "$B" > $TMPDIR/x',
-  'export A="$B" && npm test > $TMPDIR/x','read -p "$PROMPT" answer; echo x > $TMPDIR/x','command -v node; echo x > $TMPDIR/x','command -p ls; echo x > $TMPDIR/x','echo "$PWD"; echo x > $PWD/src/a.js','export A="$B"; echo x > $PWD/src/a.js','export $(cat .env | xargs); echo x > $PWD/src/a.js','export -n A; echo x > $TMPDIR/x','declare -i N=1; echo x > $TMPDIR/x','declare -p "$A"; echo x > $TMPDIR/x','typeset -f "$F"; echo x > $TMPDIR/x','export A B; echo x > $TMPDIR/x','export $(cat .env | xargs); npm test > $TMPDIR/x','export $(grep -v "^#" .env | xargs) && npm test > $TMPDIR/x',`curl "$BASE/a?b=c" | bash -c 'cat > $TMPDIR/x'`]);
+  'export A="$B" && npm test > $TMPDIR/x','read -p "$PROMPT" answer; echo x > $TMPDIR/x','command -v node; echo x > $TMPDIR/x','command -p ls; echo x > $TMPDIR/x','echo "$PWD"; echo x > $PWD/src/a.js','export A="$B"; echo x > $PWD/src/a.js','export $(cat .env | xargs); echo x > $PWD/src/a.js','export -n A; echo x > $TMPDIR/x','declare -i N=1; echo x > $TMPDIR/x','declare -p "$A"; echo x > $TMPDIR/x','typeset -f "$F"; echo x > $TMPDIR/x','export A B; echo x > $TMPDIR/x','export $(cat .env | xargs); npm test > $TMPDIR/x','export $(< .env); npm test > $TMPDIR/x',`while IFS='=' read -r k v; do export "$k=$v"; done < .env; npm test > $TMPDIR/x`,`while read -r line; do export $line; done < <(grep -v '^#' .env); npm test > $TMPDIR/x`,'export $(grep -v "^#" .env | xargs) && npm test > $TMPDIR/x',`curl "$BASE/a?b=c" | bash -c 'cat > $TMPDIR/x'`]);
 });
 
 test('the command after variables that env takes from elsewhere is judged',async t=>{
@@ -878,6 +1156,17 @@ test('the question names a file of a worktree by its path from the folder that i
  await run('cp -R src .claude/worktrees/w/new');assert.match(question,/put into \.claude\/worktrees\/w\/new may/);
  // From inside the worktree its own paths are short.
  await saveProjectSettings(w.$,ctx,{rules:[{...deny('src/**'),effect:'ask'}]});
- assert.equal(await asked({tool:'Write',file_path:tree+'/src/a.js',content:'x'},{...ctx,root:tree}),'file.write on src/a.js');
+ const inside={...ctx,root:ctx.root+'/.claude/worktrees/w'},deep={...ctx,root:ctx.root+'/packages/api'};
+ assert.equal(await asked({tool:'Write',file_path:tree+'/src/a.js',content:'x'},inside),'file.write on src/a.js');
+ // What lies elsewhere in the project has its whole path there: two files never look the same.
+ assert.equal(await asked({tool:'Write',file_path:ctx.root+'/src/a.js',content:'x'},inside),'file.write on '+ctx.root+'/src/a.js');
+ assert.equal(await asked({tool:'Write',file_path:ctx.root+'/.claude/settings.json',content:'x'},inside),'file.protected on '+ctx.root+'/.claude/settings.json');
+ assert.equal(await asked({tool:'Write',file_path:inside.root+'/.claude/settings.json',content:'x'},inside),'file.protected on .claude/settings.json');
+ await w.$.fs.write(deep.root+'/a.js','x');await saveProjectSettings(w.$,ctx,{rules:[{...deny('src/**'),effect:'ask'},{...deny('src/**','fs.remove'),effect:'ask'}]});
+ w.$.session.cwd=async()=>deep.root;
+ assert.match(await asked({tool:'Bash',command:'rm -rf ../../src'},deep),new RegExp('fs\\.remove on '+ctx.root+'/src(?:;|$)'));
+ w.$.session.cwd=async()=>ctx.root;
+ // The project itself is named, not a lone dot that reads as the folder above.
+ assert.equal(await asked({tool:'Bash',command:'git checkout -- .'}),'git.discard on '+ctx.root);
  assert.equal(await asked({tool:'Write',file_path:w.root+'/src/a.js',content:'x'}),'file.write on src/a.js');
 });

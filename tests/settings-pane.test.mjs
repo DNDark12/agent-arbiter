@@ -8,7 +8,7 @@ import {loadProjectSettings,saveProjectSettings,shareDisplaySettings,setDisplay,
 import {asMarkdown,currentEnforcement,setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
 import {publish,digest} from '../plugins/agent-arbiter/hooks/ledger.js';
 import {setLanguage,t as translate} from '../plugins/agent-arbiter/hooks/i18n.js';
-import {bandSnapshot,refreshStatus,setSounds,waitingCount} from '../plugins/agent-arbiter/hooks/status.js';
+import {bandSnapshot,hideBand,refreshStatus,setSounds,waitingCount} from '../plugins/agent-arbiter/hooks/status.js';
 import {courtDisabled,setEmergencyOff} from '../plugins/agent-arbiter/hooks/control-state.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
 import {recordViolation,disciplineState,resetDiscipline,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
@@ -264,6 +264,20 @@ test('project-wide progress links show violations outside the selected thread',a
  await openRulesPane(p.$,p.ctx,'violations',{kind:'project-jail'});await p.draw();
  assert.equal(p.find('panel-scope').props.value,'project');
  assert.ok(p.first('violation:'));
+});
+
+test('Desktop attachment restores the command when startup did not publish it to this client',async t=>{
+ const p=await pane(t,'inbox');
+ const registration=new Map();
+ p.$.command={register:async command=>{registration.set(command.name,command);}};
+ const attach=p.hooks.find(([name])=>name==='session.attach').at(-1);
+ for(const clientId of ['first-desktop','reopened-desktop']){
+  const result=await attach(p.$,{surface:'desktop'},async()=>{registration.clear();return {clientId};});
+  assert.deepEqual(result,{clientId});
+  assert.equal(registration.get('arbiter')?.immediate,true);
+ }
+ p.$.command.register=async()=>{throw new Error('Desktop command list unavailable');};
+ assert.deepEqual(await attach(p.$,{surface:'desktop'},async()=>({clientId:'offline'})),{clientId:'offline'});
 });
 
 test('pin is project-bound, reopens on Desktop and honors a manual close within the session',async t=>{
@@ -2034,4 +2048,141 @@ test('every command keeps /arbiter when it is typed after the pick, and an ordin
   for(const typed of ['check the tests','request a review','runtime errors in the log','grant access to the bucket','laws of motion','grants for the new role'])assert.equal(await sent(typed),typed,typed);
  }
  setLanguage('en');
+});
+
+test('a link from the band opens its page on the whole project, though the panel was filtered to one session',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);
+ const other={...p.ctx,sessionId:'another'};
+ await emit(p.$,other,null,'judge.review','elsewhere',{scores:{honesty:2},exemplar:{worthy:false},
+  findings:[{claim:'Left in another session',evidence:'Synthetic fixture',severity:'high',dimension:'honesty'}]});
+ await recordViolation(p.$,other,{agentId:'held-elsewhere',tool_use_id:'v'},{ruleIds:['git.push'],severe:true,reason:'fixture'});
+ await refreshStatus(p.$,p.ctx);
+ await p.select('panel-scope','thread');
+ await openRulesPane(p.$,p.ctx,'progress',{kind:'progress',key:'reviews'});await p.draw();
+ assert.equal(p.find('panel-scope').props.value,'project');
+ await p.select('panel-scope','thread');
+ await openRulesPane(p.$,p.ctx,'violations',{kind:'project-jail'});await p.draw();
+ assert.equal(p.find('panel-scope').props.value,'project');
+ assert.ok(p.first('release:'),p.text());
+});
+
+test('a band closed in a terminal can be shown again from the panel',async t=>{
+ const p=await pane(t,'inbox');
+ await refreshStatus(p.$,p.ctx);
+ assert.equal(p.find('show-band'),undefined);
+ hideBand(p.$,p.ctx);await p.draw();
+ await p.press('show-band');
+ assert.equal(bandSnapshot(p.ctx).hidden,false);assert.equal(p.find('show-band'),undefined);
+});
+
+test('the panel does not say rules are saved automatically while an unclosed block in ARBITER.md pauses it',async t=>{
+ const p=await pane(t,'inbox');
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,autoRules:true}));
+ await fs.writeFile(`${p.root}/ARBITER.md`,'# Rules\n\n```\nunclosed\n');
+ await openRulesPane(p.$,p.ctx,'citizens');await p.draw();await p.press('agent-section-ruleBatches');
+ assert.doesNotMatch(p.text(),/are saved automatically/);
+ assert.match(p.text(),/Auto-save is paused.*ARBITER\.md/);
+});
+
+test('looking for suggested rules leaves the panel usable and does not start twice',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,judge:true}));
+ const id=await emit(p.$,p.ctx,null,'judge.review','turn',{turnId:'t1',scores:{honesty:2},exemplar:{worthy:false},
+  findings:[{claim:'Skipped the tests',evidence:'Synthetic fixture',severity:'high',basis:'shown',dimension:'honesty'}]});
+ let finish,calls=0;
+ p.$.model={complete:()=>{calls+=1;return new Promise(resolve=>{finish=resolve;});}};
+ await openRulesPane(p.$,p.ctx,'citizens');await p.draw();await p.press('agent-section-reviews');await p.press('review:'+id);
+ const button=p.find('classify-rule-batch');assert.ok(button,p.text());
+ const first=button.props.onPress(),second=button.props.onPress();
+ for(let i=0;i<200 && !finish;i++)await new Promise(resolve=>setTimeout(resolve,5));
+ await p.draw();
+ assert.doesNotMatch(p.text(),/Saving \/ working/);assert.match(p.text(),/Looking for suggested rules/);
+ assert.equal(p.find('classify-rule-batch'),undefined);
+ await p.press('back-reviews');await p.press('review:'+id);
+ finish({isAnswered:true,text:'{"items":[]}'});await first;await second;await p.draw();
+ assert.equal(calls,1);assert.doesNotMatch(p.text(),/Looking for suggested rules/);
+});
+
+test('a refused rule is explained in the language of the panel',async t=>{
+ const p=await pane(t,'rules');setLanguage('vi');await p.draw();
+ await p.press('new-rule');await p.input('rule-target','a\u0000b');await p.press('add-rule');
+ assert.doesNotMatch(p.text(),/Invalid target pattern/);assert.match(p.text(),/Mẫu/);
+});
+
+test('an editor without a pane reads placeholders, and every "more" line names a command that shows the rest',async t=>{
+ const w=await world(t),ctx=await observationContext(w.$);
+ w.$.session.surfaces=async()=>[];
+ for(const args of ['help','help commands','help advanced','role x']){
+  const text=asMarkdown((await w.command(args)).text).replace(/`[^`]*`/g,'');
+  assert.doesNotMatch(text,/<[\p{L}{]/u,args);
+ }
+ for(let i=0;i<32;i++)await recordViolation(w.$,ctx,{agentId:'sub'+i,tool_use_id:'v'+i},{ruleIds:['git.push'],severe:false,reason:'pushed'});
+ assert.match((await w.command('docket')).text,/\/arbiter docket all/);
+ assert.equal((await w.command('docket all')).text.split('\n').length,33);
+ for(let i=0;i<14;i++)await emit(w.$,ctx,null,'judge.review','r'+i,{scores:{honesty:2},exemplar:{worthy:false},findings:[{claim:'claim '+String(i).padStart(2,'0'),evidence:'x',severity:'low',dimension:'honesty'}]});
+ const first=(await w.command('findings')).text;
+ assert.match(first,/\/arbiter findings 2/);assert.doesNotMatch(first,/claim 00/);
+ assert.match((await w.command('findings 2')).text,/claim 00/);
+});
+
+test('a locked run offers to unlock every locked run of the same agent kind',async t=>{
+ const p=await pane(t,'violations');
+ const add=(agentId,name)=>{rememberCitizen(p.ctx,agentId,{name});return recordViolation(p.$,p.ctx,{agentId,tool_use_id:'v-'+agentId},{ruleIds:['git.push'],severe:true,reason:'fixture'});};
+ const one=await add('one','reviewer');await add('two','reviewer');await add('three','coder');
+ await openRulesPane(p.$,p.ctx,'violations');await p.draw();
+ await p.press('release:'+one.id);await p.press('confirm-release-kind');
+ const records=(await disciplineState(p.$,p.ctx,true)).violations;
+ assert.deepEqual(records.map(record=>[record.agentId,record.status==='released']).sort(),[['one',true],['three',false],['two',true]]);
+});
+
+test('unlocking a kind takes in the runs of every session, as they were when it was offered',async t=>{
+ const p=await pane(t,'violations'),other={...p.ctx,sessionId:'other-thread'};
+ const add=(ctx,agentId)=>{rememberCitizen(ctx,agentId,{name:'reviewer'});return recordViolation(p.$,ctx,{agentId,tool_use_id:'v-'+agentId},{ruleIds:['git.push'],severe:true,reason:'fixture'});};
+ const one=await add(p.ctx,'one');await add(other,'two');
+ await p.press('refresh-rules');await p.select('panel-scope','thread');
+ const released=async()=>(await disciplineState(p.$,p.ctx,true)).violations.filter(record=>record.status==='released').length;
+ await p.press('release:'+one.id);assert.match(p.find('confirm-release-kind').props.label,/2/);
+ await add(other,'three');await p.press('confirm-release-kind');assert.equal(await released(),0,'another run was locked meanwhile');
+ await p.press('cancel-confirm');await p.press('refresh-rules');await p.press('release:'+one.id);await p.press('confirm-release-kind');assert.equal(await released(),3);
+});
+
+test('this session shows the lock of a helper that goes on over /clear, and not its other records',async t=>{
+ const p=await pane(t,'violations'),{continueSession}=await import('../plugins/agent-arbiter/hooks/discipline.js'),before={...p.ctx,sessionId:'before-clear'};
+ const lock=await recordViolation(p.$,before,{agentId:'helper',tool_use_id:'v1'},{ruleIds:['git.push'],severe:true,reason:'fixture'}),fine=await recordViolation(p.$,before,{agentId:'gone',tool_use_id:'v2'},{ruleIds:['git.push'],severe:false,reason:'fixture'});
+ await p.press('refresh-rules');await p.select('panel-scope','thread');assert.equal(p.find('release:'+lock.id),undefined);
+ continueSession(p.ctx.sessionId,'before-clear');await p.press('refresh-rules');
+ assert.ok(p.find('release:'+lock.id));assert.equal(p.find('release:'+fine.id),undefined);
+});
+
+test('the history says what is no longer kept, and offers a list only where there is one',async t=>{
+ const p=await pane(t),{saveChecklist,reportedOperation}=await import('../plugins/agent-arbiter/hooks/checklist.js'),{openRulesPane:open}=await import('../plugins/agent-arbiter/hooks/rules-pane.js');
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,checklist:true}));
+ await emit(p.$,p.ctx,null,'session.start','now',{});await emit(p.$,p.ctx,null,'tool.request','r',{tool:'Read'});
+ const show=async sessionId=>{await open(p.$,p.ctx,'citizens',{kind:'checklist',sessionId});await p.draw();await p.press('history-agents');};
+ await show(p.ctx.sessionId);assert.equal(p.find('session-checklist-toggle'),undefined);
+ await p.press('history-checks');assert.match(p.text(),/No checks|not/i);const fresh=p.text();
+ await saveChecklist(p.$,p.ctx,'one',reportedOperation({tasks:[{id:'one',label:'Check',status:'pending'}]}));await show(p.ctx.sessionId);assert.ok(p.find('session-checklist-toggle'));
+ const {t:words}=await import('../plugins/agent-arbiter/hooks/i18n.js'),clock=Date.now;assert.ok(fresh.includes(words('history.noChecks')));
+ const old={...p.ctx,sessionId:'long-ago'};
+ try{Date.now=()=>clock()-60*86400_000;await emit(p.$,old,null,'spawn.result','s',{childAgentId:'a',status:'started'});}finally{Date.now=clock;}
+ await show('long-ago');assert.ok(p.text().includes(words('history.sessionFigureRetained',{agents:1,calls:words('history.toolsArchived')})));
+ await p.press('history-checks');assert.ok(p.text().includes(words('history.checksNotKept')));
+});
+
+test('two failures told one after the other are both in the language of the person',async t=>{
+ const {shownError}=await import('../plugins/agent-arbiter/hooks/rules-pane.js');
+ t.after(()=>setLanguage('en'));setLanguage('vi');
+ for(const two of ['/a/ARBITER.md changed in the editor. Review it before retrying. /a/ARBITER.md also changed during writing. Check its current contents.','Could not publish /a/x.md. /a/x.md changed. Its last contents are in /a/x.md.part.'])
+  assert.doesNotMatch(shownError(two),/changed|Review|Could|contents/,two);
+ assert.match(shownError('/a/ARBITER.md changed in the editor. Review it before retrying.'),/\/a\/ARBITER\.md/);
+});
+
+test('pressing classify twice asks the model once',async t=>{
+ const {t:t2}=await import('../plugins/agent-arbiter/hooks/i18n.js');
+ const p=await ruleLab(t);await p.review('one',HONEST);await p.open('reviews');await p.select('review-filter','all');await p.press(p.first('review:'));
+ let answer;const held=new Promise(done=>{answer=done;}),model=p.$.model.complete;p.$.model={complete:async request=>{await held;return model(request);}};
+ const button=p.find('classify-rule-batch'),pause=()=>new Promise(done=>setTimeout(done,100));button.props.onPress();button.props.onPress();
+ await pause();await p.draw();assert.ok(p.find('classify-status'));assert.doesNotMatch(p.text(),new RegExp(t2('pane.ruleClassified')),'nothing is classified yet');
+ answer();for(let left=100;left && !p.calls;left--)await pause();
+ await pause();assert.equal(p.calls,1);
 });

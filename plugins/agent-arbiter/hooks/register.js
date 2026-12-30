@@ -12,7 +12,7 @@ import { redact, fileMetadata } from './privacy.js';
 import { observationContext as context, configRoot, missingTools, platformSupported } from './context.js';
 import { citizen, bindCitizen } from './citizens.js';
 import { transcriptCoverage, gitSnapshot, gitHead } from './forensics.js';
-import { beginDisciplineCall, rememberCitizen, takeSpawnNote, handbackNoteFor, replacementAllowed, rejectReplacement, beginReplacement, endReplacement } from './discipline.js';
+import {continueSession,sessionsOf, beginDisciplineCall, rememberCitizen, takeSpawnNote, handbackNoteFor, replacementAllowed, rejectReplacement, beginReplacement, endReplacement } from './discipline.js';
 import { setLanguage, t } from './i18n.js';
 import { chime, refreshStatus, setSounds, statusCounts } from './status.js';
 import { disciplineState } from './discipline.js';
@@ -20,9 +20,9 @@ import { reduceReviews } from './judge.js';
 import { rememberBrief, rememberResumed, rememberAgentTurn, rememberMainTurn, addToMainTurn, mainTurnId, noteActivity, beginWrite, resetJudge, takeEvidence, judgeRun, captureHandback } from './judge.js';
 import { briefProfile, effectiveRole } from './roles.js';
 import { maintain, pruneProject, RETENTION_DAYS } from './retention.js';
-import { backgroundOwner, beginActivity, beginWait, carryBackgroundCommands, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, shortLine, startBackgroundCommand } from './notes.js';
+import { backgroundOwner, beginActivity, beginWait, carryBackgroundCommands, endActorActivity, endBackgroundCommand, endedTask, startedTask, taskId, forgetActivity, recordOutputRate, shortLine, seenRunning, startBackgroundCommand } from './notes.js';
 import { settleReviews } from './auto-review.js';
-import { calledNames, chainedChecks, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
+import { calledNames, chainedChecks, combinedResults, checkKind, testCounts, verificationCheck, verificationResult } from './history.js';
 import { CHECKLIST_TOOL, NATIVE_TASKS, checklistSummary, nativeOperation, registerChecklistTool, reportedOperation, saveChecklist } from './checklist.js';
 import { teachMain } from './lessons.js';
 import { reportRuleWarnings, withoutMarker } from './rule-files.js';
@@ -33,7 +33,8 @@ import { globalConfig } from './panel-actions.js';
 const offers = new Map();
 // Session id -> the main agent's lessons that session's conversation already holds ({ key, version }).
 const taughtMain = new Map();
-const COLD_LESSON_WAIT_MS = 750;
+// The first prompt waits this long for a history that is still being read. A session of one prompt has no later one to be taught in.
+const COLD_LESSON_WAIT_MS = 2000;
 const mainRules = new Map(), turnRules = new Map(), agentRules = new Map();
 const deliveryKey = (ctx, key) => JSON.stringify([ctx.projectId, ctx.sessionId, key]);
 function keepDelivery(map, key, value) {
@@ -59,6 +60,9 @@ async function launchedEarlier($, ctx, task) {
 // recorded: false once the person turned Arbiter off here; the count in the band ends all the same.
 function finishTask($, ctx, ended, recorded = true) {
   ctx=backgroundOwner(ctx,ended.task);
+  // An agent or workflow that /clear left running was started in the session before.
+  const started=sessionsOf(ctx.sessionId).find(sessionId=>taskLaunches.has(taskEndKey({...ctx,sessionId},ended.task)));
+  if(started)ctx={...ctx,sessionId:started};
   endBackgroundCommand($, ctx, ended.task);
   if (!recorded || !ctx.mark || courtDisabled()) return;
   const key = taskEndKey(ctx, ended.task);
@@ -84,6 +88,8 @@ let failures = 0;
 function applyGlobalSwitch(rows) {
   const enabled = rows.find(row => row.key === 'agent-arbiter.enabled')?.value;
   if (typeof enabled === 'boolean') setMasterEnabled(enabled);
+  const sounds = rows.find(row => row.key === 'agent-arbiter.sounds')?.value;
+  if (typeof sounds === 'boolean') setSounds(sounds);
 }
 async function syncGlobalSwitch($) {
   try { applyGlobalSwitch(await globalConfig($)); }
@@ -164,8 +170,9 @@ const contexts = new Map(), switchedOff = new Map();
 async function sessionKey($) {
   try { return canonical([await $.session.id(), await $.session.root()]); } catch { return null; }
 }
+// Claude may have moved to another folder since the session was opened: the folder of the session itself pairs them.
 async function clearKey($, e) {
-  return JSON.stringify([await configRoot($), e.cwd]);
+  return JSON.stringify([await configRoot($), await $.session.root().catch(() => null) ?? e.cwd]);
 }
 async function projectContext($) {
   const key = await sessionKey($);
@@ -263,9 +270,11 @@ export const register = (on, options = {}) => {
     } catch { /* Not every host lists its settings. */ }
     try { setLanguage(chosen, ['en', 'vi'].includes(chosen) ? '' : await $.env.get('LC_ALL') || await $.env.get('LANG') || ''); }
     catch { /* English stays the fallback. */ }
+    // Retry a transient startup failure before reading project data. Desktop also registers on attach.
+    try { await registerCommand($).catch(() => registerCommand($)); }
+    catch { /* A missing command registry must not stop collection. */ }
     try {
       try { await shareDisplaySettings($, await context($)); } catch { /* Each project keeps its own until a later session. */ }
-      await registerCommand($);
       if (!await collecting($)) return next(e);
       const ctx = await recording($);
       if (ctx.preferences.checklist) {
@@ -308,8 +317,12 @@ export const register = (on, options = {}) => {
         // If clears overlap, neither new session can be paired with certainty.
         if (previous.until > Date.now()) {
           if (previous.count > 1) keepDelivery(clearing,key,{...previous,count:previous.count-1});
-          else if (previous.id && previous.id !== e.session_id)
+          else if (previous.id && previous.id !== e.session_id) {
+            // What still runs goes on in the new session: commands, and agents with the locks and refusals they have.
+            continueSession(e.session_id, previous.id);
             carryBackgroundCommands({ ...await context($), sessionId: e.session_id }, previous.id);
+            void refreshStatus($, await context($));
+          }
         }
       }
     } catch { /* A progress row must never change the result of clearing a session. */ }
@@ -488,9 +501,13 @@ export const register = (on, options = {}) => {
       if (resuming && resumingTasks.get(resuming) === data.toolCallId) resumingTasks.delete(resuming);
     };
     const calledAt = Date.now();
-    let result, returnedAt;
+    let result, returnedAt, listed = null;
     try {
       result = await next(e); returnedAt = Date.now();
+      // Its place in line is taken as the answer comes: Claude's own list took the calls in that order.
+      if (ctx?.preferences.checklist && !actor && NATIVE_TASKS.has(e.tool)) {
+        listed = recordChecklist($, ctx, key, state => nativeOperation(e, result, state)).catch(() => { /* Leave the original native task operation intact. */ });
+      }
       if(result && !result.deny && !result.isError)handback?.();
     }
     catch (error) {
@@ -502,15 +519,17 @@ export const register = (on, options = {}) => {
       await wrote?.(Boolean(result) && !result.deny && !result.isError);
       if (settle) await settle();
       if (check && result && result.deny === undefined) {
-        const evidence = verificationResult(check, result);
-        outcome = evidence.outcome;
+        const read = verificationResult(check, result);
+        outcome = read.outcome;
         try {
-          const previous = outcome === 'failed' && ctx.preferences.progressSounds ?
+          const previous = outcome === 'failed' && check.key && ctx.preferences.progressSounds ?
             (await readProjectShared($, ctx)).events.findLast(event => event.kind === 'progress.check' &&
               event.sessionId === ctx.sessionId && event.agentId === actor && event.data.key === check.key && event.data.outcome !== 'unknown') : null;
-          await emit($, ctx, actor, 'progress.check', key, { ...check, ...evidence });
+          // A longer command can hold several checks, each with a result of its own.
+          const found = read.reason === 'compound' ? combinedResults(check, e.command, result) : [{ ...check, ...read }];
+          for (const [index, item] of found.entries()) await emit($, ctx, actor, 'progress.check', index ? `${key}:${index}` : key, item);
           try { $.ui.invalidate('ui.render'); } catch { /* The next pane render reads the new check. */ }
-          if (outcome === 'failed' && ctx.preferences.progressSounds && previous?.data.outcome !== 'failed') chime($, 'check-failed');
+          if (outcome === 'failed' && check.key && ctx.preferences.progressSounds && previous?.data.outcome !== 'failed') chime($, 'check-failed');
         }
         catch { /* The original result is authoritative. */ }
         void refreshStatus($, ctx);
@@ -524,6 +543,7 @@ export const register = (on, options = {}) => {
       const received=output?.taskId ?? output?.id ?? e.task_id;
       const status=output?.status==='killed'?'stopped':output?.status;
       if(received===e.task_id && ['completed','failed','stopped'].includes(status))finishTask($,ctx,{task:e.task_id,status});
+      else if(received===e.task_id && ['running','in_progress','pending'].includes(status))seenRunning($,ctx,e.task_id);
     }
     if (ctx && e.tool === 'Bash' && !result.deny && !result.isError) {
       // Sent to the background at once, it has run since the answer; the call before may have waited
@@ -563,12 +583,7 @@ export const register = (on, options = {}) => {
       }
     } catch (error) { await warn($, error); }
     finally { forgetResume(); }
-    if (ctx?.preferences.checklist && !actor && NATIVE_TASKS.has(e.tool)) {
-      try {
-        const op = await nativeOperation(e, result);
-        if (op) await recordChecklist($, ctx, key, op);
-      } catch { /* Leave the original native task operation intact. */ }
-    }
+    await listed;
     return result;
   }).catch(($,e,next)=>next.called?next(e):armed()?{deny:'Agent Arbiter hardened tool gate failed; execution refused.'}:courtDisabled()?next(e):unchecked($,e,next));
 

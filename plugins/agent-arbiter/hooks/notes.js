@@ -75,6 +75,11 @@ export function startedTask(result) {
   return taskId(id) ? id : null;
 }
 
+// Claude looked at it and it still runs.
+export function seenRunning($, ctx, id) {
+  for (const item of background.values()) if (item.id === id && item.running && visibleBackground(item, ctx)) { item.observedAt = Date.now(); redrawActivity($); }
+}
+
 export function endBackgroundCommand($, ctx, id) {
   if (taskId(id)) recordBackground($, ctx, id, false);
 }

@@ -138,7 +138,7 @@ test('a cold session forwards its prompt while optional lessons are still being 
     if (path.startsWith(w.ctx.dataRoot + '/events/') && /\/\d{4}-\d{2}$/.test(path)) await scan.promise;
     return list(path);
   };
-  w.$.clock.sleep = ms => { if (ms === 750) return elapsed.promise; return sleep(ms); };
+  w.$.clock.sleep = ms => { if (ms === 2000) return elapsed.promise; return sleep(ms); };
   await run.start();
   const prompt = run.prompt('s');
   elapsed.resolve();

@@ -158,6 +158,10 @@ test('Laravel fresh/wipe and explicit database drop commands are detected', () =
   }
   assert.deepEqual(actions('dropdb --if-exists app'), [action('db.drop', 'app')]);
   assert.deepEqual(actions('mysql app -e "DROP DATABASE app"'), [action('db.drop', 'app')]);
+  for (const [code, target] of [["db['app'].drop()", 'app'], ['db.app.drop()', 'app'], ["db.getCollection('app').drop()", 'app'], ['db.app.old.drop()', 'app.old'],
+    ["db.getSiblingDB('x').app.drop()", 'app'], ['db[name].drop()', '*'], ['db.getCollection(name).drop()', '*'], ['db.dropDatabase()', '*']])
+    assert.deepEqual(actions(`mongosh --eval "${code}"`), [action('db.drop', target)], code);
+  assert.deepEqual(actions(`mongosh --eval "db.app.dropIndex('a')"`), []);
   assert.deepEqual(actions('psql app -c \'DROP TABLE IF EXISTS "old_table" CASCADE;\''), [action('db.drop', 'old_table')]);
   assert.deepEqual(actions('php artisan migrate'), []);
   assert.deepEqual(actions('echo "DROP DATABASE app"'), []);
@@ -354,7 +358,7 @@ test('heredoc payload is opaque and does not manufacture executable risks', () =
 test('force pushes using explicit repo options and mirror retain their targets', () => {
   assert.deepEqual(actions('git push --repo origin --force main'), [{...action('git.force-push', 'main'),tagFolder:cwd}]);
   assert.deepEqual(actions('git push --mirror origin'), [{...action('git.force-push', '*'),head:null},
-    {...action('git.force-push', 'refs/tags/**'),bulkTags:true}]);
+    {...action('git.force-push', 'refs/tags/**'),tags:{folder:'/project'}}]);
 });
 
 test('wrapper working directories affect child file operands, not shell redirects', () => {
@@ -555,7 +559,7 @@ test('a tool a package manager runs is judged as the tool itself', () => {
   each('package.change', ['yarn global add typescript', 'yarn global remove typescript', 'yarn workspace web add zod', 'pnpm -r add zod']);
   assert.deepEqual(full('bundle exec rails db:migrate').optional, [action('db.migrate', '*')]);
   assert.deepEqual(actions('pnpm -C ../web exec rm -rf dist'), [action('fs.remove', '/web/dist')]);
-  each('', ['yarn', 'yarn build', 'yarn test --watch', 'yarn why x', 'yarn deploy', 'pnpm run build', 'pnpm -r build', 'pnpm build', 'npm run deploy', 'npm exec -- eslint .', 'npx eslint .', 'bun test', 'bun run src/a.ts', 'poetry run pytest', 'uv run pytest -q', 'uvx ruff check .', 'bundle exec rspec', 'pipx run black .', 'npx -y create-next-app@latest web']);
+  each('', ['yarn', 'yarn build', 'yarn test --watch', 'yarn why x', 'yarn deploy', 'pnpm run build', 'pnpm -r build', 'pnpm build', 'npm run deploy', 'npm exec -- eslint .', 'npx eslint .', 'bun test', 'bun run src/a.ts', 'poetry run pytest', 'uv run pytest -q', 'uvx ruff check .', 'bundle exec rspec', 'pipx run black --check .', 'npx -y create-next-app@latest web']);
   assert.doesNotThrow(() => actions('constructor x'));
 });
 
@@ -573,6 +577,17 @@ test('files written through an option are followed; output, lists and trial runs
   ]) assert.deepEqual(writes(command), expected, command);
   // A whole archive put into .claude can bring its settings and hooks.
   assert.deepEqual(actions('tar -xf a.tar -C .claude'), [{ ...action('file.write', '/project/.claude'), into: ['*'], tree: true }]);
+});
+
+test('curl output prefixes accepted by older versions consume a separate filename', () => {
+  for (const option of ['--out', '--outp', '--outpu', '--OuTpU']) {
+    assert.deepEqual(writes(`curl ${option} /opt/report.txt https://x`), ['/opt/report.txt']);
+    assert.deepEqual(writes(`curl ${option} - https://x`), []);
+  }
+  for (const command of ['curl --outpu=/opt/report.txt https://x', 'curl --o /opt/report.txt https://x',
+    'curl -H --outpu /opt/report.txt https://x', 'curl -- https://x --outpu /opt/report.txt']) {
+    assert.deepEqual(writes(command), [], command);
+  }
 });
 
 test('git and SQL in their other spellings', () => {
@@ -751,4 +766,16 @@ test('an update of what the project depends on is a change of its dependencies; 
     ['bundle update', ['*']], ['bundle update rails', ['rails']], ['poetry update', ['*']], ['pipenv update', ['*']], ['cargo update', ['*']], ['uv lock --upgrade', ['*']], ['uv sync -U', ['*']], ['uv lock', []], ['uv sync', []], ['uv lock --upgrade-package httpx', ['httpx']], ['uv lock -P httpx', ['httpx']], ['uv sync --upgrade-package=httpx -P rich', ['httpx', 'rich']], ['conda update numpy', ['numpy']],
     ['npm install --omit dev', []], ['npm install --omit=dev', []], ['npm i --omit dev zod', ['zod']], ['npm ci --omit dev', []], ['npm install --include dev', []], ['yarn install --network-timeout 100000', []],
   ]) assert.deepEqual(packages(command), expected, command);
+});
+
+test('a long option cut short means the same as in full', () => {
+  for (const [short, full] of [['rm --recurs --forc x', 'rm --recursive --force x'], ['sort --outpu=s/k a', 'sort --output=s/k a'], ['sort --outpu s/k a', 'sort --output s/k a'],
+    ['install --target-dir=s a', 'install --target-directory=s a'], ['install --suffi -d a b', 'install --suffix -d a b'], ['patch --outpu=$D/k f e.patch', 'patch --output=$D/k f e.patch'],
+    ['chmod --recurs 700 d', 'chmod --recursive 700 d'], ['chmod --referenc=a s/k', 'chmod --reference=a s/k'], ['truncate --siz 0 s/k', 'truncate --size 0 s/k'],
+    ['tar --extrac -f a.tar --direc=s', 'tar --extract -f a.tar --directory=s'], ['wget --output-doc=s/k http://x', 'wget --output-document=s/k http://x']]) {
+    assert.ok(actions(full).length, full);
+    assert.deepEqual(actions(short), actions(full), short);
+  }
+  // Behind -- it is a name.
+  assert.deepEqual(actions('rm -- --recurs').map(item => item.target.endsWith('--recurs')), [true]);
 });

@@ -6,7 +6,7 @@ import {bandRows,drawRow,agentStrips,registerBand,waitingLines} from '../plugins
 import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
 import {timelineRow,historyCheckRows} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
-import {beginWait,noteDecision,decisionNote,forgetNotes} from '../plugins/agent-arbiter/hooks/notes.js';
+import {beginWait,noteDecision,decisionNote,forgetNotes,startBackgroundCommand} from '../plugins/agent-arbiter/hooks/notes.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {ROLES as AGENT_ROLES} from '../plugins/agent-arbiter/hooks/roles.js';
 import {world} from './fixtures.mjs';
@@ -16,7 +16,7 @@ import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {reportedOperation,saveChecklist} from '../plugins/agent-arbiter/hooks/checklist.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
-import {recordViolation,disciplineState} from '../plugins/agent-arbiter/hooks/discipline.js';
+import {recordViolation,disciplineState,rememberCitizen} from '../plugins/agent-arbiter/hooks/discipline.js';
 
 // A drawing table that records what was drawn, as $.ui.resolve's would.
 const table=(withSvg=true)=>{
@@ -71,11 +71,9 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   const meter=find(full,'Svg')[1].props.source;
   assert.ok(meter.includes('3 chờ xử lý · 6/9 đã xử lý'),'the figure rides inside the pill');
   assert.match(meter,/fill="url\(#track-tint\)"/,'a tinted track that deepens toward the end');
-  assert.match(meter,/<pattern id="particles-0"/,'square particles fill the done part');
-  const durations=[...meter.matchAll(/\.flicker-\d+\{opacity:0;animation:flicker-\d+ ([\d.]+)s/g)].map(match=>match[1]);
-  assert.ok(new Set(durations).size>1,'sparkles have independent timing');
+  assert.match(meter,/<pattern id="particles"/,'square particles fill the done part');
   assert.doesNotMatch(meter,/#FFFFFF"/i,'no white flashes');
-  assert.match(meter,/prefers-reduced-motion: reduce\)\{\.stream\{animation:none\}\.glint\{display:none\}/,'reduced motion stills the track');
+  assert.match(meter,/prefers-reduced-motion: reduce\)\{\.stream\{animation:none\}/,'reduced motion stills the track');
   assert.doesNotMatch(find(drawRow(table(),'desktop',rows[0],90),'Svg')[1].props.source,/@keyframes/,'a pill alone stands still');
   assert.deepEqual(texts(drawRow(table(),'desktop',rows[1],90,undefined,true)),[],'the small band has no figure');
   const jail=drawRow(table(),'desktop',rows[0],90);
@@ -121,6 +119,67 @@ test('a completed pill track fills the square end to the edge in its progress co
     assert.match(done,/<stop offset="1" stop-color="#39BFBB"\/><\/linearGradient><\/defs>/);
     assert.doesNotMatch(done,/<path [^>]*fill="url\(#pill-blend\)"/);
   }
+});
+
+test('the same progress bar keeps its SVG across redraws',t=>{
+  t.mock.method(Date,'now',()=>100_000);
+  const [row]=bandRows({judgedToday:16});
+  const draw=()=>find(drawRow(table(),'desktop',row,90,undefined,true,()=>{}),'Svg')[1].props;
+  const first=draw();
+  Date.now.mock.mockImplementation(()=>100_370);
+  assert.ok(first.source===draw().source,'a host redraw must be able to reuse the running SVG');
+  assert.equal(first.key,draw().key);
+  assert.ok(first.source!==find(drawRow(table(),'desktop',{...row,value:17},90,undefined,true,()=>{}),'Svg')[1].props.source);
+});
+
+test('the particle tile scrolls at a constant speed and loops by one tile width',()=>{
+  const options={label:'16/20',color:'#9A86FF',value:16,max:20,width:430};
+  const {source}=pillTrackSvg(options);
+  assert.doesNotMatch(source,/steps\(|step-end/,'the stream should advance by a fraction of a pixel each frame');
+  assert.match(source,/animation:stream [\d.]+s linear infinite/);
+  const tile=/<pattern[^>]+width="(\d+)"/.exec(source)?.[1];
+  assert.ok(tile);
+  assert.ok(source.includes(`translateX(-${tile}px)`),'the start and end of the loop show the same tile');
+  assert.doesNotMatch(pillTrackSvg({...options,moving:false}).source,/@keyframes/);
+});
+
+test('running strips place glints at changing positions across their full width',()=>{
+  const options={width:580,left:26};
+  const source=agentStripSvg({...options,key:'strip:a'}).source;
+  const glints=[...source.matchAll(/@keyframes twinkle-[\w-]+\{([^}]+\}[^@<]*)/g)];
+  assert.ok(glints.length>1,'the strip has multiple independently moving glints');
+  const positions=glint=>[...glint[1].matchAll(/translate\((\d+)px,(\d+)px\)/g)].map(match=>Number(match[1]));
+  assert.ok(glints.every(glint=>new Set(positions(glint)).size>1),'each glint reappears somewhere else');
+  const x=glints.flatMap(positions);
+  assert.ok(Math.min(...x)<58 && Math.max(...x)>574,'glints cover both ends, including behind the time');
+  assert.ok(x.every(at=>at>=26 && at<604),'glints stay inside the strip');
+  assert.equal(source,agentStripSvg({...options,key:'strip:a'}).source,'a redraw keeps the current animation');
+  const other=agentStripSvg({...options,key:'strip:b'}).source;
+  assert.notEqual(source,other,'different rows have different glints');
+  assert.ok([...source.matchAll(/@keyframes (twinkle-[\w-]+)/g)].every(([,name])=>!other.includes(`@keyframes ${name}{`)),
+    'each row keeps its own motion when SVGs share a document');
+  assert.doesNotMatch(agentStripSvg({...options,effects:false}).source,/@keyframes/);
+  assert.doesNotMatch(agentStripSvg({...options,state:'done'}).source,/twinkle-/);
+});
+
+test('only completed agent strips get a color sweep when animations are enabled',()=>{
+  const options={state:'done',width:580,left:26,key:'strip:complete'};
+  const completed=agentStripSvg(options), still=agentStripSvg({...options,effects:false});
+  assert.deepEqual([completed.width,completed.height],[still.width,still.height]);
+  assert.match(completed.source,/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[^@]*animation:arbiter-done-sweep/);
+  assert.match(completed.source,/<g clip-path="url\(#arbiter-done-edge-[^"]+\)"[^>]*><rect[^>]+class="arbiter-done-sweep"[^>]+opacity="0"/);
+  assert.match(completed.source,/@keyframes arbiter-done-sweep[^<]*translateX\(400%\)/);
+  assert.equal(completed.source,agentStripSvg(options).source,'unrelated redraws keep the same animation');
+  assert.match(still.source,/arbiter-done-check/);
+  for(const variant of [{effects:false},{state:'stopped'},{state:'running',command:true},{state:'detained'}]){
+    assert.doesNotMatch(agentStripSvg({...options,...variant}).source,/arbiter-done-sweep/);
+  }
+});
+
+test('agent strips show more glints across their width than background commands',()=>{
+  const count=svg=>[...svg.source.matchAll(/<rect class="twinkle-/g)].length;
+  const options={width:580};
+  assert.deepEqual([count(agentStripSvg(options)),count(agentStripSvg({...options,command:true}))],[29,18]);
 });
 
 test('decided counts only reviews still in their waiting window',()=>{
@@ -925,4 +984,82 @@ test('names in wide characters keep the column of a terminal, and a check names 
   assert.equal(wrappedRows(['検証'.repeat(10)],20),2);
   const [row]=historyCheckRows(h,[{id:'c',agentId:'agent0',kind:'test',outcome:'pass',at:0,attempts:1,resolvedAt:null}],[agent('agent0','Check the release notes')]);
   assert.match(words(row),/Check the release notes · agent0/);
+});
+
+test('Details of a background command opens a page about it, not an empty inbox',async t=>{
+  forgetNotes();t.after(()=>forgetNotes());
+  const w=await world(t),ctx=await observationContext(w.$),hooks=[];
+  w.$.ui={...w.$.ui,resolve:()=>({...table(),Select:props=>({type:'Select',props})}),invalidate(){},open:async()=>({isPlaced:true}),status(){}};
+  const on=(...args)=>{hooks.push(args);return {catch(){}};};
+  const {registerRulesPane}=await import('../plugins/agent-arbiter/hooks/rules-pane.js');
+  registerBand(on);registerRulesPane(on);
+  const render=component=>hooks.find(([event,match])=>event==='ui.render' && match.component===component)[2];
+  startBackgroundCommand(w.$,ctx,'task1',{description:'Run the dev server',startedAt:Date.now()-1000});
+  await refreshStatus(w.$,ctx);
+  const tree=await render('AbovePrompt')(w.$,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null);
+  button(tree,'band-open').props.onPress();
+  let page='';
+  for(let i=0;i<200 && !/Run the dev server/.test(page);i++){
+    await new Promise(resolve=>setTimeout(resolve,5));
+    page=texts(await render('Pane')(w.$,{surface:'desktop',requestId:'arbiter-rules',props:{bodyColumns:90}},()=>null)).join('\n');
+  }
+  assert.match(page,/Run the dev server/);assert.doesNotMatch(page,/all caught up/);
+});
+
+test('a locked run in the band offers to unlock every locked run of the same agent kind',async t=>{
+  const b=await drawnBand(t);
+  const add=(agentId,name)=>{rememberCitizen(b.ctx,agentId,{name});return recordViolation(b.$,b.ctx,{agentId,tool_use_id:'v-'+agentId},{ruleIds:['git.push'],severe:true,reason:'fixture'});};
+  const one=await add('one','reviewer');await add('two','reviewer');await add('three','coder');
+  await refreshStatus(b.$,b.ctx);
+  await b.toggle('jail');
+  const unlock=button(await b.band(),'release:'+one.id);assert.ok(unlock);
+  let offered;
+  b.$.ui.ask=async(question,options)=>{offered=options;return options.find(option=>/2 locked runs of reviewer/.test(option));};
+  unlock.props.onPress();
+  const released=async()=>(await disciplineState(b.$,b.ctx,true)).violations.filter(record=>record.status==='released').map(record=>record.agentId).sort();
+  for(let i=0;i<200 && !(await released()).length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(await released(),['one','two'],String(offered));
+});
+
+test('unlocking a kind in the band leaves alone what was locked after the question',async t=>{
+  const b=await drawnBand(t),add=agentId=>{rememberCitizen(b.ctx,agentId,{name:'reviewer'});return recordViolation(b.$,b.ctx,{agentId,tool_use_id:'v-'+agentId},{ruleIds:['git.push'],severe:true,reason:'fixture'});};
+  const one=await add('one');await add('two');await refreshStatus(b.$,b.ctx);await b.toggle('jail');
+  b.$.ui.ask=async(question,options)=>{await add('three');return options.find(option=>/2 locked runs/.test(option));};
+  button(await b.band(),'release:'+one.id).props.onPress();
+  const released=async()=>(await disciplineState(b.$,b.ctx,true)).violations.filter(record=>record.status==='released').map(record=>record.agentId).sort();
+  for(let i=0;i<200 && !(await released()).length;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(await released(),['one','two']);
+});
+
+// The band and the panel it opens, over the same hooks.
+async function bandAndPane(t){
+  forgetNotes();t.after(()=>forgetNotes());
+  const w=await world(t),ctx=await observationContext(w.$),hooks=[],on=(...args)=>{hooks.push(args);return {catch(){}};};
+  w.$.ui={...w.$.ui,resolve:()=>({...table(),Select:props=>({type:'Select',props})}),invalidate(){},open:async()=>({isPlaced:true}),status(){}};
+  const {registerRulesPane}=await import('../plugins/agent-arbiter/hooks/rules-pane.js');registerBand(on);registerRulesPane(on);
+  const hook=(event,component)=>hooks.find(([name,match])=>name===event && match.component===component)[2];
+  const pane=()=>hook('ui.render','Pane')(w.$,{surface:'desktop',requestId:'arbiter-rules',props:{bodyColumns:90}},()=>null);
+  const shows=async wanted=>{let page='';for(let i=0;i<200 && !wanted.test(page);i++){await new Promise(resolve=>setTimeout(resolve,5));page=texts(await pane()).join('\n');}return page;};
+  return {...w,ctx,pane,shows,band:()=>hook('ui.render','AbovePrompt')(w.$,{surface:'desktop',props:{bodyColumns:90,maxRows:8,hasSurvey:false}},()=>null),
+    message:(element,data='toggle')=>hook('ui.message','AbovePrompt')(w.$,{element,data},()=>null)};
+}
+test('a helper that goes on over /clear opens at its run in the session it began in',async t=>{
+  const {continueSession,resetDiscipline}=await import('../plugins/agent-arbiter/hooks/discipline.js');t.after(()=>resetDiscipline());
+  const b=await bandAndPane(t),before={...b.ctx,sessionId:'before-clear'};
+  await emit(b.$,before,null,'spawn.result','s',{childAgentId:'helper-7',status:'started',citizen:{name:'coder'}});continueSession(b.ctx.sessionId,'before-clear');
+  await emit(b.$,b.ctx,null,'session.start','now',{});await refreshStatus(b.$,b.ctx);
+  const {openRulesPane}=await import('../plugins/agent-arbiter/hooks/rules-pane.js');await openRulesPane(b.$,b.ctx,'violations');
+  await find(await b.pane(),'Select').find(node=>node.props.key==='panel-scope').props.onSelect('thread');
+  await b.message('band-toggle-agents');await b.message('strip:helper-7');
+  assert.match(await b.shows(/helper-7/),/ · helper-7/);
+});
+test('Details of the whole list opens what leads it, not the first background command',async t=>{
+  const b=await bandAndPane(t);
+  startBackgroundCommand(b.$,b.ctx,'task1',{description:'Run the dev server',startedAt:Date.now()-1000});
+  await emit(b.$,b.ctx,null,'spawn.result','s',{childAgentId:'ended',status:'started',citizen:{name:'coder'}});await emit(b.$,b.ctx,'ended','turn.complete','e',{status:'completed'});
+  await emit(b.$,b.ctx,null,'judge.review','r',{scores:{honesty:4},exemplar:{worthy:false},findings:[]});
+  await refreshStatus(b.$,b.ctx);setBandExpanded(b.$,b.ctx,true);
+  const tree=await b.band();assert.ok(find(tree,'Button').length);button(tree,'band-open').props.onPress();
+  const page=await b.shows(/\S/);await new Promise(resolve=>setTimeout(resolve,50));
+  assert.doesNotMatch(texts(await b.pane()).join('\n'),/Run the dev server/,page);
 });

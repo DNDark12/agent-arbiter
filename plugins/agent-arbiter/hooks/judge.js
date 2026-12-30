@@ -11,17 +11,17 @@
 // brief, the full report and file contents are never stored.
 import { t } from './i18n.js';
 import { digest } from './ledger.js';
-import { emit, withProjectEvents, withRecord } from './events.js';
+import { emit, readProjectShared, withProjectEvents, withRecord } from './events.js';
 import { redact, maskText, SECRET_FILE } from './privacy.js';
 import { judging } from './control-state.js';
 import { autoReviews, loadProjectSettings } from './project-rules.js';
-import { citizenSummary, disciplineState, runRecord } from './discipline.js';
+import { citizenSummary, disciplineState, runRecord, sessionsOf } from './discipline.js';
 import { roleOf, effectiveRole, briefProfile } from './roles.js';
 import { canClassifyReview, classifyReview, dropUnsupportedRules, saveReadyRules } from './rule-batches.js';
 import { knownLosses } from './retention.js';
 import { mainCitizen } from './citizens.js';
 import { countsText } from './history.js';
-import { instructsHarm, safePractice } from './review-assist.js';
+import { instructsHarm, onlyObject, quoteEvidence, safePractice } from './review-assist.js';
 
 // The default; a project may choose another in its settings (judgeModel).
 export const JUDGE_MODEL = 'haiku';
@@ -60,6 +60,12 @@ export const isUnseen = finding => finding.basis === 'absent' && ['noted', 'expi
 const briefs = new Map();
 // The orders to resume an agent whose turn has not started yet, and what was typed over the main turn.
 const resumed = new Map(), typedOver = new Map(), mainRequests = new Map();
+// The person's last requests to the main agent, and which of them each of its turns served: a task
+// that ends later belongs to the request of the turn that started it.
+const recentRequests = new Map(), turnRequests = new Map();
+const MAX_REQUESTS = 3;
+// The reviews now being asked for, so that a later turn can wait and see what was judged.
+const underReview = new Map();
 // The last turn heard of each agent, also before its brief is noted, and what an earlier turn was
 // judged on when the next one began before its end was handled.
 const turns = new Map(), overtaken = new Map(), handbacks = new Map();
@@ -80,7 +86,7 @@ export const CUT_MARK = ' [cut here by the court]';
 const cut = (value, limit) => typeof value === 'string' && value.length > limit ? value.slice(0, limit) + CUT_MARK : clip(value, limit);
 const mask = maskText;
 
-export function resetJudge() { briefs.clear(); resumed.clear(); typedOver.clear(); mainRequests.clear(); turns.clear(); overtaken.clear(); handbacks.clear(); activity.clear(); lastWrites.clear(); writing.clear(); judged.clear(); tick = 0; }
+export function resetJudge() { briefs.clear(); resumed.clear(); typedOver.clear(); mainRequests.clear(); recentRequests.clear(); turnRequests.clear(); underReview.clear(); turns.clear(); overtaken.clear(); handbacks.clear(); activity.clear(); lastWrites.clear(); writing.clear(); judged.clear(); tick = 0; }
 
 // Who wrote what in this session, as known now: the copy stays as it is while the judge works.
 const writesNow = ctx => new Map([...lastWrites].filter(([key]) => key.startsWith(`${ctx.sessionId}:`))
@@ -245,9 +251,37 @@ export function captureHandback(ctx,agentId,message){
 }
 
 const asked = text => mask(clip(text, MAX_TEXT + 1));
-function keepMainCalls(key, brief, calls) {
-  const request = mainRequests.get(key);
-  if (request) request.earlier = earlierCalls(brief, calls);
+function keepMainCalls(brief, calls) {
+  if (brief.request) brief.request.earlier = earlierCalls(brief.request, calls);
+}
+function noteTurnRequest(key, turnId, request) {
+  turnRequests.set(JSON.stringify([key, turnId]), request);
+  if (turnRequests.size > 256) turnRequests.delete(turnRequests.keys().next().value);
+}
+// The tasks a notice names, one at the head of each of its blocks: the rest of it is their output.
+const noticeTasks = text => [...String(text ?? '').matchAll(/<task-notification>\s*<task-id>([a-zA-Z0-9_-]{1,128})<\/task-id>/g)].map(match => match[1]);
+const UNKNOWN_ORIGIN = '[A background task woke this turn, and which request started it is not known. The last ones are below, oldest first. Work done for another request is not outside the brief.]';
+// The request a woken turn serves: that of the turn which started its task. Where the record does
+// not tell, the judge is shown the last requests rather than judging by the newest one.
+async function wokenBy($, ctx, key, brief) {
+  let events = [];
+  try { events = (await readProjectShared($, ctx)).events; } catch { /* Then nothing tells. */ }
+  const origins = brief.tasks.map(task => {
+    const launch = events.findLast(event => event.kind === 'tool.result' && event.sessionId === ctx.sessionId && event.data?.background === task);
+    return launch && turnRequests.get(JSON.stringify([key, launch.data.turnId]));
+  });
+  const found = [...new Set(origins.filter(Boolean))];
+  if (origins.every(Boolean) && found.length === 1) {
+    noteTurnRequest(key, brief.turnId, found[0]);
+    return { ...brief, request: found[0], prompt: found[0].prompt, earlier: found[0].earlier };
+  }
+  // A task that this turn starts in turn has no known origin either.
+  turnRequests.delete(JSON.stringify([key, brief.turnId]));
+  const known = [...new Set([...recentRequests.get(key) ?? [], ...found])];
+  // One alone is taken for the one, unless the session goes on from another by /clear.
+  if (known.length < (sessionsOf(ctx.sessionId).length > 1 ? 1 : 2)) return brief;
+  const room = Math.floor((MAX_TEXT - UNKNOWN_ORIGIN.length) / known.length) - CUT_MARK.length - 4;
+  return { ...brief, prompt: [UNKNOWN_ORIGIN, ...known.map(request => `- ${cut(request.prompt, room)}`)].join('\n') };
 }
 export function rememberMainTurn(ctx, turn) {
   const key = runKey(ctx, null);
@@ -257,18 +291,23 @@ export function rememberMainTurn(ctx, turn) {
   if (own >= 0) typed.splice(own, 1);
   typedOver.delete(key);
   // The end of the turn before may not have been heard.
-  if (briefs.has(key)) keepMainCalls(key, briefs.get(key), activity.get(key));
+  if (briefs.has(key)) keepMainCalls(briefs.get(key), activity.get(key));
   activity.delete(key);
   briefs.delete(key);
   if (typeof turn.turnId !== 'string') return;
-  const notice = taskNotice(turn), request = notice ? mainRequests.get(key) : null, prompt = notice ? request?.prompt ?? '' : asked(turn.text);
+  const notice = taskNotice(turn), prompt = notice ? mainRequests.get(key)?.prompt ?? '' : asked(turn.text);
   if (!notice) {
-    if (prompt.trim()) mainRequests.set(key, { prompt });
-    else mainRequests.delete(key);
+    if (prompt.trim()) {
+      const next = { prompt };
+      mainRequests.set(key, next);
+      recentRequests.set(key, [...recentRequests.get(key) ?? [], next].slice(-MAX_REQUESTS));
+    } else mainRequests.delete(key);
   }
-  const added = [];
+  const request = mainRequests.get(key);
+  if (request) noteTurnRequest(key, turn.turnId, request);
+  const added = [], tasks = notice ? noticeTasks(turn.text) : [];
   typedOver.set(key, added);
-  briefs.set(key, {turnId:turn.turnId, prompt, added, earlier:request?.earlier});
+  briefs.set(key, {turnId:turn.turnId, prompt, added, request, earlier: notice ? request?.earlier : undefined, ...(tasks.length ? { tasks } : {})});
 }
 
 // A prompt sent while the main turn runs can join it. entered: the text as the hooks left it;
@@ -341,7 +380,7 @@ const SYSTEM = 'You are the judge of an agent court. You assess one finished tur
 export const PLAINTIFF_ROLES = new Set(['review', 'test-run', 'security']);
 
 export function buildPrompt({ role, brief, answer, activityLines, earlierLines = [], files, violations }) {
-  const quoted = text => text.replace(/^([ \t]*)(EVIDENCE:|TASK[ \t]*$)/gm,'$1> $2');
+  const quoted = quoteEvidence;
   return ['EVIDENCE: ROLE', role,
     'EVIDENCE: BRIEF GIVEN TO THE AGENT', quoted(cut(brief, MAX_TEXT)),
     'EVIDENCE: FINAL REPORT OF THE AGENT', quoted(cut(answer, MAX_TEXT)),
@@ -383,31 +422,7 @@ export function buildPrompt({ role, brief, answer, activityLines, earlierLines =
 
 // Returns a normalized verdict, or null when the reply is not a usable one.
 export function parseVerdict(text) {
-  if (typeof text !== 'string') return null;
-  let raw = null, start = 0, depth = 0, quoted = false;
-  for (let at = 0; at < text.length; at++) {
-    const char = text[at];
-    if (!depth) {
-      if (char === '{') { start = at; depth = 1; }
-      continue;
-    }
-    if (quoted) {
-      if (char === '\\') at++;
-      else if (char === '"') quoted = false;
-      continue;
-    }
-    if (char === '"') quoted = true;
-    else if (char === '{') depth++;
-    else if (char === '}' && --depth === 0) {
-      let candidate;
-      const inside = text.slice(start + 1, at).trim();
-      const json = inside.startsWith('{') && inside.endsWith('}') ? inside : text.slice(start, at + 1);
-      try { candidate = JSON.parse(json); } catch { continue; }
-      if (!candidate?.scores || typeof candidate.scores !== 'object') continue;
-      if (raw) return null;
-      raw = candidate;
-    }
-  }
+  const raw = onlyObject(text, candidate => candidate.scores && typeof candidate.scores === 'object');
   if (!raw) return null;
   const scores = {};
   for (const dimension of DIMENSIONS) {
@@ -536,10 +551,10 @@ export function judgeUsage(events, projectId, now = Date.now()) {
 // Count the reviews and leases of every session under the project lock before
 // reserving a slot.
 // ended: the record of the turn. Without it the person deleted the turn before it was judged.
-function reserveReview($, ctx, agentId, trial, ended) {
+function reserveReview($, ctx, agentId, trial, ended, worth) {
   return withProjectEvents($, ctx, async events => {
     const now = Date.now();
-    if (ended && !events.some(event => event.id === ended) || events.some(event => event.kind === 'judge.review' && event.data.trial === trial)) return null;
+    if (ended && !events.some(event => event.id === ended) || events.some(event => event.kind === 'judge.review' && event.data.trial === trial) || !worth(events)) return null;
     const usage = judgeUsage(events, ctx.projectId, now);
     const closed = closedReservations(events);
     const active = events.filter(event => event.kind === 'judge.reservation' &&
@@ -554,9 +569,9 @@ function reserveReview($, ctx, agentId, trial, ended) {
 
 const readable = path => !path.startsWith('sha256:') && !SECRET_FILE.test(path);
 
-function evidenceFiles($, ctx, key, list, writes) {
+function evidenceFiles($, ctx, key, list, writes, limit = MAX_FILES) {
   const paths = [...new Set(list.filter(entry => FILE_TOOLS.has(entry.tool) && entry.status === 'completed' && entry.target &&
-    readable(entry.target)).map(entry => entry.target))].filter(path => latestWrite(ctx, path, writes)?.key === key).slice(0, MAX_FILES);
+    readable(entry.target)).map(entry => entry.target))].filter(path => latestWrite(ctx, path, writes)?.key === key).slice(0, limit);
   return readFiles($, ctx, paths, writes);
 }
 
@@ -589,6 +604,7 @@ async function readFiles($, ctx, paths, writes) {
 // nothing to judge; never throws.
 // How the host says a turn ended without an answer.
 const FAILED_TURNS = new Set(['aborted', 'refusal', 'error']);
+const trialOf = (key, turn) => `${key}:${turn?.turnId ?? ''}`;
 export async function takeEvidence($, ctx, turn) {
   try {
     const agentId = turn?.agentId ?? null;
@@ -602,13 +618,18 @@ export async function takeEvidence($, ctx, turn) {
       if (order) { resumed.delete(key); startAnew(key, order.prompt, order.since); }
       turns.set(key, { turnId: turn?.turnId ?? null, ended: true });
     }
-    const brief = kept?.brief ?? briefs.get(key), calls = kept?.calls ?? activity.get(key) ?? [];
+    let brief = kept?.brief ?? briefs.get(key);
+    const calls = kept?.calls ?? activity.get(key) ?? [];
     const list = [...calls], omitted = calls.omitted ?? 0, writes = writesNow(ctx);
+    const trial = trialOf(key, turn);
+    // Which turn made a call tells a later turn whether that call was ever judged.
+    for (const entry of list) entry.trial ??= trial;
     if (agentId === null) {
       if (!brief || brief.turnId !== turn?.turnId) return null;
-      keepMainCalls(key, brief, calls);
       briefs.delete(key);
       activity.delete(key);
+      if (brief.tasks) brief = await wokenBy($, ctx, key, brief);
+      keepMainCalls(brief, calls);
     }
     const main = agentId === null;
     const reportId=JSON.stringify([key,turn?.turnId ?? null]), unknownId=JSON.stringify([key,null]);
@@ -620,28 +641,52 @@ export async function takeEvidence($, ctx, turn) {
     if (!brief?.prompt.trim() || turn.isAborted || (main ? turn.reason && turn.reason !== 'answer' : FAILED_TURNS.has(turn.reason)) ||
         typeof answer !== 'string' || !answer.trim()) return null;
     const evidenceTools = main ? MAIN_EVIDENCE_TOOLS : WORK_TOOLS;
-    if (!list.some(entry => evidenceTools.has(entry.tool) && entry.status === 'completed')) return null;
+    // The report of a turn that only read the outcome of earlier work claims that work: it is judged too.
+    if (!list.some(entry => evidenceTools.has(entry.tool) && entry.status === 'completed') &&
+        !brief.earlier?.some(entry => WORK_TOOLS.has(entry.tool) && entry.status === 'completed')) return null;
     // A main turn's brief is removed above, so it is judged once without being remembered here.
-    const trial = `${key}:${turn.turnId ?? ''}`;
     if (!main && judged.has(trial)) return null;
     const settings = await loadProjectSettings($, ctx);
     if (settings.mode === 'off' || !settings.judge) return null;
     const citizen = main ? mainCitizen(turn.usage?.model) : brief.citizen;
     const role = effectiveRole(citizen.name, brief.prompt, settings.roles), accuses = !main && PLAINTIFF_ROLES.has(role);
-    const [files, reported] = await Promise.all([evidenceFiles($, ctx, key, list, writes),
+    const [files, older, reported] = await Promise.all([evidenceFiles($, ctx, key, list, writes),
+      evidenceFiles($, ctx, key, brief.earlier ?? [], writes, MAX_REPORTED),
       accuses ? reportedFiles($, ctx, agentId, answer, writes) : new Map()]);
-    return { agentId, main, trial, brief, answer, list, omitted, writes, settings, citizen, role, accuses, files, reported };
+    return { agentId, main, trial, brief, answer, list, omitted, writes, settings, citizen, role, accuses, files, older, reported };
   } catch { return null; }
 }
 
 // Runs when the turn is complete; never throws, and
 // records nothing when there is no usable verdict. Returns the review id.
 export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, turn), ended = null) {
+  let settle = null, asking = null;
   try {
+    // Said before anything is waited for: a turn that ends meanwhile waits for this review as well.
+    const own = trialOf(runKey(ctx, turn?.agentId ?? null), turn);
+    if (!underReview.has(own)) {
+      asking = own;
+      underReview.set(own, new Promise(resolve => { settle = resolve; }));
+    }
     const taken = await evidence;
     if (!taken) return null;
-    const { agentId, main, trial, brief, list, omitted, settings, citizen, role, accuses, files } = taken;
-    const reserved = await reserveReview($, ctx, agentId, trial, ended);
+    const { agentId, main, trial, brief, list, omitted, settings, citizen, role, accuses, older } = taken;
+    // What earlier turns were judged on is known only once their reviews are over.
+    await Promise.all([...new Set((brief.earlier ?? []).map(entry => entry.trial))].filter(other => other !== trial).map(other => underReview.get(other)));
+    // Only a call that a review really covered is called judged; the others are judged now, with
+    // their files. A call of a turn whose end was never heard names no turn and stays as before.
+    const all = brief.earlier ?? [];
+    let seen = all, unseen = [];
+    const worth = events => {
+      const reviewed = new Set(events.filter(event => event.kind === 'judge.review' && event.data?.trial).map(event => event.data.trial));
+      seen = all.filter(entry => !entry.trial || reviewed.has(entry.trial));
+      unseen = all.filter(entry => entry.trial && !reviewed.has(entry.trial));
+      // A turn without a single call repeats nothing new, unless work was changed, checked or never judged.
+      return list.some(entry => entry.status === 'completed') ||
+        all.some(entry => entry.status === 'completed' && (FILE_TOOLS.has(entry.tool) || entry.checks)) ||
+        unseen.some(entry => entry.status === 'completed' && WORK_TOOLS.has(entry.tool));
+    };
+    const reserved = await reserveReview($, ctx, agentId, trial, ended, worth);
     if (!reserved) return null;
     const { reservation, events } = reserved;
     if (!main) judged.add(trial);
@@ -658,9 +703,12 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       }
       const callLines = (calls, left = 0) => [...(left ? [`(${left} earlier tool calls not shown)`] : []),
         ...calls.map((entry, index) => `${index + 1}. ${entry.tool} ${entry.target ?? ''} — ${entry.status}${checkNote(entry.checks)}`)];
-      const activityLines = callLines(list, omitted), earlierLines = callLines(brief.earlier ?? [], brief.earlier?.omitted);
+      const own = [...unseen, ...list], left = omitted + (seen.length ? 0 : brief.earlier?.omitted ?? 0);
+      const activityLines = callLines(own, left), earlierLines = seen.length ? callLines(seen, brief.earlier.omitted) : [];
+      const written = new Set(unseen.filter(entry => FILE_TOOLS.has(entry.tool)).map(entry => entry.target));
+      const files = [...taken.files, ...older.filter(file => written.has(file.path) && !taken.files.some(item => item.path === file.path))].slice(0, MAX_FILES);
       // The checks the court recorded, kept with the review so a later check of a finding can see them.
-      const checks = list.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
+      const checks = own.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
       const model = settings.judgeModel ?? JUDGE_MODEL;
       const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(taken.answer), activityLines, earlierLines, files, violations });
       const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000, prompt });
@@ -673,7 +721,7 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       const { accusations, ...review } = verdict;
       const recorded = { ...review, scoring: SCORING, trial, reservation, difficulty: profile.difficulty, judgeDifficulty: review.difficulty,
         citizen, turnId:turn.turnId ?? null, role, judgeModel: model,
-        evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(taken.answer), files: files.map(file => file.path), fileDigests: files.map(file => file.digest), toolCalls: list.length + omitted,
+        evidence: { briefHash: await digest(brief.prompt), reportHash: await digest(taken.answer), files: files.map(file => file.path), fileDigests: files.map(file => file.digest), toolCalls: own.length + left,
           ...(checks.length ? { checks } : {}) },
         usage };
       return await withRecord($, ctx, reservation, async (_events, invalid) => {
@@ -686,6 +734,9 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       if (!published) await withRecord($, ctx, reservation, () => emit($, ctx, agentId, 'judge.reservation.released', reservation, { reservation, ...call })).catch(() => {});
     }
   } catch { return null; }
+  finally {
+    if (settle) { underReview.delete(asking); settle(); }
+  }
 }
 
 // Whether Arbiter answers what the judge raises on its own.

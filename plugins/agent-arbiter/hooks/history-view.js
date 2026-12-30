@@ -9,11 +9,11 @@ import { checklistSummary } from './checklist.js';
 export const runState = agent => agent.detained ? 'detained' : agent.status;
 const shortModel = model => typeof model === 'string' ? model.replace(/^claude-/, '').replace(/-\d{8}$/, '') : '';
 
+export const retainedCalls = count => t(count ? 'history.toolsRetained' : 'history.toolsArchived', { count });
+
 // The facts after the name, most telling first: how it ended, how long, how much it did.
 export function runFacts(agent) {
-  const calls = agent.toolDetailsMayBePruned
-    ? t(agent.calls ? 'history.toolsRetained' : 'history.toolsArchived', { count: agent.calls })
-    : t('history.calls', { count: agent.calls });
+  const calls = agent.toolDetailsMayBePruned ? retainedCalls(agent.calls) : t('history.calls', { count: agent.calls });
   return [t('history.status.' + runState(agent)), durationText(agent.durationMs), calls,
     ...(agent.violations.length ? [t('history.violations', { count: agent.violations.length })] : []),
     ...(agent.quality !== null ? [t('history.quality', { value: agent.quality })] : []),
@@ -28,7 +28,9 @@ export function timelineRow(h, surface, agent, { tree = null, hasChildren = fals
   // A run leads with its task, the type beside it. In the tree the id tells two alike apart.
   const label = agent.task || agent.name;
   const name = main ? t('pane.agentKind.main') : tree ? `${label} · ${agent.agentId.slice(0, 8)}` : label;
-  const facts = main ? [shortModel(agent.model), t('history.turns', { count: agent.turns }), t('history.calls', { count: agent.calls })].filter(Boolean).join(' · ')
+  // Of a session older than what is kept, a zero is not known to be one.
+  const facts = main ? [shortModel(agent.model), agent.pruned && !agent.turns ? '' : t('history.turns', { count: agent.turns }),
+    agent.pruned ? retainedCalls(agent.calls) : t('history.calls', { count: agent.calls })].filter(Boolean).join(' · ')
     : [agent.task ? agent.name : '', shortModel(agent.model), runFacts(agent)].filter(Boolean).join(' · ');
   // A narrow panel puts what does not fit on the next line; the branch line follows it down.
   const cells = Math.max(12, columns - 5 - (tree ? 3 * (parents.length + 1) : 0));
@@ -102,14 +104,18 @@ export function historyCheckRows(h, checks, agents) {
   return checks.map(check => {
     const agent = check.agentId ? [names.get(check.agentId), check.agentId.slice(0, 8)].filter(Boolean).join(' · ') : t('pane.agentKind.main');
     const status = check.resolvedAt !== null ? 'resolved' : check.outcome;
-    const reason = check.outcome === 'unknown' ? t('progress.checkReason.' + (check.reason ?? 'legacy')) : '';
+    const total = at => check.runs.reduce((sum, run) => sum + (run[at] ?? 0), 0), hidden = check.runs?.some(run => run[1] === null);
+    const printed = () => check.outcome === 'failed' && !total(1) ? 'progress.checkPrintedBroken' : hidden ? 'progress.checkPrintedPart' :
+      check.runs.every(run => run[0] === null) ? 'progress.checkPrintedFailed' : check.outcome === 'unknown' ? 'progress.checkPrintedUnsure' : 'progress.checkPrinted';
+    const reason = check.runs ? t(printed(), { passed: total(0), failed: total(1) }) :
+      ['chained', 'summary'].includes(check.reason) ? t('progress.checkReason.' + check.reason) : check.outcome === 'unknown' ? t('progress.checkReason.' + (check.reason ?? 'legacy')) : '';
     const prior = check.outcome === 'unknown' ? check.lastKnownOutcome : check.resolvedAt !== null ? check.previousOutcome : null;
     const priorAt = check.outcome === 'unknown' ? check.lastKnownAt : check.previousAt;
     return h.Box({ key: 'check:' + check.id, flexDirection: 'column', children: [
       h.Text({ bold: true, children: [check.label || t('progress.check.' + check.kind), t('progress.check.' + status)].join(' · ') }),
       h.Text({ dimColor: true, children: [agent, timeOfCheck(check.at),
         Number.isInteger(check.exitCode) ? t('progress.checkExit', { code: check.exitCode }) : '',
-        check.attempts > 1 ? t(check.legacy?'progress.checkRecords':'progress.checkAttempts', { count: check.attempts }) : '',
+        check.attempts > 1 ? t(check.legacy?'progress.checkRecords':check.untold?'progress.checkTimes':'progress.checkAttempts', { count: check.attempts }) : '',
       ].filter(Boolean).join(' · ') }),
       ...(reason ? [h.Text({ dimColor: true, children: reason })] : []),
       ...(prior ? [

@@ -1,6 +1,6 @@
 import {ruleLabel,t} from './i18n.js';
 import {INVALID_PREFERENCES,autoReviews,gateSettings,listRules,loadProjectSettings,updateProjectSettings} from './project-rules.js';
-import {openRulesPane} from './rules-pane.js';
+import {openRulesPane,shownError} from './rules-pane.js';
 import { profileRuntime, bootstrapRuntime, probeRuntime, runtimeReady, hardLawBackup, inspectRuntime } from './runtime.js';
 import { handleCaseCommand } from './court.js';
 import { canonical, digest, replay } from './ledger.js';
@@ -9,7 +9,7 @@ import { emit, readProject, quarantineProject } from './events.js';
 import { normalizeGrant, reduceGrants } from './grants.js';
 import { compileRules, evaluate } from './statutes.js';
 import { sentencing } from './sentencing.js';
-import { disciplineState, docket, docketText, releaseViolations, reopenRefusals } from './discipline.js';
+import { disciplineState, docket, docketText, releaseViolations, reopenRefusals, sessionsOf } from './discipline.js';
 import {changeProjectMode,purgeData} from './panel-actions.js';
 import {modes,enforcedSessions,courtDisabled,setEmergencyOff,emergencyStopped} from './control-state.js';
 export {setMasterEnabled,courtDisabled,enforcementArmed} from './control-state.js';
@@ -31,6 +31,8 @@ const HUMAN = new Set(['composer', 'bridge']);
 // Default mode needs only the first line. The second belongs to the optional
 // hardened runtime and its signed case ledger.
 const usage = () => t('cmd.usage');
+// As many reviews as reviewTable (judge.js) lists at once.
+const REVIEW_PAGE = 12;
 function reply(value) { return { text: typeof value === 'string' ? value : canonical(value) }; }
 function key(ctx) { return `${ctx.projectId}:${ctx.sessionId}`; }
 function trusted(e) { return HUMAN.has(e.origin?.kind); }
@@ -77,7 +79,7 @@ async function textPanel($, ctx, rulesPage = null, failure = null) {
 // the reader is an editor, so each such line ends in a hard break and usage lists its commands as code.
 export function asMarkdown(text) {
   const lines = text.split('\n').map(line=>line.split(/(\x60[^\x60]*\x60)/).map((part,index)=>
-    index%2?part:part.replace(/<(id|ref|mã|violation-id)>/g,'&lt;$1&gt;')).join(''));
+    index%2?part:part.replace(/<(\p{L}[^<>]*|\{[^<>]*)>/gu,'&lt;$1&gt;')).join(''));
   return lines.map((line,index)=>line && lines[index+1] && !/^\s*- /.test(lines[index+1])?line+'  ':line).join('\n');
 }
 export async function editorOnly($) {
@@ -223,13 +225,15 @@ export async function handleCourt($, e) {
     if(command==='help')return reply(body==='advanced'?usage().split('\n')[1]:body==='commands'?usage().split('\n')[0]:t('settings.help'));
     if(command==='reconsider'){
       const count=await reopenRefusals($,ctx,source);
-      return reply(count?t('cmd.reconsidered',{count}):t('cmd.reconsiderNone'));
+      // A locked agent is refused all the same: only its release lets it be asked about again.
+      const locked=(await disciplineState($,ctx,true)).violations.some(record=>record.status==='active' && record.sanction==='detain' && record.agentId && sessionsOf(ctx.sessionId).includes(record.sessionId));
+      return reply([count?t('cmd.reconsidered',{count}):t('cmd.reconsiderNone'),...(locked?[t('cmd.reconsiderLocked')]:[])].join('\n'));
     }
     if(command==='purge'){
       if(!['','all'].includes(body))return reply(usage());
       // What stopped it says what to do next: a link to remove, or a session to wait for.
       try{return reply((await purgeData($,ctx,body==='all')).text);}
-      catch(error){return reply(String(error?.message || error).slice(0,1000));}
+      catch(error){return reply(shownError(error).slice(0,1000));}
     }
     if(command==='citizens' && body==='all')return reply(await allProjectScores($,ctx));
     if(command==='citizens'){
@@ -253,8 +257,12 @@ export async function handleCourt($, e) {
         await refreshStatus($,ctx);
         return reply(t('cmd.decided',{ref,decision}));
       }
-      if(body)return reply(usage());
-      return reply(reviewTable(reviews,judgeUsage(events,ctx.projectId),settings));
+      // The table holds the newest reviews; a page number reads the ones before them.
+      const page=body===''?1:/^[1-9]\d{0,3}$/.test(body)?Number(body):0;
+      if(!page)return reply(usage());
+      const older=reviews.slice(0,Math.max(0,reviews.length-(page-1)*REVIEW_PAGE));
+      const table=reviewTable(older,judgeUsage(events,ctx.projectId),settings),left=older.length-REVIEW_PAGE;
+      return reply(left>0?table.replace(t('tbl.judgeMore',{count:left}),t('tbl.judgeMorePage',{count:left,page:page+1})):table);
     }
     if(command==='role'){
       const [name,role]=body.split(/\s+/);
@@ -351,7 +359,7 @@ export async function handleCourt($, e) {
     // `docket cases` lists the signed case ledger of the experimental hardened runtime.
     if (command==='docket' && body!=='cases') {
       const {settings}=await gateSettings($,ctx);
-      if (!settings.hardened) return reply(docketText(await disciplineState($,ctx,true),settings.rules));
+      if (!settings.hardened) return reply(docketText(await disciplineState($,ctx,true),settings.rules,body==='all'?Infinity:undefined));
     }
     if (caseAnswer && command==='docket' && !(await gateSettings($,ctx)).settings.hardened) {
       // Default mode records violations beside any cases from the hardened ledger.

@@ -111,6 +111,34 @@ export async function namesCommit($,folder,name){
   }catch{return true;}
 }
 
+// The tags of the repository this folder lies in; null where they cannot all be read.
+export async function tagNames($,folder){
+  try{
+    const root=await repositoryRoot($,folder),directory=root!==null && await gitDirectory($,root);
+    const common=directory && await commonDirectory($,directory);
+    if(!common || await $.fs.exists(common+'/reftable'))return null;
+    const names=new Set(),queue=[''];
+    if(await $.fs.exists(common+'/refs/tags'))while(queue.length){
+      const below=queue.shift();
+      for(const entry of await $.fs.list(common+'/refs/tags'+below)){
+        if(names.size+queue.length>20000)return null;
+        if(entry.kind==='dir')queue.push(below+'/'+entry.name);else names.add((below+'/'+entry.name).slice(1));
+      }
+    }
+    if(await $.fs.exists(common+'/packed-refs'))for(const [,name] of (await $.fs.read(common+'/packed-refs')).matchAll(/^[a-f0-9]{40,64} refs\/tags\/(\S+)$/gm))names.add(name);
+    return [...names];
+  }catch{return null;}
+}
+// Whether Git's configuration sends tags along with every push. The last setting counts.
+export async function followsTags($,folder,home){
+  try{
+    const root=await repositoryRoot($,folder),directory=root!==null && await gitDirectory($,root),common=directory && await commonDirectory($,directory);
+    let sends=false;
+    for(const [section,name,value,perhaps] of common && home?.startsWith('/') && await gitSettings($,common,directory,home) || [])
+      if(section==='push' && name==='followtags')sends=!/^(?:false|no|off|0)$/i.test(value) || perhaps && sends;
+    return sends;
+  }catch{return false;}
+}
 export async function namesTag($,folder,name){
   if(!/^[\w./-]+$/.test(name) || name.split('/').some(part=>!part || part==='.' || part==='..'))return false;
   try{
@@ -123,13 +151,13 @@ export async function namesTag($,folder,name){
     return (await $.fs.read(common+'/packed-refs')).split(/\r?\n/).some(line=>line.slice(line.indexOf(' ')+1)===ref);
   }catch{return false;}
 }
-// The branch checked out in the repository a folder lies in; null when that cannot be read, or there is none.
 // The top folder of the repository this folder is in; null when there is none.
 export async function repositoryRoot($,folder){
   let root=folder;
   while(!await $.fs.exists(root+'/.git')){if(!root)return null;root=root.slice(0,root.lastIndexOf('/'));}
   return root;
 }
+// The branch checked out in the repository a folder lies in; null when that cannot be read, or there is none.
 export async function currentBranch($,folder){
   try{
     const root=await repositoryRoot($,folder);
@@ -171,15 +199,45 @@ function configEntries(text){
   }
   return found;
 }
-// Whether Git sends this branch to the branch of the same name: no configuration file sets another way. false
-// also where one of them cannot be read, or the folder is not there yet.
 const GIT_CONFIGS=['/etc/gitconfig','/opt/homebrew/etc/gitconfig','/usr/local/etc/gitconfig','/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig',
   '/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig'];
+// Every setting of the configuration files Git reads in this repository: [section, name, value]. null where one
+// of them cannot be read, or the environment names others.
+async function gitSettings($,common,directory,home){
+  // The engine takes each name only as it is written at the call.
+  const moved=await Promise.all([$.env.get('GIT_CONFIG_GLOBAL'),$.env.get('GIT_CONFIG_SYSTEM'),$.env.get('GIT_CONFIG_COUNT'),$.env.get('GIT_CONFIG_PARAMETERS'),$.env.get('GIT_DIR'),$.env.get('XDG_CONFIG_HOME')]);
+  if(moved.some(Boolean))return null;
+  let read=0;
+  // In the order Git reads them, the last word last. Files that others include are read too, whatever their
+  // condition: perhaps marks those, and the file of a worktree, which only an extension turns on.
+  const settings=async (path,perhaps)=>{
+    if(++read>40)return null;
+    if(!await $.fs.exists(path))return [];
+    const found=[];
+    const entries=configEntries(await $.fs.read(path));
+    if(!entries)return null;
+    for(const [section,name,value] of entries){
+      found.push([section,name,value,perhaps]);
+      if(!/^include/.test(section) || name!=='path')continue;
+      if(/^[~%][^/]/.test(value))return null;
+      const more=await settings(value.startsWith('~/')?home+value.slice(1):value.startsWith('/')?value:path.slice(0,path.lastIndexOf('/')+1)+value,perhaps || section!=='include');
+      if(!more)return null;
+      found.push(...more);
+    }
+    return found;
+  };
+  const all=[];
+  for(const [path,perhaps=false] of [...GIT_CONFIGS.map(path=>[path]),[home+'/.config/git/config'],[home+'/.gitconfig'],[common+'/config'],[directory+'/config.worktree',true]]){
+    const found=await settings(path,perhaps);
+    if(!found)return null;
+    all.push(...found);
+  }
+  return all;
+}
+// Whether Git sends this branch to the branch of the same name: no configuration file sets another way. false
+// also where one of them cannot be read, or the folder is not there yet.
 export async function pushesByName($,folder,home,branch){
   try{
-    // The engine takes each name only as it is written at the call.
-    const moved=await Promise.all([$.env.get('GIT_CONFIG_GLOBAL'),$.env.get('GIT_CONFIG_SYSTEM'),$.env.get('GIT_CONFIG_COUNT'),$.env.get('GIT_CONFIG_PARAMETERS'),$.env.get('GIT_DIR'),$.env.get('XDG_CONFIG_HOME')]);
-    if(moved.some(Boolean))return false;
     const root=await repositoryRoot($,folder),directory=root!==null && await gitDirectory($,root),common=directory && await commonDirectory($,directory);
     if(!common || !home?.startsWith('/') || !await $.fs.exists(folder) || !await $.fs.exists(common+'/config'))return false;
     // Branches kept in a table, and the files of old in which a remote has its own list of what goes where.
@@ -187,20 +245,9 @@ export async function pushesByName($,folder,home,branch){
     // The name can stand for another branch.
     const ref=`${common}/refs/heads/${branch}`;
     if(await $.fs.exists(ref) && !/^[a-f0-9]{40}/.test(await $.fs.read(ref)))return false;
-    const queue=[common+'/config',directory+'/config.worktree',home+'/.gitconfig',home+'/.config/git/config',...GIT_CONFIGS];
-    // Files that others include are read too, whatever their condition.
-    for(let at=0;at<queue.length;at++){
-      if(at>40)return false;
-      if(!await $.fs.exists(queue[at]))continue;
-      const entries=configEntries(await $.fs.read(queue[at]));
-      if(!entries)return false;
-      for(const [section,name,value] of entries){
-        if(section==='push' && name==='recursesubmodules' && !/^(?:check|no|false)$/i.test(value))return false;
-        if(section==='remote' && ['push','mirror'].includes(name) || section==='push' && name==='default' && !/^(?:simple|current|nothing)$/i.test(value))return false;
-        if(/^include/.test(section) && name==='path')
-          if(/^[~%][^/]/.test(value))return false;
-          else queue.push(value.startsWith('~/')?home+value.slice(1):value.startsWith('/')?value:queue[at].slice(0,queue[at].lastIndexOf('/')+1)+value);
-      }
+    for(const [section,name,value] of await gitSettings($,common,directory,home) ?? [['push','default','unknown']]){
+      if(section==='push' && name==='recursesubmodules' && !/^(?:check|no|false)$/i.test(value))return false;
+      if(section==='remote' && ['push','mirror'].includes(name) || section==='push' && name==='default' && !/^(?:simple|current|nothing)$/i.test(value))return false;
     }
     return true;
   }catch{return false;}

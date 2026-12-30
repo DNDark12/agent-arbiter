@@ -95,6 +95,8 @@ export async function openStore($, ctx) {
   try {
     await $.fs.write(mine, nonce);
     await $.process.run(['/bin/ln', mine, path]);
+    // A crash can leave the mark empty. It then names no store, and nothing would be recorded any more.
+    if (await storeMark($, ctx).catch(() => '') === null) await $.process.run(['/bin/sh', '-c', '[ -f "$2" ] && [ ! -s "$2" ] && /bin/mv -f "$1" "$2"', 'sh', mine, path]);
   } finally { await $.process.run(['/bin/rm', '-f', mine]); }
   return { ...ctx, mark: await storeMark($, ctx) };
 }
@@ -165,6 +167,9 @@ function parseBody(envelope) {
 // A verified final is reused while its listed metadata is unchanged, for at most this long;
 // after it the content is read and checked again.
 const LEASE_MS = 30 * 1000;
+// Of a folder's records whose time ran out while their files stayed as they were, at most this many are
+// checked again in one reading, the longest unchecked first: no single reading waits for all of a long history.
+const RECHECKS = 256;
 // Files read and checked at the same time.
 const VERIFY_BATCH = 32;
 
@@ -202,7 +207,7 @@ async function verifyFinal($, path, name, signer, prior) {
 // cache: the verified finals of this directory, by name. room says whether it may take one more.
 // Events are frozen: the same one is given out again as long as its file stays as it was.
 export async function readLedger($, directory, signer = null, cache = null,
-  { cacheLimit = 4096, room = () => cache.size < cacheLimit, maxAge = LEASE_MS } = {}) {
+  { cacheLimit = 4096, room = () => cache.size < cacheLimit, maxAge = LEASE_MS, pause = null } = {}) {
   const result = { events: [], invalid: [], parts: [] };
   if (!await $.fs.exists(directory)) { cache?.clear(); return result; }
   let entries;
@@ -213,7 +218,7 @@ export async function readLedger($, directory, signer = null, cache = null,
     const listed = new Set(entries.map(entry => entry.name));
     for (const name of cache.keys()) if (!listed.has(name)) cache.delete(name);
   }
-  const unverified = [];
+  const unverified = [], expired = [];
   for (const entry of entries) {
     if (!FINAL.test(entry.name)) {
       if (PART.test(entry.name)) result.parts.push({ name: entry.name, kind: entry.kind, isLink: entry.isLink, mtimeMs: entry.mtimeMs });
@@ -234,11 +239,20 @@ export async function readLedger($, directory, signer = null, cache = null,
       result.events.push(cached.event);
       continue;
     }
+    // A signed record is authority, so nothing about it is put off.
+    if (cached && !signer && maxAge > 0 && Number.isFinite(info.mtimeMs) && sameFile(cached.info, info)) {
+      expired.push({ name: entry.name, info, prior: cached });
+      continue;
+    }
     // Expired or changed evidence must not leave an older verification reusable.
     cache?.delete(entry.name);
     unverified.push({ name: entry.name, info, prior: cached });
   }
+  expired.sort((left, right) => left.prior.verifiedAt - right.prior.verifiedAt);
+  for (const item of expired.splice(0, RECHECKS)) { cache.delete(item.name); unverified.push(item); }
+  for (const { prior } of expired) result.events.push(prior.event);
   for (let start = 0; start < unverified.length; start += VERIFY_BATCH) {
+    if (start) await pause?.();
     await Promise.all(unverified.slice(start, start + VERIFY_BATCH).map(async ({ name, info, prior }) => {
       const checked = await verifyFinal($, pathIn(directory, name), name, signer, prior);
       if (!checked) return;

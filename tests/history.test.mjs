@@ -158,8 +158,12 @@ test('of a call only names are kept, never its arguments',()=>{
     assert.doesNotMatch(names(command).join(),/hunter2pass/i,command);
   for(const name of ['/Users/me/client-x/SKILL.md','~/x','../x','a/../b','C:/x','client-x/SKILL.md'])for(const call of [{tool:'Skill',skill:name},{tool:'Agent',subagent_type:name}])assert.deepEqual(history.calledNames(call),[],name);
   assert.deepEqual(history.calledNames({tool:'Skill',skill:'apps/web:deploy'}),['apps/web:deploy']);
-  // A very long command is not read to its end.
-  const long='a)'+'f(){ mv a b '.repeat(20000),began=performance.now();names(long);assert.ok(performance.now()-began<500);
+  // A very long command is not read to its end: it takes about as long as its start alone, on
+  // this machine however busy, so the two are timed side by side and the best runs are compared. Read in full,
+  // this one would take some thirty times longer.
+  const long='a)'+'f(){ mv a b '.repeat(3000),start=long.slice(0,4000);
+  const best=command=>Math.min(...Array.from({length:5},()=>{const began=performance.now();names(command);return performance.now()-began;}));
+  assert.ok(best(long)<best(start)*4+100);
 });
 
 test('a synchronous Bash tool result with a nonzero exit code counts as failed', () => {
@@ -231,4 +235,27 @@ test('a run’s row leads with its task and keeps the type beside it; without on
   assert.ok(drawn(agent,tree).some(props=>props.children==='Fix the parser · abcdef01'),'two equal tasks stay apart in the tree');
   const old=drawn({...agent,task:null},tree).map(props=>props.children);
   assert.ok(old.includes('general-purpose · abcdef01'));assert.ok(!old.some(text=>text.startsWith('general-purpose · sonnet')));
+});
+
+test('after routine records are pruned, the main agent and the session say what is still kept, not zero',()=>{
+  const day=86_400_000,now=100*day;
+  const events=[event('spawn.result',null,now-40*day,{spawnAttemptId:'a-old',childAgentId:'old',status:'started',citizen:{name:'coder'}})];
+  const line=sessionTimeline(events,'p','s1',{now});
+  assert.equal(line.pruned,true);
+  assert.equal(line.metrics.elapsedMs,null);
+  const main={main:true,pruned:true,...line.periods[0]};
+  const table={Box:props=>({type:'Box',props}),Text:props=>({type:'Text',props}),Button:props=>({type:'Button',props})};
+  const words=node=>!node||typeof node!=='object'?String(node??''):Array.isArray(node)?node.map(words).join(' '):words(node.props?.children);
+  const drawn=words(timelineRow(table,'terminal',main,{hasChildren:true}));
+  assert.doesNotMatch(drawn,/\b0 (tool call|turn)/);assert.match(drawn,/tool details unavailable/);
+  assert.equal(recentSessions(events,'p',20,now)[0].pruned,true);
+  assert.equal(sessionTimeline([event('tool.request',null,now-day,{tool:'Read'})],'p','s1',{now}).pruned,false);
+});
+
+test('a run left open by an earlier process is not shown as running',()=>{
+  const events=[...spawn('c1','coder',100,null),event('session.start',null,500,{progress:1})];
+  assert.equal(sessionTimeline(events,'p','s1',{now:600}).agents[0].status,'unfinished');
+  assert.equal(sessionTimeline(events,'p','s1',{now:600,runningAgents:new Set(['c1'])}).agents[0].status,'running');
+  const resumed=[...events,event('tool.request','c1',550,{tool:'Read'})];
+  assert.equal(sessionTimeline(resumed,'p','s1',{now:600}).agents[0].status,'running','one that works again is running');
 });

@@ -8,6 +8,22 @@ const QUOTED_SECRET = new RegExp(String.raw`${FIELD_REFERENCE}|((?:${SECRET_NAME
 const PLAIN_SECRET = new RegExp(String.raw`${FIELD_REFERENCE}|((?:${SECRET_NAME})["']?\s*(?:=>|[=:])\s*["']?)[^\s,;"'&]+`, 'gi');
 // An option of a tool with its value in the next word: --password x.
 const OPTION_SECRET = new RegExp(String.raw`((?<![\w-])--[\w-]{0,40}?(?:${SECRET_NAME})\s+)(?!-)(?:"(?:[^"\\]|\\.)+"|'[^']+'|[^\s"']+)`, 'gi');
+// After "name:" a common word that goes on into a sentence is prose, not the value: "password:
+// reset page". Anything else is masked.
+const PROSE_WORDS = new Set(('a an the this that these those it its is are was be been not no must should may can cannot could will would does ' +
+  'of to for and or if when on in at by with from as field fields page form input button link flow screen logic handling check checks ' +
+  'validation reset change update add remove fix login refresh expires expired required optional empty missing invalid wrong incorrect fails failed see use').split(' '));
+const isProse = (text, at, value) => PROSE_WORDS.has(value.toLowerCase()) && /^[ \t]+[A-Za-z][a-z']*(?=[\s,.;:!?)]|$)/.test(text.slice(at, at + 40));
+// "password is x7Kp9q": told in words, masked when the value looks like a secret. What ends the sentence is no
+// part of that, and the folder pwd prints is none.
+const TOLD_PASSWORD = /(\b(password|passwd|pwd|passphrase)\x60?\s+is\s+["'\x60]?)([^\s"'\x60,;]{6,200})/gi;
+const TOLD_PROSE = new Set([...PROSE_WORDS, ...'correct changed updated saved stored hashed encrypted working valid protected secure strong weak needed mandatory unknown visible hidden masked public private shared default unchanged accepted rejected'.split(' ')]);
+function maskTold(all, told, word, given) {
+  const value = given.replace(/[.,;:!?)]+$/, '');
+  if (value.length < 6 || !/[A-Za-z]/.test(value) || !/[0-9!@#$%^&*]/.test(given) || TOLD_PROSE.has(value.toLowerCase()) ||
+    /^pwd$/i.test(word) && /^(?:~|\.{1,2}|[a-z]:)?[\\/]/i.test(value)) return all;
+  return told + '[REDACTED]' + given.slice(value.length);
+}
 function maskLine(text) {
   return text
     .replace(/\b(Bearer|Basic)\s+[^\s"'<>]+/gi, '$1 [REDACTED]')
@@ -21,9 +37,13 @@ function maskLine(text) {
     .replace(/(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\s(?:[^|;&\n]*?\s)?-p)(?!\s)(?:"[^"]+"|'[^']+'|[^\s"']+)/g, '$1[REDACTED]')
     .replace(/(\bsshpass\s+-p\s*)(?:"[^"]+"|'[^']+'|[^\s"']+)/g, '$1[REDACTED]')
     .replace(QUOTED_SECRET, (all, name) => { const quote = all.at(-1); return name?`${name}${quote}[REDACTED]${quote}`:all; })
-    .replace(PLAIN_SECRET, (all, name) => !name || /^\x60?\[REDACTED/.test(all.slice(name.length)) ? all : name + '[REDACTED]')
+    .replace(PLAIN_SECRET, (all, name, at, line) => !name || /^\x60?\[REDACTED/.test(all.slice(name.length)) ||
+      /:\s+$/.test(name) && isProse(line, at + all.length, all.slice(name.length)) ? all : name + '[REDACTED]')
+    .replace(TOLD_PASSWORD, maskTold)
     .replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED]')
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|sk-[A-Za-z0-9_-]{12,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b/g, '[REDACTED]')
+    // Hugging Face, PyPI, webhook signing, Shopify and Linear keys.
+    .replace(/\b(?:hf_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{50,}|whsec_[A-Za-z0-9+/=]{24,}|shpat_[A-Fa-f0-9]{32,}|lin_api_[A-Za-z0-9]{32,})(?![A-Za-z0-9])/g, '[REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]');
 }
 

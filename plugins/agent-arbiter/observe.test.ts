@@ -142,6 +142,21 @@ test('startup registers the court command and verify reads the observed project'
   expect(w.warnings).toHaveLength(0)
 })
 
+test('startup retries a transient command registry error before continuing', async ($, on) => {
+  const w = world(on)
+  const registrations: string[] = []
+  on('command.register', (_$, e: { name: string }) => {
+    registrations.push(e.name)
+    if (registrations.length === 1) throw new Error('registry not ready')
+    return { value: undefined }
+  })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/fixture', surface: null, isInteractive: false })
+  expect(registrations).toEqual(['arbiter', 'arbiter'])
+  expect(w.events().filter(e => e.kind === 'session.start')).toHaveLength(1)
+  expect(w.warnings).toHaveLength(0)
+})
+
 test('overlapping identical delivery does not manufacture a conflict', async ($, on) => {
   const w = world(on)
   on('tool.call', () => ({ result: 'same' }))

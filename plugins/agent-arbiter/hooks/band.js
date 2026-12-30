@@ -4,7 +4,7 @@
 import { observationContext } from './context.js';
 import { t } from './i18n.js';
 import { roleOf } from './roles.js';
-import { maybeOpenPinnedPane, openRulesPane } from './rules-pane.js';
+import { lockedOfKind, lockedRuns, maybeOpenPinnedPane, openRulesPane, shownError } from './rules-pane.js';
 import { bandAgents, bandSnapshot, hideBand, showBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
 import { backgroundCommands, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
@@ -45,7 +45,7 @@ async function act($, ctx, ref, work) {
   busy.add(ref);
   try { $.ui.invalidate('ui.render'); } catch { /* Redrawn anyway. */ }
   try { await work(); }
-  catch (error) { try { $.ui.toast(t('band.decideFailed', { error: error?.message ?? String(error) })); } catch { /* Best effort. */ } }
+  catch (error) { try { $.ui.toast(t('band.decideFailed', { error: shownError(error) })); } catch { /* Best effort. */ } }
   finally { busy.delete(ref); await refreshStatus($, ctx); }
 }
 
@@ -70,8 +70,14 @@ function releaseInBand($, ctx, id) {
     if (!ids.includes(id)) return;
     let answer = '';
     const name = record.citizen?.name ?? t('pane.agentKind.subagent');
-    try { answer = await $.ui.ask(t(ids.length===1?'band.releaseAsk':'band.releaseAllAsk', { name, count: ids.length }), [t('band.releaseNo'), t('band.releaseYes')]); }
+    // Other locked runs of this kind would go on holding it, so they can be unlocked with this one.
+    const ofKind = async () => lockedOfKind((await disciplineState($, ctx, true)).violations, record.citizen?.name);
+    const kind = await ofKind(), kindIds = kind.map(item => item.id), runs = lockedRuns(kind);
+    const all = runs > 1 ? t('band.releaseKind', { name, count: runs }) : null;
+    try { answer = await $.ui.ask(t(ids.length===1?'band.releaseAsk':'band.releaseAllAsk', { name, count: ids.length }),
+      [t('band.releaseNo'), ...(all ? [all] : []), t('band.releaseYes')]); }
     catch { /* No answer releases nothing. */ }
+    if (all && answer === all) return releaseViolations($, ctx, (await ofKind()).map(item => item.id).filter(item => kindIds.includes(item)), uiSource());
     if (answer !== t('band.releaseYes')) return;
     await releaseViolations($, ctx, (await detentions()).filter(item => ids.includes(item)), uiSource());
   });
@@ -187,12 +193,12 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     terminalRow(h, row, columns, onPress, layout ?? terminalLayout([row]), layout?.actions ?? (tail ? GLYPH_ACTIONS : 0)), ...(tail ? [tail] : [])] });
   const free = columns - 4 - (tail || layout ? BUTTON_COLUMNS : 0);
   if (row.command) {
-    const drawn = agentStripSvg({ state: 'running', width: trackPixels(surface, free), effects }), words = { size: 'caption', maxLines: 1 };
+    const drawn = agentStripSvg({ width: trackPixels(surface, free), effects, key: row.key, command: true }), words = { size: 'caption', maxLines: 1 };
     return h.Box({ key: row.key, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 1, children: [
       h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 1, flexGrow: 1, minWidth: 0, children: [
         roleIcon(h, surface, row.role, BAND_ICON_PX, { animate: false }, row.alt),
         h.Box({ position: 'relative', flexShrink: 1, minWidth: 0, children: [
-          Svg({ source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height }),
+          Svg({ key: 'command-art:' + row.key, source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height }),
           h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, flexDirection: 'row', alignItems: 'center',
             justifyContent: 'space-between', gap: 1, paddingLeft: STRIP_LEFT_COLUMNS, paddingRight: 1, children: [
               h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...words, wrap: 'truncate', children: row.pill })] }),
@@ -222,7 +228,7 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
     const width = onPress ? trackPixels(surface, trackColumns) : Math.max(pillWidth(label) + 24, trackPixels(surface, trackColumns));
     const left = layout?.agentTrackLeft ?? 0;
     const drawn = pillTrackSvg({ label: trackLabel, color: row.color, value: row.value, max: row.max, width, left, moving: effects });
-    const graphic = Svg({ source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height,
+    const graphic = Svg({ key: 'meter-art:' + row.key, source: drawn.source, alt: row.alt, width: drawn.width, height: drawn.height,
       ...(row.value > 0 && row.max > 0 ? { isInteractive: true } : {}) });
     if (left) {
       // Both the summary and strip graphics start at the same x-coordinate.
@@ -337,7 +343,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
           ?? h.Text({ ...text, tabular: true, maxLines: 1, wrap: 'truncate', children: words }),
       ] });
     }
-    const drawn = agentStripSvg({ state, width: stripWidth, left, effects });
+    const drawn = agentStripSvg({ state, width: stripWidth, left, effects, key });
     const before = countInside ? '' : calls + separator;
     const wraps = lines === 2, beside = crowded && !wraps;
     const runLabel = beside ? name : name + (wraps ? '' : figures) + (activity ? ' · ' + activity : '');
@@ -345,7 +351,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
     return h.Box({ key: 'strip-row:' + agent.agentId, width: '100%', flexDirection: 'column', position: 'relative', children: [
       h.Box({ width: '100%', flexDirection: 'row', alignItems: 'center', children: [
         h.Box({ key: 'strip-track:' + agent.agentId, position: 'relative', flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
-          Svg({ source: drawn.source, alt: name, width: drawn.width, height: drawn.height }),
+          Svg({ key: 'strip-art:' + agent.agentId, source: drawn.source, alt: name, width: drawn.width, height: drawn.height }),
           h.Box({ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0,
             flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
             paddingLeft: STRIP_LEFT_COLUMNS + 2, paddingRight: 1, children: [
@@ -377,8 +383,9 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
 }
 
 const outcomeText = outcome => t('note.' + (['approved', 'session-allow', 'refused', 'unanswered', 'denied-by-rule', 'retry-after-refusal'].includes(outcome) ? outcome : 'other'));
-const openAgentRun = ($, ctx, agentId) => openRulesPane($, ctx, 'citizens',
-  { kind: 'run', sessionId: ctx.sessionId, agentId }).catch(() => {});
+// An agent that went on over /clear has its run in the session it began in.
+const openAgentRun = ($, ctx, agent) => openRulesPane($, ctx, 'citizens',
+  { kind: 'run', sessionId: agent?.sessionId ?? ctx.sessionId, agentId: agent?.agentId ?? null, earlier: Boolean(agent?.sessionId) }).catch(() => {});
 const ruleName = id => id.startsWith('user:') ? t('note.custom') : t('rule.' + id);
 
 const CHECKLIST_CLOSE_MS = 30000;
@@ -422,9 +429,8 @@ export async function waitingLines($, ctx) {
 export function registerBand(on) {
   on('ui.message', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.element.startsWith('strip:') && e.data === 'toggle') {
-      const ctx = await contextOf($), snapshot = bandSnapshot(ctx), agentId = e.element.slice('strip:'.length);
-      if (snapshot && !snapshot.hidden && snapshot.selected === 'agents' &&
-        snapshot.agents?.some(agent => agent.agentId === agentId)) await openAgentRun($, ctx, agentId);
+      const ctx = await contextOf($), snapshot = bandSnapshot(ctx), agentId = e.element.slice('strip:'.length), agent = snapshot?.agents?.find(item => item.agentId === agentId);
+      if (agent && !snapshot.hidden && snapshot.selected === 'agents') await openAgentRun($, ctx, agent);
       return {};
     }
     if (!e.element.startsWith('band-toggle-') || e.data !== 'toggle') return next(e);
@@ -444,7 +450,7 @@ export function registerBand(on) {
     if (snapshot.hidden) { tick($, false); return next(e); }
     const now = Date.now(), rows = sessionRows(snapshot, ctx, now);
     const agents = (snapshot.agents ?? []).map(agent => ({ ...agent, activity: currentActivity(ctx, agent.agentId) }));
-    const openRun = agent => void openAgentRun($, ctx, agent?.agentId ?? null);
+    const openRun = agent => void openAgentRun($, ctx, agent);
     const openChecklist = () => void openRulesPane($, ctx, 'citizens', { kind: 'checklist', sessionId: ctx.sessionId }).catch(() => {});
     // Waiting items lead, then unfinished work, then recent completions.
     const commands = rows.filter(row => row.command);
@@ -462,6 +468,17 @@ export function registerBand(on) {
     // In a terminal the actions are words where the widest row leaves room, and each has a key
     // while the band has the keyboard. Letters only: a bare digit would be taken from an empty prompt.
     const lines = Svg ? null : terminalLayout(selected ? [selected] : expanded ? rows : [compact]);
+    const openRow = row => () => {
+      if (row.command) return void openRulesPane($, ctx, 'progress', { kind: 'progress', key: 'background' }).catch(() => {});
+      if (row.key === 'waits') return void openAtWaiting($);
+      if (row.key === 'checklist') return openChecklist();
+      if (row.key === 'agents') return openRun(null);
+      // Where each one can be unlocked.
+      if (row.key === 'jail') return void openRulesPane($, ctx, 'violations', { kind: 'project-jail' }).catch(() => {});
+      void openRulesPane($, ctx, 'progress', { kind: 'progress', key: row.key });
+    };
+    const lead = !expanded ? compact : rows.find(row => row.waiting) ?? rows.find(row => !row.command) ?? compact;
+    const open = selected ? openRow(selected) : lead.waiting ? () => void openAtWaiting($) : openRow(lead);
     const names = { 'band-list': [expanded && !selected ? 'band.fold' : 'band.list', 'l'], 'band-open': ['band.details', 'd'], 'band-hide': ['band.hide', 'h'] };
     const shownActions = ['band-list', 'band-open', 'band-hide'].filter(key => key !== 'band-list' || rows.length > 1);
     const keys = lines && e.props.isFocused === true ? 3 : 0;
@@ -472,18 +489,10 @@ export function registerBand(on) {
     if (lines) lines.actions = worded ? wordColumns : keyed ? glyphColumns : columnsFor(() => 1, 0, 1);
     const icon = (key, label, onPress) => h.Button({ key, label: worded && names[key] ? t(names[key][0]) : label,
       ...(keyed && names[key] ? { hotkey: names[key][1] } : {}), plain: true, dimColor: true, onPress });
-    const showDetails = () => {
-      if (selected.key === 'waits') return void openAtWaiting($);
-      if (selected.key === 'checklist') return openChecklist();
-      if (selected.key === 'agents') return openRun(null);
-      // Where each one can be unlocked.
-      if (selected.key === 'jail') return void openRulesPane($, ctx, 'violations', { kind: 'project-jail' }).catch(() => {});
-      void openRulesPane($, ctx, 'progress', { kind: 'progress', key: selected.key });
-    };
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
       ...(selected?.key === 'agents' && e.surface === 'desktop' ? { width: BUTTON_COLUMNS, justifyContent: 'flex-end' } : {}), children: [
       ...(shownActions.includes('band-list') ? [icon('band-list', '≡', () => setBandExpanded($, ctx, selected ? snapshot.expanded || true : !expanded))] : []),
-      icon('band-open', '↗', selected ? showDetails : !expanded && compact.key === 'checklist' ? openChecklist : !expanded && compact.key === 'agents' ? () => openRun(null) : () => void openAtWaiting($)),
+      icon('band-open', '↗', open),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
     const fit = Svg ? Math.floor((maxRows + 1) / 2) : maxRows;
@@ -536,7 +545,7 @@ export function registerBand(on) {
     if (selected.key === 'waits') return h.Box({ flexDirection: 'column', children: bars });
     const detail = bandDetail(h, selected.key, bandDetailModel(snapshot, selected.key), room, {
       busy: selected.key==='jail'?new Set((snapshot.detainedRecords ?? []).filter(record=>busy.has(detentionKey(record))).map(record=>record.id)):busy,
-      more: showDetails,
+      more: open,
       decide: (ref, decision) => void decideInBand($, ctx, ref, decision),
       release: id => void releaseInBand($, ctx, id),
     });

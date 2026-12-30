@@ -1,6 +1,6 @@
 // What needs the person, per project: detained agents and review decisions.
 // The band above the prompt draws it; a toast says when something new arrives.
-import { disciplineState } from './discipline.js';
+import { disciplineState, sessionsOf } from './discipline.js';
 import { projectRound, readProjectShared } from './events.js';
 import { reduceReviews, judgeUsage, PENDING_DAYS } from './judge.js';
 import { autoReviews, gateSettings, loadProjectSettings, withAutoReviews } from './project-rules.js';
@@ -101,6 +101,12 @@ export async function refreshStatus($, ctx) {
       recentReviews = reviews.filter(review => now - review.at < PENDING_DAYS * DAY_MS);
       detainedRecords = discipline.violations.filter(record => record.sanction === 'detain' && record.status === 'active');
       agents = sessionTimeline(events, ctx.projectId, ctx.sessionId, { discipline, reviews, now, includeProgress: false,runningAgents:activeAgentIds(ctx) })?.agents ?? [];
+      // Agents left running by /clear still work here, though their records began before it.
+      for (const earlier of sessionsOf(ctx.sessionId).slice(1)) {
+        const moved = events.map(event => event.agentId && event.sessionId === ctx.sessionId ? { ...event, sessionId: earlier } : event);
+        agents.push(...(sessionTimeline(moved, ctx.projectId, earlier, { discipline, reviews, now, includeProgress: false, runningAgents: activeAgentIds(ctx) })?.agents ?? [])
+          .filter(agent => agent.status === 'running' && !agents.some(other => other.agentId === agent.agentId)).map(agent => ({ ...agent, sessionId: earlier })));
+      }
       if (settings.checklist) checklist = checklistOf(events, ctx.sessionId, now);
       counts = { ...statusCounts(discipline, reviews, now, settings), judgedToday: judgeUsage(events, ctx.projectId, now).today,
         violations: discipline.violations.filter(record => record.status === 'active').length };

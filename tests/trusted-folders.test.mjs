@@ -168,6 +168,8 @@ test('the gate keeps removal consent without asking Git to inspect a worktree',a
  assert.equal(await asks('rm -rf dist'),false,'a named build directory is still routine');
  assert.equal(await asks('mv saved.txt dist/ && rm -rf dist'),true,'a move invalidates the build directory exemption');
  assert.equal(await asks('/bin/mv saved.txt dist/ && rm -rf dist'),true);
+ await w.$.fs.write(project+'/packages/a/dist/x.js','built');
+ assert.equal(await asks('rm -rf packages/*/dist'),false);assert.equal(await asks('mv saved.txt packages/a/dist/ && rm -rf packages/*/dist'),true);
  assert.equal(await asks('for file in saved.txt; do mv "$file" dist/; done; rm -rf dist'),true);
  assert.equal(calls.includes('git'),false);
  await saveProjectSettings(w.$,ctx,{mode:'enforce',rules:[{id:'user:no-src',action:'fs.remove',target:'src/**',effect:'deny'}]});

@@ -132,6 +132,14 @@ test('maintenance of other projects waits before starting and pauses between pro
  assert.deepEqual(calls.map(entry=>typeof entry==='number'?'pause':entry),['pause','prune','pause','prune']);
 });
 
+test('a session that ends at once leaves the turn of the day to the next one',async t=>{
+ const {w,ctx}=await fresh(t),other={...ctx,projectId:'1'.repeat(64),mark:undefined};await put(w,other,'tool.request',60,{},'old');
+ const sleep=w.$.clock.sleep;w.$.clock.sleep=()=>new Promise(()=>{});void maintain(w.$,ctx);
+ await new Promise(resolve=>setTimeout(resolve,150));
+ w.$.clock.sleep=async()=>{};await maintain(w.$,ctx);w.$.clock.sleep=sleep;
+ assert.equal((await readProject(w.$,other)).events.length,0);
+});
+
 test('a project deleted while another is pruned gets nothing written back',async t=>{
  for(const [marked,all] of [[true,false],[false,false],[true,true],[false,true]]){
   const {w,ctx}=await fresh(t);
@@ -158,4 +166,11 @@ test('projects nobody opens are pruned on a host without a clock as well',async 
   await maintain(w.$,ctx);
   for(const other of others)assert.deepEqual((await readProject(w.$,other)).events.map(event=>event.kind),['judge.review']);
  }
+});
+
+test('pruning a long history lets other work in between',async t=>{
+ const {w,ctx}=await fresh(t),steps=[];for(let i=0;i<250;i++)await put(w,ctx,'tool.request',90,{tool:'Read'},'old'+i);
+ const run=w.$.process.run;w.$.process.run=(argv,...rest)=>{if(argv[0]==='/bin/rm')steps.push('delete');return run(argv,...rest);};
+ assert.equal((await pruneProject(w.$,ctx,Date.now(),async()=>{steps.push('pause');})).removed,250);
+ assert.match(steps.join(' '),/delete pause (?:pause )*delete pause (?:pause )*delete$/);
 });

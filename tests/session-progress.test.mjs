@@ -225,3 +225,51 @@ test('a fresh output sample replaces its expiry timer and expiry redraws the foo
   assert.equal(live.outputRate(ctx),null);
   assert.equal(redraws,3);
 });
+
+test('a check in a longer command passes only when nothing it printed or returned says otherwise', async () => {
+  const { verificationCheck, combinedResults } = history;
+  const ok = stdout => ({ result: { stdout, stderr: '', interrupted: false } }), broke = out => ({ isError: true, result: `Error: Exit code 1\n${out}`, text: `Exit code 1\n${out}` });
+  const read = async (command, reply) => combinedResults(await verificationCheck(command, 'c'), command, reply).map(row => [row.label, row.outcome, row.reason, ...(row.runs ? [JSON.stringify(row.runs)] : [])].join(' '));
+  const jest = 'Test Suites: 1 failed, 1 passed, 2 total\nTests:       5 passed, 5 total\n', good = 'Test Suites: 2 passed, 2 total\nTests:       5 passed, 5 total\n';
+  const node = (pass, fail) => `ℹ pass ${pass}\nℹ fail ${fail}\nℹ cancelled 0\n`;
+  for (const [command, reply, ...rows] of [
+    // A file that did not load, a snapshot, an error outside the tests, coverage, a crash.
+    ['cd app && npm test', broke(jest), 'npm test failed printed [[5,0]]'], ['npm test 2>&1 | tail -4', ok(jest), 'npm test failed printed [[5,0]]'],
+    ['npm test | tail', ok(good + 'Snapshots:   1 failed, 3 passed, 4 total'), 'npm test failed printed [[5,0]]'],
+    ['npm test | tail', ok(' Test Files  1 passed (1)\n      Tests  5 passed (5)\n     Errors  1 error\n'), 'npm test failed printed [[5,0]]'],
+    ['cd app && npm test', broke(good + 'Jest: "global" coverage threshold for lines (80%) not met: 40%'), 'npm test failed printed [[5,0]]'],
+    ['npm test | tail', ok(good + 'Jest: "global" coverage threshold for lines (80%) not met: 40%'), 'npm test unknown printed [[5,0]]'],
+    ['cargo test 2>&1 | tail -12', ok('test result: ok. 3 passed; 0 failed; 0 ignored\nerror: test failed, to rerun pass `--test it`'), 'cargo test failed printed [[3,0]]'],
+    ['npm test | tail -2', ok('Test Suites: 1 failed, 1 total\nTests:       0 total'), 'npm test failed summary'],
+    // The line about the files was cut away, or the output itself was.
+    ['npm test | grep pass', ok('ℹ pass 5'), 'npm test unknown printed [[5,null]]'], ['npm test | grep Tests:', ok('Tests:       5 passed, 5 total'), 'npm test unknown printed [[5,0]]'], ['npm test | tail', ok(good), 'npm test passed printed [[5,0]]'],
+    ['npm test | cat', ok('[4000 characters truncated]\n' + node(3, 0)), 'npm test unknown printed [[3,0]]'], ['npm test | cat', ok(node(3, 1) + 'x\n'.repeat(120000) + node(4, 0)), 'npm test unknown printed [[4,0]]'],
+    // Whose numbers these are, nothing tells.
+    ['go test ./...; npm test', ok('FAIL\n' + node(3, 0)), 'go test, npm test unknown printed [[3,0]]'], ['./run-tests.sh; npm test', ok(node(3, 0)), 'npm test unknown printed [[3,0]]'],
+    ['npm test; npm test -- b', ok(node(3, 0)), 'npm test unknown printed [[3,0]]'], ['npm test && tsc --noEmit', broke(node(3, 0)), 'npm test unknown printed [[3,0]]', 'tsc unknown compound'],
+    // Each check has its own entry.
+    ['npm run lint; npm test', broke(node(3, 2)), 'npm test failed printed [[3,2]]', 'npm run lint unknown compound'], ['npm run lint && npm test', ok(node(3, 0)), 'npm test passed chained', 'npm run lint passed chained'],
+    ['npm test 2>&1 | tail -5', ok(node(96, 0)), 'npm test passed printed [[96,0]]'], ['cd x; npm test || true', ok(node(3, 0)), 'npm test passed printed [[3,0]]'],
+  ]) assert.deepEqual(await read(command, reply), rows, command);
+});
+
+test('a failure among very many printed results is not lost', () => {
+  const line = (passed, failed) => `test result: ${failed ? 'FAILED' : 'ok'}. ${passed} passed; ${failed} failed; 0 ignored`;
+  const { testCounts, countsText } = history, runs = testCounts({ result: { stdout: [line(3, 2), ...Array(12).fill(line(4, 0))].join('\n'), stderr: '' } });
+  assert.equal(runs.length, 8);assert.deepEqual([0, 1].map(at => runs.reduce((sum, run) => sum + run[at], 0)), [51, 2]);assert.ok(countsText(runs));
+  // A number that was cut away stays unknown.
+  assert.deepEqual(testCounts({ result: { stdout: ['ℹ pass 1', ...Array(9).fill('ℹ pass 2\nℹ fail 0')].join('\n'), stderr: '' } })[0], [5, null]);
+});
+
+test('the words beside a result say no more than what was printed', async () => {
+  const { historyCheckRows } = await import('../plugins/agent-arbiter/hooks/history-view.js'), { setLanguage } = await import('../plugins/agent-arbiter/hooks/i18n.js');
+  const h = new Proxy({}, { get: (_, type) => props => ({ type, props }) }), words = node => Array.isArray(node) ? node.flatMap(words) : typeof node === 'string' ? [node] : words(node?.props?.children ?? []);
+  const show = (outcome, runs, more = {}) => words(historyCheckRows(h, [{ id: 'c', kind: 'test', label: 'npm test', outcome, reason: 'printed', ...(runs && { runs }), at: 0, attempts: 1, resolvedAt: null, ...more }], [])).join('|');
+  assert.match(show('passed', [[5, 0]]), /Passed\|.*5 passed, 0 failed, as printed by/);assert.match(show('failed', [[5, 0]]), /but the test run itself failed/);
+  assert.match(show('unknown', [[5, 0]]), /does not confirm/);assert.match(show('unknown', [[5, null]]), /number of failures was cut/);
+  const cut = show('unknown', [[null, 0]]);assert.match(cut, /\|0 failed, .*number that passed was cut/);assert.doesNotMatch(cut, /0 passed/);
+  assert.match(show('failed', null, { reason: 'summary' }), /its run failed/);assert.match(show('unknown', null, { reason: 'compound', untold: true, attempts: 3 }), /3 runs.*no separate result/);
+  setLanguage('vi');
+  try { for (const [outcome, runs, more] of [['failed', [[5, 0]]], ['unknown', [[5, 0]]], ['unknown', [[null, 0]]], ['failed', null, { reason: 'summary' }], ['unknown', null, { reason: 'compound', untold: true, attempts: 3 }]]) assert.doesNotMatch(show(outcome, runs, more), /progress\.|[{}]|printed|runs/); }
+  finally { setLanguage('en'); }
+});

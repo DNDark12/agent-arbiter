@@ -54,10 +54,9 @@ export function barText(bar, cells) {
   return '█'.repeat(filled) + partial + '░'.repeat(count - filled - partial.length);
 }
 
-// Square particles drift as a tiled field. Each layer comes into view
-// farther along the fill, so more dots are present near the badge.
+// A tiled field of square particles fades in toward the badge.
 const PILL_HEIGHT = 20;
-const DOT = 2, PITCH = 3, PULSE_GROUPS = 14, STREAM_COLUMNS = 127, TICK = 60;
+const DOT = 2, PITCH = 3, STREAM_COLUMNS = 127, STREAM_DISTANCE = STREAM_COLUMNS * PITCH;
 const escapeText = text => String(text).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 export const textWidth = text => [...String(text)].reduce((sum, char) => sum + (/[0-9]/.test(char) ? 6.9 : char === ' ' ? 3.3 : /[A-ZĐ]/.test(char) ? 7.6 : 6.4), 0);
 // The columns a text takes in a terminal: two for each wide character, none for a mark on the one before.
@@ -72,21 +71,6 @@ export function clipCells(text, cells) {
 export const pillWidth = label => Math.round(textWidth(label) + 22);
 
 const hash = n => { const x = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
-const glintTracks = Array.from({ length: PULSE_GROUPS }, (_, index) => {
-  const ticks = 38 + Math.floor(hash(index * 193 + 19) * 29);
-  const duration = ticks * TICK;
-  const phase = Math.floor(hash(index * 127 + 11) * ticks) * TICK;
-  const levels = [0, .17, .38, .72];
-  const frames = [];
-  let level = 0;
-  for (let tick = 0; tick < ticks; ) {
-    frames.push(`${(tick * 100 / ticks).toFixed(2)}%{opacity:${levels[level]}}`);
-    const random = hash(index * 311 + tick * 73);
-    tick += 1 + Math.floor(hash(index * 719 + tick * 83) * 4);
-    level = random < .34 ? 0 : random < .68 ? Math.min(3, level + 1) : Math.max(0, level - 1);
-  }
-  return { name: 'flicker-' + index, duration, phase, frames: frames.join('') };
-});
 
 function highlight(fill) {
   if (!/^#[0-9a-f]{6}$/i.test(fill)) return fill;
@@ -97,19 +81,11 @@ function highlight(fill) {
   return `rgb(${channels.join(',')})`;
 }
 
-const DENSITY = [[0,.21],[.15,.43],[.35,.67],[.56,.91]];
-const DISTANCE = STREAM_COLUMNS * PITCH;
-const DRIFT = [[0,0],[22,21],[45,60],[70,88],[100,STREAM_COLUMNS]];
-const driftKeys = DRIFT.map(([percent, column], index) => {
-  const next = DRIFT[index + 1];
-  const timing = next ? `animation-timing-function:steps(${next[1]-column});` : '';
-  return `${percent}%{transform:translateX(${-column*PITCH}px);${timing}}`;
-}).join('');
-
-const particleTiles = (() => {
-  const layers = DENSITY.map(() => ({
-    grains: [[], []], glints: Array.from({ length: PULSE_GROUPS }, () => []),
-  }));
+const streamStyle = `<style>.stream{animation:stream 7.62s linear infinite}` +
+  `@keyframes stream{from{transform:translateX(0)}to{transform:translateX(-${STREAM_DISTANCE}px)}}` +
+  '@media (prefers-reduced-motion: reduce){.stream{animation:none}}</style>';
+const particleTile = (() => {
+  const grains = [[], [], []];
   for (let column = 0; column < STREAM_COLUMNS; column++) {
     // Neighbouring columns share some noise, producing groups and gaps.
     const band = (hash(column + 97) + hash((column + 1) % STREAM_COLUMNS + 97) +
@@ -117,46 +93,25 @@ const particleTiles = (() => {
     for (let y = 0; y + DOT <= PILL_HEIGHT; y += PITCH) {
       const position = column * 41 + y * 79;
       if (hash(position + 9) > .46 + band * .50) continue;
-      const layer = layers[Math.floor(hash(position + 2731) * layers.length)];
       const square = `M${column*PITCH} ${y}h${DOT}v${DOT}h-${DOT}z`;
-      layer.grains[hash(position + 137) > .62 ? 1 : 0].push(square);
-      if (hash(position + 1327) < .27) {
-        layer.glints[Math.floor(hash(position + 7223) * PULSE_GROUPS)].push(square);
-      }
+      const brightness = hash(position + 137);
+      grains[brightness < .62 ? 0 : brightness < .9 ? 1 : 2].push(square);
     }
   }
-  return layers.map(({ grains, glints }) => ({
-    base: grains.map((group, index) => `<path opacity="${index ? .57 : .32}" d="${group.join('')}"/>`).join(''),
-    glints: glints.map((group, index) => group.length ?
-      `<path class="glint flicker-${index}" opacity="0" d="${group.join('')}"/>` : '').join(''),
-  }));
+  return grains.map((group, index) => `<path opacity="${[.32, .57, .78][index]}" d="${group.join('')}"/>`).join('');
 })();
 
-function pixelMask(id, end, stops) {
-  const gradient = stops.map(([at, opacity]) => `<stop offset="${at}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
-  return `<linearGradient id="${id}">${gradient}</linearGradient><mask id="${id}-mask"><rect width="${end}" height="${PILL_HEIGHT}" fill="url(#${id})"/></mask>`;
-}
-
-function pixelStream(fill, start, end, moving, now) {
+function pixelStream(fill, start, end, moving) {
   if (end < DOT + 2) return '';
-  const ink = highlight(fill), shoulder = start / end, tail = start < end ? 0 : 1;
-  const definitions = [`<clipPath id="filled"><rect width="${end}" height="${PILL_HEIGHT}"/></clipPath>`];
-  const layers = particleTiles.map(({ base, glints }, index) => {
-    const [from, full] = DENSITY[index];
-    const id = 'particles-' + index, mask = 'density-' + index;
-    definitions.push(pixelMask(mask, end, [[from * shoulder,0],[full * shoulder,1],[shoulder,1],[1,tail]]),
-      `<pattern id="${id}" width="${DISTANCE}" height="${PILL_HEIGHT}" patternUnits="userSpaceOnUse" fill="${ink}">${base}${moving ? glints : ''}</pattern>`);
-    return `<g mask="url(#${mask}-mask)"><rect class="stream" width="${end+DISTANCE}" height="${PILL_HEIGHT}" fill="url(#${id})"/></g>`;
-  }).join('');
-  let style = '';
-  if (moving) {
-    const cycle = STREAM_COLUMNS * TICK;
-    const drift = `.stream{animation:stream ${cycle/1000}s infinite;animation-delay:-${(now%cycle)/1000}s}@keyframes stream{${driftKeys}}`;
-    const pulses = glintTracks.map(({ name, duration, phase, frames }) =>
-      `.${name}{opacity:0;animation:${name} ${duration/1000}s step-end infinite;animation-delay:-${((now+phase)%duration)/1000}s}@keyframes ${name}{${frames}}`).join('');
-    style = `<style>${drift}${pulses}@media (prefers-reduced-motion: reduce){.stream{animation:none}.glint{display:none}}</style>`;
-  }
-  return `<defs>${definitions.join('')}</defs>${style}<g clip-path="url(#filled)">${layers}</g>`;
+  const shoulder = start / end;
+  const stops = [[0,0],[.21*shoulder,.23],[.43*shoulder,.48],[.67*shoulder,.72],[shoulder,1],[1,start < end ? 0 : 1]];
+  const fade = stops.map(([at, opacity]) => `<stop offset="${at}" stop-color="#fff" stop-opacity="${opacity}"/>`).join('');
+  const definitions = `<defs><linearGradient id="particle-fade">${fade}</linearGradient>` +
+    `<mask id="particle-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="${end}" height="${PILL_HEIGHT}">` +
+    `<rect width="${end}" height="${PILL_HEIGHT}" fill="url(#particle-fade)"/></mask>` +
+    `<pattern id="particles" width="${STREAM_DISTANCE}" height="${PILL_HEIGHT}" patternUnits="userSpaceOnUse" fill="${highlight(fill)}">${particleTile}</pattern></defs>`;
+  return definitions + (moving ? streamStyle : '') +
+    `<g mask="url(#particle-mask)"><rect class="stream" width="${end + (moving ? STREAM_DISTANCE : 0)}" height="${PILL_HEIGHT}" fill="url(#particles)"/></g>`;
 }
 
 export function pillTrackSvg({ label, color, value = 0, max = null, width = 240, left = 0, moving = true }) {
@@ -187,7 +142,7 @@ export function pillTrackSvg({ label, color, value = 0, max = null, width = 240,
       `<defs><linearGradient id="pill-blend" gradientUnits="userSpaceOnUse" x1="${Math.max(0,start-24)}" x2="${shoulder}"><stop stop-color="${fill}" stop-opacity="0"/><stop offset=".62" stop-color="${fill}" stop-opacity=".31"/><stop offset="1" stop-color="${fill}"/></linearGradient></defs>`,
       complete ? `<rect width="${track}" height="${PILL_HEIGHT}" fill="url(#pill-blend)"/>`
         : `<path d="M0 0H${end-mid}a${mid} ${mid} 0 0 1 0 ${PILL_HEIGHT}H0Z" fill="url(#pill-blend)"/>`);
-    parts.push(pixelStream(fill, Math.min(start, shoulder), shoulder, moving && start > 12, Date.now()));
+    parts.push(pixelStream(fill, Math.min(start, shoulder), shoulder, moving && start > 12));
   }
   for (let i = 1; i < 4; i++) {
     const x = Math.round((i * track) / 4);
@@ -273,27 +228,75 @@ export function agentTreeGutterSvg({ parents = [], nextSibling = false, hasChild
 }
 
 // One subagent as a thin strip under the band's bar: tinted by how its run
-// stands, a twinkle while it works. Its words are native text over the picture,
+// stands, with glints while running and a sweep once done. Its words are native text over the picture,
 // so the picture, and its animation, stays the same until the run's state changes.
 export const STRIP_HEIGHT = 20;
 export const MIN_STRIP_WIDTH = 80;
 // Room around a strip inside its picture, so strips stand apart from each other.
 const STRIP_PAD = 2;
-export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true }) {
+function stripGlints(key, left, width, color, command) {
+  // Seed each row once by identity so redraws keep the same animation. A glint
+  // moves to its next position while invisible and fades in only after it arrives.
+  let seed = 0;
+  for (const char of key) seed = (Math.imul(seed, 31) + char.codePointAt(0)) >>> 0;
+  const scope = `${seed.toString(36)}-${left}-${width}`;
+  const clip = `strip-edge-${scope}`;
+  const styles = [], dots = [], slots = 10;
+  const spacing = command ? 32 : 20;
+  const count = Math.min(command ? 20 : 32, Math.max(5, Math.round(width / spacing)));
+  for (let index = 0; index < count; index++) {
+    const name = `twinkle-${scope}-${index}`, offset = seed + index * 5171;
+    const pulse = 1700 + Math.floor(hash(offset + 5) * 600);
+    const duration = pulse * slots;
+    const delay = -Math.floor(hash(offset + 19) * duration);
+    const frames = [];
+    for (let slot = 0; slot < slots; slot++) {
+      const sample = offset + slot * 101;
+      const x = left + Math.floor(hash(sample + 37) * (width - DOT));
+      const y = STRIP_PAD + 2 + Math.floor(hash(sample + 59) * (STRIP_HEIGHT - DOT - 3));
+      frames.push(`${slot * 100 / slots}%{transform:translate(${x}px,${y}px)}`);
+    }
+    styles.push(`.${name}{animation:${name} ${duration}ms steps(1,end) ${delay}ms infinite,` +
+      `arbiter-glint ${pulse}ms ease-in-out ${delay % pulse}ms infinite}@keyframes ${name}{${frames.join('')}}`);
+    dots.push(`<rect class="${name}" width="${DOT}" height="${DOT}" opacity="0"/>`);
+  }
+  return `<defs><clipPath id="${clip}"><rect x="${left}" y="${STRIP_PAD}" width="${width}" height="${STRIP_HEIGHT}" rx="${STRIP_HEIGHT / 2}"/></clipPath></defs>` +
+    `<style>@media (prefers-reduced-motion: no-preference){${styles.join('')}` +
+    '@keyframes arbiter-glint{0%,85%,100%{opacity:0}42%{opacity:.65}}' +
+    '.arbiter-strip-dot{animation:arbiter-strip-dot 1.6s ease-in-out infinite}@keyframes arbiter-strip-dot{50%{opacity:.9}}}</style>' +
+    `<g clip-path="url(#${clip})" fill="${highlight(color)}">${dots.join('')}</g>`;
+}
+
+function doneSweep(left, width, radius) {
+  const edge = `arbiter-done-edge-${left}-${width}`;
+  const band = width / 3;
+  // Move from just outside the left edge to just outside the right, then rest.
+  return `<defs><clipPath id="${edge}"><rect x="${left + 1}" y="${STRIP_PAD + 1}" width="${width - 2}" height="${STRIP_HEIGHT - 2}" rx="${radius - 1}"/></clipPath>` +
+    '<linearGradient id="arbiter-done-light"><stop stop-color="#70BCEB" stop-opacity="0"/>' +
+    '<stop offset=".31" stop-color="#81BBFF" stop-opacity=".20"/><stop offset=".54" stop-color="#B5F5E0" stop-opacity=".29"/>' +
+    '<stop offset=".78" stop-color="#88E9BF" stop-opacity=".16"/><stop offset="1" stop-color="#88E9BF" stop-opacity="0"/></linearGradient></defs>' +
+    '<style>@media(prefers-reduced-motion:no-preference){.arbiter-done-sweep{opacity:1;transform-box:fill-box;animation:arbiter-done-sweep 4.8s linear infinite}' +
+    '@keyframes arbiter-done-sweep{0%{transform:translateX(0)}52%,100%{transform:translateX(400%)}}}</style>' +
+    `<g clip-path="url(#${edge})"><rect class="arbiter-done-sweep" x="${left - band}" y="${STRIP_PAD}" width="${band}" height="${STRIP_HEIGHT}" fill="url(#arbiter-done-light)" opacity="0"/></g>`;
+}
+
+export function agentStripSvg({ state = 'running', width = 300, left = 0, effects = true, key = '', command = false }) {
   const color = paint(RUN_COLORS[state] ?? RUN_COLORS.done), w = Math.max(MIN_STRIP_WIDTH, Math.round(width)), r = STRIP_HEIGHT / 2;
   const height = STRIP_HEIGHT + STRIP_PAD * 2, mid = height / 2, moving = effects && state === 'running';
-  // The twinkle stays clear of the time at the right.
-  const twinkle = [];
-  if (moving) for (let x = 22; x < w - (w > 240 ? 150 : 10); x += 6) {
-    const y = STRIP_PAD + 4 + Math.floor(hash(x * 31) * 3) * 3;
-    if (hash(x * 17) > .45) continue;
-    twinkle.push(`<rect x="${left + x}" y="${y}" width="2" height="2" fill="${color}" opacity=".35" class="tw" style="animation-delay:-${(hash(x * 7) * 2.4).toFixed(2)}s"/>`);
+  const total = left + w, marker = left + r + 2;
+  if (state === 'done') {
+    return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">` +
+      '<defs><linearGradient id="arbiter-done-fill"><stop stop-color="#69C6A5" stop-opacity=".20"/>' +
+      '<stop offset=".55" stop-color="#61ABA8" stop-opacity=".14"/><stop offset="1" stop-color="#8A9BD5" stop-opacity=".10"/></linearGradient></defs>' +
+      '<style>@media(prefers-color-scheme:light){.arbiter-done-check{stroke:#287C64}}</style>' +
+      `<rect x="${left + .5}" y="${STRIP_PAD + .5}" width="${w - 1}" height="${STRIP_HEIGHT - 1}" rx="${r - .5}" fill="url(#arbiter-done-fill)" stroke="#70BBA7" stroke-opacity=".30"/>` +
+      (effects ? doneSweep(left, w, r) : '') +
+      `<path class="arbiter-done-check" d="M${marker - 3.5} ${mid}l2.3 2.3 4.8-5" fill="none" stroke="#8BE0C0" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` };
   }
-  const style = moving ? '<style>@media (prefers-reduced-motion: no-preference) { .tw { animation: tw 2.4s ease-in-out infinite } .dot { animation: tw 1.6s ease-in-out infinite } } @keyframes tw { 50% { opacity: .9 } }</style>' : '';
-  const total = left + w;
-  return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">${style}` +
-    `<rect y="${STRIP_PAD}" width="${w}" height="${STRIP_HEIGHT}" x="${left}" rx="${r}" fill="${color}" fill-opacity=".15"/>${twinkle.join('')}` +
-    `<circle cx="${left + r + 2}" cy="${mid}" r="3" fill="${color}"${moving ? ' class="dot"' : ''}/></svg>` };
+  return { width: total, height, source: `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height}" viewBox="0 0 ${total} ${height}">` +
+    `<rect y="${STRIP_PAD}" width="${w}" height="${STRIP_HEIGHT}" x="${left}" rx="${r}" fill="${color}" fill-opacity=".15"/>` +
+    (moving ? stripGlints(key, left, w, color, command) : '') +
+    `<circle cx="${marker}" cy="${mid}" r="3" fill="${color}"${moving ? ' class="arbiter-strip-dot"' : ''}/></svg>` };
 }
 
 // A time that counts by itself where the surface can run one, else null.

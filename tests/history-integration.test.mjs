@@ -6,7 +6,11 @@ import {backgroundCommands} from '../plugins/agent-arbiter/hooks/notes.js';
 import {world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {emit,readProject} from '../plugins/agent-arbiter/hooks/events.js';
-import {toolUseRows} from '../plugins/agent-arbiter/hooks/history-view.js';
+import {historyCheckRows,toolUseRows} from '../plugins/agent-arbiter/hooks/history-view.js';
+import {bandSnapshot,refreshStatus} from '../plugins/agent-arbiter/hooks/status.js';
+import {saveProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
+import {checklistOf} from '../plugins/agent-arbiter/hooks/checklist.js';
+import {resetDiscipline} from '../plugins/agent-arbiter/hooks/discipline.js';
 
 async function eventually(read, expected) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -133,6 +137,102 @@ test('clearing an idle session does not borrow a background command from another
   await hooks.get('session.start')($,{source:'clear'},async event=>event);
   assert.deepEqual(backgroundCommands(await observationContext($)),[]);
   assert.deepEqual(backgroundCommands(prior).map(job=>job.id),['other-job']);
+});
+
+// A plugin with its hooks on a fake host whose session can be swapped, as /clear does.
+async function hooked(t,first='first') {
+  const {register}=await import('../plugins/agent-arbiter/hooks/register.js'),{$,command}=await world(t),hooks=new Map(),state={session:first};
+  $.session.id=async()=>state.session;$.session.version=async()=>({version:'2.1.358'});$.session.model=async()=>null;$.command={register:async()=>{}};$.ui={...$.ui,invalidate(){}};
+  register((...args)=>{hooks.set(args[0],args.at(-1));return {catch(){}};},{language:'en'});
+  const pass=async event=>event,call=(event,answer=async()=>({result:{exitCode:0}}))=>hooks.get('tool.call')($,event,answer);
+  return {$,command,hooks,state,call,clear:(next,cwd)=>clearSession(hooks,$,cwd,state.session,next,id=>{state.session=id;}),
+    end:(id,cwd)=>hooks.get('classic.SessionEnd')($,{reason:'clear',session_id:id,cwd},pass),begin:(id,cwd)=>hooks.get('classic.SessionStart')($,{source:'clear',session_id:id,cwd},pass)};
+}
+
+test('what still runs goes on after /clear, wherever Claude stands by then',async t=>{
+  const {$,state,call,clear,hooks}=await hooked(t),prior=await observationContext($);
+  await call({tool:'Bash',tool_use_id:'server',command:'npm run dev'},async()=>({result:{backgroundTaskId:'server-1'}}));
+  await call({tool:'Workflow',tool_use_id:'flow',name:'x'},async()=>({result:{status:'async_launched',taskId:'flow-1'}}));
+  await emit($,prior,null,'spawn.request','a',{spawnAttemptId:'a',agentType:'helper',task:'t'});await emit($,prior,null,'spawn.result','a',{spawnAttemptId:'a',childAgentId:'agent-1',status:'started'});
+  // The end is told from the folder Claude moved to, the start from the one it was opened in.
+  await hooks.get('classic.SessionEnd')($,{reason:'clear',session_id:'first',cwd:prior.root+'/packages/api'},async event=>event);state.session='second';
+  await hooks.get('classic.SessionStart')($,{source:'clear',session_id:'second',cwd:prior.root},async event=>event);
+  const current=await observationContext($);assert.deepEqual(backgroundCommands(current).map(job=>job.id),['server-1']);
+  await refreshStatus($,current);assert.deepEqual(bandSnapshot(current).agents.map(agent=>[agent.agentId,agent.status]),[['agent-1','running']]);
+  await hooks.get('prompt.submit')($,{origin:{kind:'task-notification'},text:'<task-notification>\n<task-id>flow-1</task-id>\n<status>completed</status>\n</task-notification>'},async event=>event);
+  await eventually(async()=>(await readProject($,prior)).events.filter(event=>event.kind==='tool.background').map(event=>[event.sessionId,event.data.toolCallId]),[['first','flow']]);
+  // Seen running a moment ago, it is not one whose state nobody knows.
+  const old=Date.now;t.after(()=>{Date.now=old;});Date.now=()=>old()+40*60*1000;
+  assert.equal(backgroundCommands(current)[0].uncertain,true);
+  await call({tool:'TaskOutput',task_id:'server-1',tool_use_id:'look'},async()=>({result:{task:{id:'server-1',status:'running'}}}));
+  assert.equal(backgroundCommands(current)[0].uncertain,false);Date.now=old;
+  await clear('third',prior.root);assert.deepEqual(backgroundCommands(await observationContext($)).map(job=>job.id),['server-1']);
+});
+
+test('a session that starts long after another was cleared is not taken for the one that follows it',async t=>{
+  let ahead=0;const real=Date.now;t.mock.method(Date,'now',()=>real()+ahead);
+  for(const [seconds,carried] of [[9,['dev']],[11,[]]]){
+    ahead=0;const {$,state,call,end,begin}=await hooked(t),{root}=await observationContext($);
+    await call({tool:'Bash',tool_use_id:'dev',command:'npm run dev'},async()=>({result:{backgroundTaskId:'dev'}}));
+    await end('first',root);ahead=seconds*1000;state.session='next';await begin('next',root);
+    assert.deepEqual(backgroundCommands(await observationContext($)).map(job=>job.id),carried,seconds+' seconds');
+  }
+});
+
+test('a check in a longer command shows the numbers it printed, and those that tell nothing are one row',async t=>{
+  const {$,call}=await hooked(t),ctx=await observationContext($);let number=0;
+  const run=(command,stdout,more={})=>call({tool:'Bash',tool_use_id:'c'+ ++number,command},async()=>({result:{stdout,stderr:'',interrupted:false,...more}}));
+  await run('node --test tests/a.mjs 2>&1 | tail -5','ℹ pass 96\nℹ fail 0\n');
+  await run('cd x; npm test | tail','ℹ pass 9\nℹ fail 2\n');
+  await run('cd x && npm run lint','done');
+  await run('npm test | grep pass','ℹ pass 7\n');
+  await run('npm test | tail -1','1 passed in 2.0s\n',{backgroundTaskId:'later'});
+  for(let i=0;i<5;i++)await run('pytest | head -1','collected');
+  const {checks,agents}=sessionTimeline((await readProject($,ctx)).events,ctx.projectId,ctx.sessionId);
+  assert.deepEqual(checks.map(row=>[row.kind,row.outcome,row.reason,row.attempts]).sort(),[['lint','passed','chained',1],['test','failed','printed',1],['test','passed','printed',1],['test','unknown','background',1],['test','unknown','compound',5],['test','unknown','printed',1]]);
+  const h=new Proxy({},{get:(_,type)=>props=>({type,props})}),words=node=>Array.isArray(node)?node.flatMap(words):typeof node==='string'?[node]:words(node?.props?.children ?? []);
+  const shown=words(historyCheckRows(h,checks,agents)).join('|');
+  assert.match(shown,/node --test · Passed\|[^|]*\|96 passed, 0 failed, as printed/);assert.match(shown,/npm test · Failed\|[^|]*\|9 passed, 2 failed/);assert.match(shown,/5 (?:runs|attempts)/);
+});
+
+test('the list of the desktop app is the list of the session',async t=>{
+  const {$,call}=await hooked(t),ctx=await observationContext($),app='mcp__ccd_turn__',ok=async()=>({text:'Plan shown'});let number=0;
+  await saveProjectSettings($,ctx,{checklist:true});
+  const plan=(event,answer=ok,agentId)=>call({tool:app+'update_plan',tool_use_id:'p'+ ++number,...event,...(agentId&&{agentId})},answer);
+  const list=async()=>checklistOf((await readProject($,ctx)).events,ctx.sessionId).tasks.map(task=>task.label+' '+task.status);
+  await plan({advance:true});assert.deepEqual(await list(),[]);
+  await plan({intro:'x',scope:'first_task',items:['A','B','C','D'].map((content,index)=>({content,status:index?'pending':'in_progress'}))});
+  await plan({advance:true});assert.deepEqual(await list(),['A completed','B in_progress','C pending','D pending']);
+  await plan({done:[2],start:4});assert.deepEqual(await list(),['A completed','B completed','C pending','D in_progress']);
+  // One that was refused, and one of a helper, change nothing.
+  await plan({items:[]},async()=>({isError:true,text:'no'}));await plan({items:[{content:'other',status:'pending'}]},ok,'helper');
+  assert.equal((await list()).length,4);
+  await plan({items:[{content:'C',status:'in_progress'},{content:'E',status:'pending'}]});assert.deepEqual(await list(),['C in_progress','E pending']);
+  await call({tool:app+'wrap_up',tool_use_id:'w',recap:'done'},ok);assert.deepEqual(await list(),['C completed','E completed']);
+});
+
+test('sessions cleared at the same time are not taken for one another',async t=>{
+  const {$,state,call,end,begin}=await hooked(t),{root}=await observationContext($);
+  await call({tool:'Bash',tool_use_id:'one',command:'npm run dev'},async()=>({result:{backgroundTaskId:'one'}}));
+  state.session='other';await call({tool:'Bash',tool_use_id:'two',command:'npm run dev'},async()=>({result:{backgroundTaskId:'two'}}));
+  await end('first',root);await end('other',root);
+  for(const next of ['next-a','next-b']){state.session=next;await begin(next,root);assert.deepEqual(backgroundCommands(await observationContext($)),[],next);}
+});
+
+test('a second break of a rule locks the helper, and neither a restart nor /clear lets it go',async t=>{
+  const {$,call,clear,state}=await hooked(t),ctx=await observationContext($);
+  await saveProjectSettings($,ctx,{mode:'enforce',rules:[{id:'user:s',action:'file.write',target:'secrets/**',effect:'deny'}]});
+  let number=0;const write=(path,agentId='helper')=>call({tool:'Write',file_path:ctx.root+'/'+path,agentId,tool_use_id:'w'+ ++number});
+  // One after the other, through the hook itself: the agent has read the first refusal.
+  assert.match((await write('secrets/a')).deny,/point penalty/);
+  // The process starts anew: what it knew is only in the records.
+  resetDiscipline();
+  assert.match((await write('secrets/b')).deny,/now locked/);assert.match((await write('src/a')).deny,/is locked/);
+  await clear('second',ctx.root);
+  assert.equal(state.session,'second');assert.match((await write('src/a')).deny,/is locked/,'after /clear');
+  assert.equal((await write('src/a','another')).deny,undefined);
+  // A penalty from before counts too.
+  assert.match((await write('secrets/a','late')).deny,/point penalty/);await clear('third',ctx.root);assert.match((await write('secrets/b','late')).deny,/now locked/);
 });
 
 test('a call recorded by 1.7.14 and seen again after the update is no conflict',async t=>{
@@ -264,5 +364,76 @@ test('a background command stays with its session when the session moves to anot
     for(const ctx of [first,second])assert.equal(backgroundCommands(ctx).length,0);
     // Its end is recorded where it was started.
     await eventually(async()=>(await readProject($,first)).events.filter(event=>event.kind==='tool.background').map(event=>[event.data.toolCallId,event.data.status]),[['job','completed']]);
+  }
+});
+
+test('every check of a longer command is in the history, each with what is known of it',async t=>{
+  const {$,call}=await hooked(t),ctx=await observationContext($);
+  await call({tool:'Bash',tool_use_id:'both',command:'npm run lint; npm test'},async()=>({isError:true,result:'Error: Exit code 1\nℹ pass 3\nℹ fail 2'}));
+  await call({tool:'Bash',tool_use_id:'two',command:'go test ./...; npm test'},async()=>({result:{stdout:'FAIL\nℹ pass 3\nℹ fail 0',stderr:'',interrupted:false}}));
+  const {checks}=sessionTimeline((await readProject($,ctx)).events,ctx.projectId,ctx.sessionId);
+  assert.deepEqual(checks.map(row=>row.label+' '+row.outcome).sort(),['go test, npm test unknown','npm run lint unknown','npm test failed']);
+});
+
+test('the list of the desktop app keeps its places, whatever a task is called',async t=>{
+  const {$,call}=await hooked(t),ctx=await observationContext($),app='mcp__ccd_turn__',ok=async()=>({text:'Plan shown'});let number=0;
+  await saveProjectSettings($,ctx,{checklist:true});
+  const plan=event=>call({tool:app+'update_plan',tool_use_id:'q'+ ++number,...event},ok),list=async()=>checklistOf((await readProject($,ctx)).events,ctx.sessionId).tasks.map(task=>task.label.slice(0,3)+' '+task.status);
+  await plan({items:[{content:'old',status:'in_progress'},{content:'low',status:'pending'}]});
+  await plan({items:[{content:'new'+'x'.repeat(600),status:'in_progress'},{content:'',status:'pending'},{content:'end',status:'later'}]});
+  assert.deepEqual(await list(),['new in_progress','… pending','end pending']);
+  await plan({start:3});assert.deepEqual(await list(),['new completed','… pending','end in_progress']);
+  // Sent at the same time, they count in the order the app answered them.
+  let answered;const first=new Promise(resolve=>{answered=resolve;});
+  await Promise.all([call({tool:app+'update_plan',tool_use_id:'q-both',advance:true},async()=>{await first;return ok();}),
+    call({tool:app+'update_plan',tool_use_id:'q-new',items:['n0','n1','n2'].map((content,index)=>({content,status:index?'pending':'in_progress'}))},async()=>{answered();return ok();})]);
+  assert.deepEqual(await list(),['n0 completed','n1 in_progress','n2 pending']);
+  await plan({items:[{content:'A',status:'completed'},{content:'B',status:'skipped'},{content:'C',status:'failed'},{content:'D',status:'in_progress'}]});
+  await call({tool:app+'wrap_up',tool_use_id:'w2',recap:'x'},ok);assert.deepEqual(await list(),['A completed','B skipped','C failed','D completed']);
+});
+
+// A helper that broke a rule twice and is locked, in a session that then goes on by /clear.
+async function lockedOver(t){
+  const h=await hooked(t),ctx=await observationContext(h.$);let number=0;
+  await saveProjectSettings(h.$,ctx,{mode:'enforce',rules:[{id:'user:s',action:'file.write',target:'secrets/**',effect:'deny'}]});
+  const write=path=>h.call({tool:'Write',file_path:ctx.root+'/'+path,agentId:'helper',tool_use_id:'w'+ ++number});
+  await write('secrets/a');await write('secrets/b');assert.match((await write('src/a')).deny,/is locked/);
+  return {...h,ctx,write,arbiter:args=>h.hooks.get('command.run')(h.$,{command:'arbiter',args,origin:{kind:'composer'}})};
+}
+test('a purge that deletes nothing leaves the lock of a helper from before /clear in force',async t=>{
+  const {$,ctx,state,hooks,call,write,arbiter}=await lockedOver(t),fs=await import('node:fs/promises');
+  await clearSession(hooks,$,ctx.root,state.session,'second',id=>{state.session=id;});
+  assert.match((await write('src/a')).deny,/is locked/);let sent=0;
+  const report=()=>call({tool:'SubagentHandback',message:'final',agentId:'helper',tool_use_id:'f'+ ++sent});assert.equal((await report()).deny,undefined);
+  const lock=`${ctx.archiveRoot}/projects/${ctx.projectId}/preferences.json.lock`;$.ui.ask=async(_,choices)=>choices.at(-1);
+  await fs.writeFile(lock,'another-session');assert.doesNotMatch((await arbiter('purge')).text,/^Deleted/);await fs.rm(lock,{force:true});
+  assert.match((await write('src/a')).deny,/is locked/);assert.ok((await report()).deny,'nor may it report once more');
+  assert.match((await arbiter('purge')).text,/^Deleted/);assert.equal((await write('src/a')).deny,undefined,'its records are gone');
+});
+
+test('a locked helper gives its final report once, also over /clear',async t=>{
+  const {$,ctx,state,hooks,call}=await lockedOver(t);let number=0;
+  const report=async()=>(await call({tool:'SubagentHandback',message:'final',agentId:'helper',tool_use_id:'r'+ ++number})).deny===undefined;
+  assert.deepEqual([await report(),await report()],[true,false]);
+  await clearSession(hooks,$,ctx.root,state.session,'second',id=>{state.session=id;});
+  assert.equal(await report(),false);
+});
+
+test('who a helper is, and that it is held, stays known over /clear',async()=>{
+  const discipline=await import('../plugins/agent-arbiter/hooks/discipline.js'),old={sessionId:'one',projectId:'p'},now={sessionId:'two',projectId:'p'},none={bindings:new Map()};
+  discipline.resetDiscipline();discipline.rememberCitizen(old,'helper',{name:'reviewer'});discipline.rejectReplacement(old,'held');
+  assert.equal(discipline.citizenOf(none,now,'helper'),null);assert.equal(discipline.replacementHeld(none,now,'held'),false);
+  discipline.continueSession('two','one');
+  assert.equal(discipline.citizenOf(none,now,'helper').name,'reviewer');assert.equal(discipline.replacementHeld(none,now,'held'),true);
+  // Records that were deleted take that with them, but not which session goes on from which.
+  discipline.forgetDiscipline();assert.equal(discipline.replacementHeld(none,now,'held'),false);assert.deepEqual(discipline.sessionsOf('two'),['two','one']);
+  discipline.resetDiscipline();
+});
+
+test('sounds follow what the person last chose in the settings of Claude Code',async t=>{
+  const {$,hooks}=await hooked(t),{setSounds,soundsEnabled}=await import('../plugins/agent-arbiter/hooks/status.js');t.after(()=>setSounds(true));
+  for(const value of [false,true]){
+    $.config={list:async()=>[{key:'agent-arbiter.sounds',kind:'boolean',value,isLocked:false}]};
+    await hooks.get('command.run')($,{command:'arbiter',args:'status',origin:{kind:'composer'}});assert.equal(soundsEnabled(),value);
   }
 });

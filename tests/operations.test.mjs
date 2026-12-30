@@ -55,6 +55,7 @@ test('purge asks first, deletes only this project, or every project with all; on
  assert.ok(await exists(`${ctx.archiveRoot}/events/${ctx.projectId}`));
  let asked;w.$.ui.ask=async(question,options)=>{asked=question;return options[1];};
  await updateProjectSettings(w.$,ctx,latest=>({...latest,autoReviews:false}));assert.ok(await exists(`${ctx.archiveRoot}/projects/${ctx.projectId}/auto-reviews.json`));
+ await updateProjectSettings(w.$,ctx,latest=>({...latest,autoReviews:true}));
  assert.match((await w.command('purge')).text,/^Deleted Agent Arbiter data for this project\./);
  assert.match(asked,/cannot be undone/);
  assert.equal(await exists(`${ctx.archiveRoot}/events/${ctx.projectId}`),false);
@@ -297,7 +298,7 @@ test('a purge in a project that is off leaves only that project off, until its m
 });
 
 test('projects that were off are off in later sessions too after a purge, and nothing else of them is left',async t=>{
- for(const [purge,said] of [['purge',/stays off here/],['purge all',/stays off in projects where it was off \(2\)/]]){
+ for(const [purge,said] of [['purge',/stays off here/],['purge all',/stays off in projects where it was off \(2\)[^]*stays off in 3 project/]]){
   const {w,ctx}=await fresh(t),all=purge==='purge all',projects=ctx.archiveRoot+'/projects/';
   const at=letter=>({...ctx,projectId:letter.repeat(64)}),second=at('c'),third=at('d');
   await emit(w.$,ctx,null,'turn.complete','r',{turnId:'r'});await emit(w.$,second,null,'turn.complete','r',{turnId:'r'});
@@ -306,17 +307,18 @@ test('projects that were off are off in later sessions too after a purge, and no
   w.$.ui.ask=async(_question,options)=>options[1];
   assert.match((await w.command(purge)).text,said);
   const {loadProjectSettings:loadLater}=await (await anotherSession(t))('project-rules.js');
-  const later=async other=>(await loadLater(w.$,other)).mode;
-  assert.deepEqual([await later(ctx),await later(second),await later(third)],['off','off',all?'enforce':'observe']);
+  const later=async other=>{const {mode,judge}=await loadLater(w.$,other);return mode+' '+judge;};
+  assert.deepEqual([await later(ctx),await later(second),await later(third)],['off false','off false',(all?'enforce':'observe')+' false']);
+  assert.equal((await loadLater(w.$,ctx)).autoReviews,false);
   assert.equal((await loadProjectSettings(w.$,second)).mode,'off');
-  assert.equal(await fs.readFile(projects+ctx.projectId+'/preferences.json','utf8'),'{"mode":"off"}\n');
+  assert.equal(await fs.readFile(projects+ctx.projectId+'/preferences.json','utf8'),'{"mode":"off","judge":false,"autoReviews":false}\n');
   assert.deepEqual(await fs.readdir(projects+ctx.projectId),['preferences.json']);
   if(all){
-   assert.deepEqual((await fs.readdir(projects)).sort(),[ctx.projectId,second.projectId].sort());assert.deepEqual(await fs.readdir(ctx.archiveRoot),['projects']);
+   assert.deepEqual((await fs.readdir(projects)).sort(),[ctx,second,third].map(at=>at.projectId).sort());assert.deepEqual(await fs.readdir(ctx.archiveRoot),['projects']);
    assert.deepEqual(await fs.readdir(projects+second.projectId),['preferences.json']);
   }else assert.equal((await loadProjectSettings(w.$,second)).judge,false,'another project keeps its settings');
   // Turned on again, a purge leaves nothing.
-  await saveProjectSettings(w.$,ctx,{mode:'enforce'});await saveProjectSettings(w.$,second,{mode:'enforce'});
+  for(const other of [ctx,second,third])await saveProjectSettings(w.$,other,{mode:'enforce',judge:true,autoReviews:true});
   assert.doesNotMatch((await w.command('purge all')).text,/stays off/);
   await assert.rejects(fs.access(ctx.archiveRoot));
  }
@@ -335,6 +337,52 @@ test('a purge that fails halfway leaves every project that was off as it was',as
   for(const other of [ctx,second])for(const load of [loadProjectSettings,loadLater])assert.equal((await load(w.$,other)).mode,'off','removal '+stop);
   assert.ok(stop<30);
  }
+});
+
+test('off holds in this session when a purge fails after the settings are gone',async t=>{
+ const {w,ctx}=await fresh(t);await saveProjectSettings(w.$,ctx,{mode:'off'});await emit(w.$,ctx,null,'session.start','one',{});
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const run=w.$.process.run,saved=`${ctx.archiveRoot}/projects/${ctx.projectId}/preferences.json`;let lost=false;
+ w.$.process.run=async(argv,...rest)=>{
+  // Something else takes the file away, and the disk takes no new one.
+  if(argv[0]==='/bin/mv' && argv.at(-1)===saved){lost=true;await fs.rm(saved);return {exitCode:1,stdout:'',stderr:''};}
+  return run(argv,...rest);
+ };
+ assert.doesNotMatch((await w.command('purge')).text,/^Deleted/);w.$.process.run=run;
+ assert.ok(lost);await assert.rejects(fs.access(saved));
+ assert.equal((await loadProjectSettings(w.$,ctx)).mode,'off');
+});
+
+test('clearing away empty folders after a purge does not go through a link',async t=>{
+ const {w,ctx}=await fresh(t),root=ctx.configRoot+'/plugins/data/agent-arbiter',outside=w.root+'/outside';await emit(w.$,ctx,null,'session.start','one',{});
+ await fs.mkdir(outside+'/events',{recursive:true});await fs.mkdir(outside+'/projects',{recursive:true});
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const run=w.$.process.run;let swapped=false;
+ w.$.process.run=async(argv,...rest)=>{
+  if(argv[3]==='prune'){swapped=true;await fs.rm(root+'/v1',{recursive:true,force:true});await fs.symlink(outside,root+'/v1');}
+  return run(argv,...rest);
+ };
+ assert.match((await w.command('purge all')).text,/^Deleted/);assert.ok(swapped);
+ assert.deepEqual((await fs.readdir(outside)).sort(),['events','projects']);
+});
+
+test('off is remembered from a purge only until the project speaks for itself',async t=>{
+ const {w,ctx}=await fresh(t),second={...ctx,projectId:'c'.repeat(64)};await saveProjectSettings(w.$,second,{mode:'off'});
+ w.$.ui.ask=async(_question,options)=>options[1];
+ assert.match((await w.command('purge all')).text,/stays off/);
+ // Another session turns it on there and deletes its data: this one has no say in it any more.
+ const later=await anotherSession(t),{saveProjectSettings:saveLater,loadProjectSettings:loadLater}=await later('project-rules.js'),{purgeData:purgeLater}=await later('panel-actions.js');
+ await saveLater(w.$,second,{mode:'enforce'});assert.ok((await purgeLater(w.$,second)).deleted);
+ assert.doesNotMatch((await w.command('purge all')).text,/stays off/);
+ assert.equal((await loadLater(w.$,second)).mode,'enforce');assert.equal((await loadProjectSettings(w.$,second)).mode,'enforce');
+});
+
+test('a purge that stops after the history is gone says so, in the language of the person',async t=>{
+ const {w,ctx}=await fresh(t);t.after(()=>setLanguage('en'));await emit(w.$,ctx,null,'turn.complete','r',{turnId:'r'});await saveProjectSettings(w.$,ctx,{mode:'off'});
+ w.$.ui.ask=async(_question,options)=>options[1];const run=w.$.process.run;
+ w.$.process.run=async(argv,...rest)=>argv[0]==='/bin/mv' && argv.at(-1).endsWith('/preferences.json')?{exitCode:1,stdout:'',stderr:''}:run(argv,...rest);
+ setLanguage('vi');const {text}=await w.command('purge');w.$.process.run=run;
+ assert.match(text,/dừng giữa chừng/);assert.doesNotMatch(text,/Could not/);await assert.rejects(fs.access(`${ctx.archiveRoot}/events/${ctx.projectId}`));
 });
 
 test('a purge deletes nothing while it cannot read whether a project is off',async t=>{
@@ -366,8 +414,11 @@ test('a project turned off while a purge of all waits for its locks stays off',a
  w.$.ui.ask=async(_question,options)=>options[1];
  const {saveProjectSettings:saveElsewhere,loadProjectSettings:loadLater}=await (await anotherSession(t))('project-rules.js');
  let waited=false;
- w.$.process.run=async(argv,...rest)=>{if(!waited && argv[0]==='/bin/ln'){waited=true;await saveElsewhere(w.$,late,{mode:'off'});}return run(argv,...rest);};
- assert.match((await w.command('purge all')).text,/^Deleted[^]*\(1\)/);assert.ok(waited);
+ w.$.process.run=async(argv,...rest)=>{if(!waited && argv[0]==='/bin/ln'){waited=true;await saveElsewhere(w.$,late,{mode:'off'});await emit(w.$,late,null,'turn.complete','late',{turnId:'late'});}return run(argv,...rest);};
+ const {text}=await w.command('purge all');
+ assert.match(text,/^Deleted[^]*\(1\)/);assert.ok(waited);
+ // It came before anything was deleted, so it is one of all.
+ assert.doesNotMatch(text,/left in place/);assert.equal((await readProject(w.$,late)).events.length,0);
  assert.equal((await loadLater(w.$,late)).mode,'off');assert.equal((await loadLater(w.$,ctx)).mode,'enforce');
 });
 
@@ -400,4 +451,25 @@ test('purge all keeps a new project that is turned off after deletion begins',as
  assert.match(answer.text,/Data left in place for projects that appeared during deletion \(2\)/);
  assert.deepEqual(backgroundCommands(ctx),[]);
  assert.deepEqual(backgroundCommands(working).map(job=>job.id),['new-job']);
+});
+
+test('a call that was under way when the person said no is asked about, not punished',async t=>{
+ const {w,ctx}=await fresh(t,[{id:'user:ask',action:'file.write',target:'docs/**',effect:'ask'}]);
+ const call=(id,arrival)=>enforceTool(w.$,ctx,{tool:'Write',file_path:w.root+'/docs/a',agentId:'dev-1',tool_use_id:id},{},'r'+id,arrival),early=discipline.beginDisciplineCall();
+ let asked=0;w.$.ui.ask=async()=>{asked++;return 'Deny';};
+ assert.ok((await call('1',discipline.beginDisciplineCall())).deny);assert.ok((await call('2',early)).deny);
+ assert.equal(asked,2);assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations.length,0);
+ assert.ok((await call('3',discipline.beginDisciplineCall())).deny);
+ assert.equal(asked,2);assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations.length,1,'tried again after the answer');
+});
+
+test('a purge of every project stops when another session takes over the lock of one of them',async t=>{
+ const {w,ctx}=await fresh(t),other={...ctx,projectId:'b'.repeat(64)},folder=ctx.archiveRoot+'/projects/'+other.projectId;
+ await saveProjectSettings(w.$,other,{mode:'enforce'});await emit(w.$,ctx,null,'session.start','one',{});
+ w.$.ui.ask=async(_question,options)=>options[1];
+ const run=w.$.process.run;let taken=false;
+ // Right after the first deletion, so that only the look at each lock can tell.
+ w.$.process.run=async(argv,...rest)=>{const result=await run(argv,...rest);if(argv[0]==='/bin/sh' && !taken && await fs.access(folder+'/preferences.json.lock').then(()=>true,()=>false)){taken=true;await fs.rm(folder+'/preferences.json.lock',{force:true});await fs.writeFile(folder+'/preferences.json.lock','another-session');}return result;};
+ const {text}=await w.command('purge all');w.$.process.run=run;
+ assert.ok(taken);assert.doesNotMatch(text,/^Deleted/);assert.equal(await fs.readFile(folder+'/preferences.json.lock','utf8'),'another-session');
 });

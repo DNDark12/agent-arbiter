@@ -159,6 +159,10 @@ test('custom CRUD retains identity and cannot mutate builtins or overwrite stale
  assert.throws(()=>m.deleteUserRule(settings,'git.push'),/custom|user|built/i);
  assert.throws(()=>m.updateUserRule(changed,original.id,{effect:'jail'},original),/changed|stale/i);
  assert.throws(()=>m.deleteUserRule(changed,original.id,original),/changed|stale/i);
+ // A target that an earlier version took can get another effect, but not be written anew.
+ const old={id:'user:old',action:'file.write',target:'src/?.js',effect:'ask'};
+ assert.equal(m.updateUserRule({rules:[old]},old.id,{effect:'deny'},old).rules[0].effect,'deny');
+ assert.throws(()=>m.updateUserRule({rules:[old]},old.id,{target:'lib/?.js'},old),/target pattern/);
 });
 
 test('two sessions changing rules at once both keep their change; a stale lock is abandoned',async t=>{

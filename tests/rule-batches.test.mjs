@@ -6,8 +6,8 @@ import { world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit, forgetCaches } from '../plugins/agent-arbiter/hooks/events.js';
 import { digest } from '../plugins/agent-arbiter/hooks/ledger.js';
-import { autoApproveRules, classifyReview, classifyWaiting, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules } from '../plugins/agent-arbiter/hooks/rule-batches.js';
-import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, safeRuleText, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine, withoutMarker } from '../plugins/agent-arbiter/hooks/rule-files.js';
+import { autoApproveRules, classifyReview, classifyWaiting, pendingRuleBatches, decideRuleBatch, repeatRulePenalties, saveReadyRules, rulesToSupply } from '../plugins/agent-arbiter/hooks/rule-batches.js';
+import { acceptRuleLines, exportRulesPreview, exportProjectRules, pendingRuleLines, safeRuleText, publishRuleSelections, dropAutoRules, removeAutoRule, ruleCatalogs, rulesForPrompt, rememberRuleMemory, visibleLine, withoutMarker, reportRuleWarnings } from '../plugins/agent-arbiter/hooks/rule-files.js';
 import { reduceScores } from '../plugins/agent-arbiter/hooks/scoring.js';
 import { lostRecords, pruneProject } from '../plugins/agent-arbiter/hooks/retention.js';
 import { withProjectLock, updateProjectSettings } from '../plugins/agent-arbiter/hooks/project-rules.js';
@@ -2571,4 +2571,19 @@ test('a withdrawn rule is told of when the file holds lines that are left out, b
   assert.equal(/no longer active/.test(await run('go on')),told,extra.slice(0,20));
   assert.ok(logs.length,'the person is told about the file');
  }
+});
+
+test('what a rule file leaves out is noted once in a session, and again only when that changes',async t=>{
+  const w=await fixture(t),said=[],now=Date.now;
+  let later=0;Date.now=()=>now()+later;t.after(()=>{Date.now=now;});
+  w.$.ui={...w.$.ui,log:async text=>{said.push(text);}};
+  const file=w.root+'/ARBITER.md',ask=async ctx=>{reportRuleWarnings(w.$,await rulesToSupply(w.$,ctx,'',null,false));later+=120000;};
+  const count=()=>said.filter(text=>/fenced code blocks/.test(text)).length;
+  await fs.writeFile(file,'# Rules\n\n- A.\n\n```\nsample\n```\n');
+  await ask(w.ctx);await ask(w.ctx);assert.equal(count(),1);
+  await ask({...w.ctx,sessionId:'another'});assert.equal(count(),2);
+  await fs.writeFile(file,'# Rules\n\n- A.\n- B.\n\n```\nsample\n```\n');
+  await ask(w.ctx);assert.equal(count(),2,'a new rule outside the block omits nothing new');
+  await fs.writeFile(file,'# Rules\n\n- A.\n\n```\nother\n```\n');
+  await ask(w.ctx);assert.equal(count(),3);
 });

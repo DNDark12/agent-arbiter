@@ -64,7 +64,8 @@ test('a batch of denied writes is blocked before escalation counts another attem
  const {w,ctx}=await fresh(t,[secret]);
  const deny=(task,path)=>enforceTool(w.$,ctx,{...write(w,'dev-1',path),tool_use_id:task},{},task);
  const together=await Promise.all([deny('parallel-a','secrets/a'),deny('parallel-b','secrets/b')]);
- for(const verdict of together)assert.match(verdict.deny,/point penalty/);
+ assert.match(together[0].deny,/point penalty/);assert.match(together[1].deny,/costs no more points/);
+ assert.equal((await discipline.disciplineState(w.$,ctx,true)).violations.reduce((sum,record)=>sum+record.points,0),discipline.FINE_POINTS);
  assert.equal(discipline.runRecord(await discipline.disciplineState(w.$,ctx,true),ctx.sessionId,'dev-1').detained,false);
  assert.match((await deny('after-warning','secrets/c')).deny,/now locked/);
 });
@@ -177,6 +178,13 @@ test('release frees the run and the agent type; only a person can release',async
  assert.match((await w.command('release all')).text,/No active violation/);
  const events=(await readProject(w.$,ctx)).events;
  assert.equal(events.filter(event=>event.kind==='discipline.released').length,1);
+});
+
+test('reconsider says that a locked agent stays refused until it is released',async t=>{
+ const {w,ctx}=await fresh(t);assert.doesNotMatch((await w.command('reconsider')).text,/locked/);
+ await discipline.recordViolation(w.$,ctx,{agentId:'a',tool_use_id:'t1'},{ruleIds:['x'],reason:'r',severe:true});
+ assert.match((await w.command('reconsider')).text,/locked and stays refused/);
+ await w.command('release all');assert.doesNotMatch((await w.command('reconsider')).text,/locked/);
 });
 
 test('release clears the score penalty of a detention that has already expired',async t=>{

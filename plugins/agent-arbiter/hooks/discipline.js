@@ -38,16 +38,27 @@ const reported = new Set();
 const spawnNotes = new Map();
 const rejectedRuns = new Set();
 const pendingReplacements = new Map();
+const earlierSessions = new Map(); // The sessions one goes on from after /clear. Agents left running go on too.
+const refusalOrder = new Map(); // When a refusal was given, among the calls of this process.
 
 const runKey = (sessionId, agentId) => `${sessionId}:${agentId}`;
+export const sessionsOf = (sessionId, agentId = true) => agentId ? [sessionId, ...earlierSessions.get(sessionId) ?? []] : [sessionId];
+const sameRun = (entry, sessionId, agentId) => entry.agentId === agentId && sessionsOf(sessionId, agentId).includes(entry.sessionId);
+export function continueSession(sessionId, previousId) {
+  if (typeof sessionId !== 'string' || typeof previousId !== 'string' || sessionId === previousId) return;
+  earlierSessions.set(sessionId, [previousId, ...earlierSessions.get(previousId) ?? []].slice(0, 50));
+  if (earlierSessions.size > 256) earlierSessions.delete(earlierSessions.keys().next().value);
+}
 const byTime = (left, right) => left.occurredAt - right.occurredAt ||
   (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 
 export function forgetProject(projectId) { snapshots.delete(projectId); localViolations.delete(projectId); localRefusals.delete(projectId); }
 
-export function resetDiscipline() {
-  for (const store of [snapshots, readings, doubts, localViolations, localRefusals, localReleases, warningDelivery, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements]) store.clear();
+// What was remembered of records that are deleted now. Which session goes on from which stays true.
+export function forgetDiscipline() {
+  for (const store of [snapshots, readings, doubts, localViolations, localRefusals, localReleases, warningDelivery, citizens, reported, spawnNotes, rejectedRuns, pendingReplacements, refusalOrder]) store.clear();
 }
+export function resetDiscipline() { forgetDiscipline(); earlierSessions.clear(); }
 
 export function beginDisciplineCall() {
   const order=++warningOrder, at=Date.now(), warnings=[];
@@ -102,7 +113,7 @@ export function reduceDiscipline(events, projectId, now = Date.now()) {
       if (summary) bindings.set(runKey(event.sessionId, event.data.childAgentId), summary);
     } else if (event.kind === 'rule.decision' && event.data.outcome === 'refused' &&
         Array.isArray(event.data.actionKeys)) {
-      refused.push({ id:event.id,sessionId: event.sessionId, agentId: event.agentId, keys: event.data.actionKeys });
+      refused.push({ id:event.id,at:event.occurredAt,sessionId: event.sessionId, agentId: event.agentId, keys: event.data.actionKeys });
     } else if(event.kind==='rule.reopened' && RELEASERS.has(event.data.source?.origin) && Array.isArray(event.data.refusalIds)){
       const ids=reopened.get(event.sessionId) ?? new Set();
       for(const id of event.data.refusalIds)ids.add(id);
@@ -115,8 +126,8 @@ export function reduceDiscipline(events, projectId, now = Date.now()) {
 }
 
 export function runRecord(state, sessionId, agentId) {
-  const violations = state.violations.filter(record => record.sessionId === sessionId &&
-    record.agentId === agentId && record.status !== 'released');
+  const violations = state.violations.filter(record => sameRun(record, sessionId, agentId) &&
+    record.status !== 'released');
   return { strikes: violations.length, violations,
     detained: violations.some(record => record.sanction === 'detain' && record.status === 'active') };
 }
@@ -194,29 +205,39 @@ export function rememberCitizen(ctx, agentId, identity) {
 }
 
 export function citizenOf(state, ctx, agentId) {
-  return citizens.get(runKey(ctx.sessionId, agentId)) ?? state.bindings.get(runKey(ctx.sessionId, agentId)) ?? null;
+  for (const sessionId of sessionsOf(ctx.sessionId, agentId)) {
+    const found = citizens.get(runKey(sessionId, agentId)) ?? state.bindings.get(runKey(sessionId, agentId));
+    if (found) return found;
+  }
+  return null;
 }
 
 export function rememberRefusal(ctx, agentId, keys, id = 'local:'+crypto.randomUUID()) {
   if (!localRefusals.has(ctx.projectId)) localRefusals.set(ctx.projectId, []);
-  localRefusals.get(ctx.projectId).push({ id,sessionId: ctx.sessionId, agentId, keys });
+  localRefusals.get(ctx.projectId).push({ id,at: Date.now(),sessionId: ctx.sessionId, agentId, keys });
+  refusalOrder.set(id, ++warningOrder);
+  if (refusalOrder.size > 2000) refusalOrder.delete(refusalOrder.keys().next().value);
   snapshots.delete(ctx.projectId);
 }
 
 // Reopen exactly the refusals that exist when the person asks. A refusal
 // recorded after this read still applies even if the writes finish out of order.
 export async function reopenRefusals($,ctx,source){
-  const state=await disciplineState($,ctx,true),ids=new Set(state.refused.filter(entry=>entry.sessionId===ctx.sessionId && entry.agentId).map(entry=>entry.id));
+  const state=await disciplineState($,ctx,true),open=state.refused.filter(entry=>entry.agentId && sameRun(entry,ctx.sessionId,entry.agentId)),ids=new Set(open.map(entry=>entry.id));
   if(!ids.size)return 0;
-  await emit($,ctx,null,'rule.reopened',source.id,{source,refusalIds:[...ids]});
-  localRefusals.set(ctx.projectId,(localRefusals.get(ctx.projectId) ?? []).filter(entry=>entry.sessionId!==ctx.sessionId || !ids.has(entry.id)));
+  // Written for the session of the refusal: after /clear that may be the one before.
+  for(const sessionId of new Set(open.map(entry=>entry.sessionId)))
+    await emit($,{...ctx,sessionId},null,'rule.reopened',source.id,{source,refusalIds:open.filter(entry=>entry.sessionId===sessionId).map(entry=>entry.id)});
+  localRefusals.set(ctx.projectId,(localRefusals.get(ctx.projectId) ?? []).filter(entry=>!ids.has(entry.id)));
   snapshots.delete(ctx.projectId);
   return ids.size;
 }
 
-export function refusedBefore(state, ctx, agentId, keys) {
-  return state.refused.some(entry => entry.sessionId === ctx.sessionId && entry.agentId === agentId &&
-    entry.keys.some(key => keys.includes(key)));
+// A call that was already under way when the person said no is no second try.
+export function refusedBefore(state, ctx, agentId, keys, arrival = null) {
+  const earlier = entry => !arrival || (refusalOrder.has(entry.id) ? refusalOrder.get(entry.id) < arrival.order : !(entry.at > arrival.at));
+  return state.refused.some(entry => sameRun(entry, ctx.sessionId, agentId) &&
+    entry.keys.some(key => keys.includes(key)) && earlier(entry));
 }
 
 // input: { ruleIds, reason, severe, detail, requestId }. Always returns the
@@ -229,12 +250,14 @@ export async function recordViolation($, ctx, event, input) {
     record.agentId === actor && record.toolCallId === toolCallId);
   if (repeat) return repeat;
   const arrival=input.arrival;
-  const warned=actor && runRecord(state,ctx.sessionId,actor).violations.some(record=>{
+  const earlier=actor?runRecord(state,ctx.sessionId,actor).violations:[];
+  const warned=earlier.some(record=>{
     if(!arrival)return true;
     const delivery=warningDelivery.get(record.id);
     return delivery===undefined?record.at<=arrival.at:delivery<arrival.order;
   });
-  const sanction = !actor ? 'warning' : input.severe || warned ? 'detain' : 'fine';
+  // Of calls sent together only the first costs points: the agent had not read of it when it sent the others.
+  const sanction = !actor ? 'warning' : input.severe || warned ? 'detain' : earlier.length ? 'warning' : 'fine';
   const data = { ruleIds: input.ruleIds, reason: input.reason, sanction, points: POINTS[sanction],
     detail: input.detail, requestId: input.requestId ?? null, toolCallId,
     citizen: actor ? citizenOf(state, ctx, actor) : null };
@@ -263,11 +286,10 @@ export async function releaseViolations($, ctx, violationIds, source, reason = n
   return evidenceId;
 }
 
-// True once per detained run: its single final report to the lead.
+// True once per detained run, also over a /clear: its single final report to the lead.
 export function takeReport(ctx, agentId) {
-  const key = runKey(ctx.sessionId, agentId);
-  if (reported.has(key)) return false;
-  reported.add(key);
+  if (sessionsOf(ctx.sessionId, agentId).some(sessionId => reported.has(runKey(sessionId, agentId)))) return false;
+  reported.add(runKey(ctx.sessionId, agentId));
   return true;
 }
 
@@ -351,7 +373,7 @@ export function rejectReplacement(ctx,agentId,toolUseId){
   if(typeof agentId==='string')rejectedRuns.add(runKey(ctx.sessionId,agentId));
   if(typeof toolUseId==='string')spawnNotes.set(toolUseId,'Agent Arbiter: replacement rejected; actual model is missing, unresolved or still locked. The child is held and a stop was requested. Start a new agent on a different model after checking /arbiter docket.');
 }
-export function replacementHeld(state,ctx,agentId){return rejectedRuns.has(runKey(ctx.sessionId,agentId)) || state.rejected?.has(runKey(ctx.sessionId,agentId)) || false;}
+export function replacementHeld(state,ctx,agentId){return sessionsOf(ctx.sessionId,agentId).some(sessionId=>rejectedRuns.has(runKey(sessionId,agentId)) || state.rejected?.has(runKey(sessionId,agentId))) || false;}
 
 const pendingKey=ctx=>ctx.projectId+':'+ctx.sessionId;
 export function beginReplacement(ctx,attempt){

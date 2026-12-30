@@ -98,6 +98,8 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 | `/arbiter rules` | Mở mục Quy tắc bảo vệ. |
 | `/arbiter rules text [page]` | Xem danh sách quy tắc dạng chữ (bỏ số trang để xem từ trang 1). |
 | `/arbiter mode observe` | Chuyển sang Chỉ ghi nhận. Bật lại bằng `/arbiter mode enforce`. |
+| `/arbiter docket [all]` | Xem các vi phạm mới nhất; thêm `all` để xem tất cả. |
+| `/arbiter findings [page]` | Xem các lượt đánh giá, mới nhất trước. Thêm số trang để xem lượt cũ hơn. |
 | `/arbiter reconsider` | Mở lại các lượt từ chối trong dự án và phiên hiện tại. Arbiter sẽ hỏi lại khi agent thử làm việc tương ứng. |
 | `/arbiter off` | Tắt Arbiter trong dự án này. |
 | `/arbiter update` | Cập nhật plugin từ marketplace. |
@@ -107,13 +109,19 @@ Chọn **Phiên này** nếu chỉ muốn xem hoạt động trong phiên hiện
 
 ### Thanh trạng thái
 
-Thanh nằm phía trên ô nhập cho biết việc nào đang chờ bạn duyệt và việc nào đang chạy. Bấm mở để xem tên công việc của từng agent cùng mô tả và thời gian chạy của lệnh nền. Khi Claude báo lệnh đã xong, lỗi hoặc bị dừng, mục đó tự biến mất. Nếu Claude chưa báo kết quả, thanh hiện trạng thái chưa rõ sau 30 phút và ẩn mục đó sau 24 giờ.
+Thanh nằm phía trên ô nhập cho biết việc nào đang chờ bạn duyệt và việc nào đang chạy. Bấm mở để xem tên công việc của từng agent cùng mô tả và thời gian chạy của lệnh nền. Khi Claude báo lệnh đã xong, lỗi hoặc bị dừng, mục đó tự biến mất. Nếu Claude chưa báo kết quả, thanh hiện trạng thái chưa rõ sau 30 phút và ẩn mục đó sau 24 giờ. Khi bật hiệu ứng, các đốm sáng lần lượt hiện lên rồi mờ đi ở những vị trí khác nhau trên toàn chiều rộng của thanh agent đang chạy và thanh lệnh nền.
 
-Muốn theo dõi thêm danh sách đầu việc, bật **Việc của phiên** ở **Cài đặt → Project**. Sau khi phiên kết thúc, bạn có thể xem lại danh sách này trong **Lịch sử phiên**.
+Khi bật hiệu ứng, một vệt sáng nhẹ cũng lướt qua thanh agent đã hoàn tất.
+
+Bấm **×** để ẩn thanh. Thanh tự hiện lại khi có việc mới đang chờ, hoặc bạn bấm **Hiện thanh trạng thái** trong bảng `/arbiter`. Khi dự án có nhiều lượt chạy của cùng một loại agent đang bị khóa, lúc mở khóa một lượt bạn có thể chọn mở tất cả, kể cả lượt thuộc phiên khác.
+
+Muốn theo dõi thêm danh sách đầu việc, bật **Việc của phiên** ở **Cài đặt → Project**. Đây là danh sách Claude tự lập khi làm việc, gồm cả danh sách trong Claude Desktop. Sau khi phiên kết thúc, bạn có thể xem lại trong **Lịch sử phiên**. Phiên nào Claude không lập danh sách thì ở đó không có nút **Việc của phiên**.
 
 ### Lịch sử phiên
 
 Vào **Agent → Lịch sử phiên** để xem Claude đã gọi những agent nào và từng agent dùng công cụ gì. Lịch sử có số lượt thành công, lỗi hoặc bị chặn, và trạng thái của các tác vụ chạy nền. Với lệnh shell, Arbiter chỉ hiện tên chương trình, không hiện cả dòng lệnh. Lượt mới nhất nằm trên cùng.
+
+Phần lịch sử kiểm tra gồm các lượt chạy test, lint, kiểm tra kiểu và build. Nếu lượt kiểm tra nằm trong một lệnh dài, mã thoát là của cả dòng lệnh. Khi các phần nối với nhau bằng `&&` và cả dòng thành công, lượt kiểm tra được ghi là **Đạt**. Trường hợp khác, Lịch sử hiện số test mà công cụ đã in ra, và chỉ ghi là đạt khi phần còn lại của kết quả không cho thấy điều ngược lại. Lint, kiểm tra kiểu và build không in số như vậy nên có thể vẫn chưa rõ kết quả. Những lượt cùng loại không để lại kết quả được gộp thành một dòng.
 
 Mỗi lượt chạy hiện tên công việc và loại agent. Arbiter không lưu toàn bộ prompt hay câu trả lời của agent. Nếu cần, bạn xem trong Claude Code.
 
@@ -176,14 +184,14 @@ Arbiter cũng tự chặn các thao tác thông thường muốn sửa vào file
 
 Trong **Quy tắc bảo vệ**, bạn có thể bật, tắt quy tắc có sẵn hoặc thêm quy tắc riêng cho một file, thư mục hay câu lệnh. Mỗi quy tắc tự thêm có thể chọn: hỏi trước, chặn, hoặc chặn kèm tạm khóa agent phụ đã vi phạm. Vào thẻ **Vi phạm** để xem chi tiết và gỡ phạt.
 
-Đường dẫn trong quy tắc tính từ thư mục gốc của dự án hoặc repo, không phân biệt chữ hoa hay thường. `~/` và `$HOME/` là thư mục cá nhân của bạn.
+Đường dẫn trong quy tắc tính từ thư mục gốc của dự án hoặc repo, không phân biệt chữ hoa hay thường. `~/` và `$HOME/` là thư mục cá nhân của bạn. Chỉ dùng được ký tự đại diện `*` và `**`; với kiểu `{a,b}` hoặc `?` của shell, hãy tạo mỗi đường dẫn một quy tắc. Quy tắc cấm xóa một thư mục áp dụng cho cả nội dung bên trong. Quy tắc về ghi file chỉ áp dụng cho nội dung thư mục khi đường dẫn kết thúc bằng `/**`.
 
 Để không bị hỏi lại nhiều lần, bạn có thể chọn trên hộp thoại xác nhận:
 
 - **Luôn cho phép ghi vào … trong Project này**: dùng cho thư mục bạn thường xuyên ghi vào.
 - **Cho phép quy tắc này trong cả phiên**: có hiệu lực đến hết phiên, hoặc đến khi bạn đổi chế độ, sửa quy tắc đó hay đặt lại danh sách quy tắc.
 
-Với cài đặt Claude và các file được bảo vệ, lựa chọn cho phép trong phiên chỉ áp dụng cho những file cụ thể được hiển thị. Nếu thư mục hoặc kết quả tìm kiếm quyết định file nào bị tác động, lựa chọn chỉ có hiệu lực cho lần gọi hiện tại. Lệnh định dạng chạy trên cả dự án, như `prettier --write .`, và bản vá do Git tạo từ chính repo, như `git diff | git apply -R`, chỉ bị hỏi khi có quy tắc của bạn áp dụng cho file mà lệnh có thể sửa.
+Với cài đặt Claude và các file được bảo vệ, lựa chọn cho phép trong phiên chỉ áp dụng cho những file cụ thể được hiển thị. Nếu thư mục hoặc kết quả tìm kiếm quyết định file nào bị tác động, lựa chọn chỉ có hiệu lực cho lần gọi hiện tại. Lệnh định dạng chạy trên cả dự án, như `prettier --write .`, và bản vá do Git tạo từ chính repo, như `git diff | git apply -R`, chỉ bị hỏi khi có quy tắc của bạn áp dụng cho file mà lệnh có thể sửa. Với các bản vá khác, kể cả email mà `git am` áp dụng, Arbiter đọc xem bản vá sửa file nào và sẽ hỏi nếu không đọc được.
 
 <details>
 <summary>Ngoại lệ và giới hạn thường gặp</summary>
@@ -191,6 +199,7 @@ Với cài đặt Claude và các file được bảo vệ, lựa chọn cho ph�
 - Thư mục tạm và thư mục build thường ít bị hỏi hơn. Dù vậy, Arbiter vẫn hỏi nếu lệnh vừa chuyển file vào đó trước khi xóa, hoặc không rõ sắp xóa đường dẫn nào.
 - Cài các thư viện đã khai báo sẵn trong dự án hoặc chạy thử với `--dry-run` thường sẽ không bị hỏi.
 - Nếu bạn đặt quy tắc cho việc push lên một nhánh, Arbiter sẽ hỏi khi không chắc lệnh đẩy vào nhánh nào (ví dụ: Git được cấu hình đẩy sang tên nhánh khác, hoặc một bước trước đó trong cùng câu lệnh như chạy script có thể đã đổi nhánh).
+- Với quy tắc cho thẻ Git, như `refs/tags/prod-*`, Arbiter đối chiếu các thẻ có trong repo khi lệnh đẩy toàn bộ thẻ. Arbiter không xem remote đã có thẻ nào.
 - Arbiter chỉ kiểm tra được đường dẫn đọc ra từ câu lệnh. Khi không rõ lệnh ghi vào đâu, Arbiter vẫn có thể hỏi lại dù bạn đã cho phép quy tắc đó trong phiên.
 - Với lệnh ghi bên trong container hoặc qua SSH, Arbiter không biết chắc file sẽ ghi vào đâu ở máy đích. Bạn nên phân quyền trực tiếp trên những môi trường đó.
 
@@ -234,8 +243,8 @@ Gỡ plugin không làm mất dữ liệu. Muốn xóa, vào **Cài đặt → S
 
 | Lệnh | Xóa |
 |---|---|
-| `/arbiter purge` | Dữ liệu của dự án này. Bài học dùng chung vẫn dùng bình thường ở dự án khác. Nếu Arbiter đang tắt ở đây thì vẫn tắt. |
-| `/arbiter purge all` | Dữ liệu Arbiter của các dự án được tìm thấy trước khi bắt đầu xóa, gồm cả bài học dùng chung. Dự án nào đang tắt Arbiter thì vẫn tắt. Dự án xuất hiện trong lúc xóa giữ nguyên dữ liệu. |
+| `/arbiter purge` | Dữ liệu của dự án này. Bài học dùng chung vẫn dùng bình thường ở dự án khác. Nếu Arbiter hoặc phần đánh giá đang tắt ở đây thì vẫn tắt. |
+| `/arbiter purge all` | Dữ liệu Arbiter của các dự án được tìm thấy trước khi bắt đầu xóa, gồm cả bài học dùng chung. Dự án nào đang tắt Arbiter hoặc phần đánh giá thì vẫn tắt. Dự án xuất hiện trong lúc xóa giữ nguyên dữ liệu. |
 
 Những dòng bạn tự viết trong `CLAUDE.md`, `MEMORY.md` và `ARBITER.md` được giữ nguyên. Dòng nào không rõ ai viết, Arbiter để lại và báo tên file để bạn tự kiểm tra.
 

@@ -220,7 +220,7 @@ async function isolateFinal($, ctx, month, issue) {
 
 // seen: takes the mark of the ledger and when its folders last changed, as they were just before
 // they were listed.
-async function scanProject($, ctx, cleanup, isolate, maxAge, seen = null) {
+async function scanProject($, ctx, cleanup, isolate, maxAge, seen = null, pause = null) {
   if (ctx.authError) return {events:[],invalid:[{reason:'Authentication unavailable'}],parts:[],removed:0};
   if (!/^[a-f0-9]{64}$/.test(ctx.projectId)) throw new Error('Invalid project identity');
   const directory = eventsFolder(ctx);
@@ -241,7 +241,7 @@ async function scanProject($, ctx, cleanup, isolate, maxAge, seen = null) {
       catch (error) { if (await $.fs.exists(month)) throw error; continue; }
       if (cleanup) removed += await cleanupParts($, month, 24 * 60 * 60 * 1000);
       if (!cache.months.has(entry.name)) cache.months.set(entry.name, new Map());
-      const read = await readLedger($, month, ctx.signer, cache.months.get(entry.name), { room: cache.room, maxAge });
+      const read = await readLedger($, month, ctx.signer, cache.months.get(entry.name), { room: cache.room, maxAge, pause });
       // A valid envelope from another project is still misplaced evidence.
       for (const event of read.events) {
         if (event.projectId === ctx.projectId) events.push(event);
@@ -371,8 +371,9 @@ export function readProjectShared($, ctx) {
 // Only the explicit human recovery path may move those records out of the epoch.
 const healing = ctx => !ctx.signer && !ctx.authConfigured;
 // The events are frozen and shared with other readers; the list is the caller's own.
-export async function readProject($, ctx, cleanup = false, maxAge) {
-  return scanProject($, ctx, cleanup, healing(ctx), maxAge);
+// pause: waited for between the parts of a long reading nobody is waiting for.
+export async function readProject($, ctx, cleanup = false, maxAge = undefined, pause = null) {
+  return scanProject($, ctx, cleanup, healing(ctx), maxAge, null, pause);
 }
 
 // Reviews, rule classification and decisions each read the ledger under the

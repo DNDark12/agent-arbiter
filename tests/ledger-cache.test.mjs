@@ -102,6 +102,27 @@ test('expired metadata lease rechecks content without trusting unchanged timesta
   assert.equal(f.reads()-before,1);
 });
 
+test('a long history is checked again in parts, and all of it comes round',async t=>{
+  const f=await memoryLedger(t),now=Date.now;t.after(()=>{Date.now=now;});
+  for(let index=0;index<700;index++)await f.file(index);
+  assert.equal((await f.full()).length,700);assert.equal(f.count.reads,700);
+  Date.now=()=>now()+31000;
+  const rounds=[];
+  for(let round=0;round<4;round++){const before=f.count.reads;assert.equal((await f.full()).length,700);rounds.push(f.count.reads-before);}
+  assert.deepEqual(rounds,[256,256,188,0]);
+  // A file that is another one now is read at once, however many wait.
+  Date.now=()=>now()+70000;const path=await f.file(1);f.disk.put(path,'damaged');
+  assert.equal((await f.full()).length,699);
+});
+
+test('a mark a crash left empty is made anew, and recording goes on',async t=>{
+  const f=await fixture(t),path=`${f.ctx.dataRoot}/events/${f.ctx.projectId}/.mark`,at={...f.ctx,mark:undefined};
+  const first=(await openStore(f.$,at)).mark;assert.ok(first);await fs.writeFile(path,'');
+  const [one,two]=await Promise.all([openStore(f.$,at),openStore(f.$,at)]),kept=(await fs.readFile(path,'utf8')).trim();
+  assert.ok(kept);assert.ok([one.mark,two.mark].includes(kept));assert.equal((await openStore(f.$,at)).mark,kept);
+  await events.emit(f.$,{...at,mark:kept},null,'tool.request','x',{toolCallId:'x'});assert.equal((await events.readProject(f.$,at)).events.length,1);
+});
+
 test('authenticated invalid evidence remains invalid until explicit quarantine recovery',async t=>{
   const f=await fixture(t),secret='1'.repeat(64),anchor=await digest(secret);
   f.ctx.signer=await createSigner(secret,anchor);f.ctx.anchor=anchor;

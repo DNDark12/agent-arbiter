@@ -125,10 +125,10 @@ function citedMainTurns(events, cited) {
   return turns;
 }
 
-export async function pruneProject($, ctx, now = Date.now()) {
+export async function pruneProject($, ctx, now = Date.now(), breathe = null) {
   if (ctx.signer || ctx.authConfigured || ctx.authError) return { removed: 0, parts: 0, skipped: 'hardened ledger is kept whole' };
   // cleanup = true also sweeps private part files a stopped writer left behind.
-  const read = await readProject($, ctx, true);
+  const read = await readProject($, ctx, true, undefined, breathe);
   const old = prunable(read.events, now);
   let removed = 0;
   for (let index = 0; index < old.length; index += BATCH) {
@@ -136,6 +136,7 @@ export async function pruneProject($, ctx, now = Date.now()) {
       `${ctx.dataRoot}/events/${ctx.projectId}/${new Date(event.occurredAt).toISOString().slice(0, 7)}/${event.id}.json`);
     const result = await $.process.run(['/bin/rm', '-f', ...paths]);
     if (result.exitCode === 0) removed += paths.length;
+    if (index + BATCH < old.length) await breathe?.();
   }
   // The folder of an earlier month changed: what the band and the panel share still lists them.
   if (old.length) invalidateProjectScan(ctx);
@@ -143,11 +144,13 @@ export async function pruneProject($, ctx, now = Date.now()) {
 }
 
 // Once a day for the marker's project. False when it ran already or the data was deleted meanwhile.
+async function doneToday($, marker, now) {
+  if (!await $.fs.exists(marker)) return false;
+  const last = Number(await $.fs.read(marker));
+  return Number.isFinite(last) && now - last < DAY_MS;
+}
 async function dueUpkeep($, ctx, marker, now) {
-  if (await $.fs.exists(marker)) {
-    const last = Number(await $.fs.read(marker));
-    if (Number.isFinite(last) && now - last < DAY_MS) return false;
-  }
+  if (await doneToday($, marker, now)) return false;
   // Mark first, so two sessions starting together do not both prune.
   return noteUpkeep($, ctx, marker, String(now));
 }
@@ -158,12 +161,18 @@ async function dueUpkeep($, ctx, marker, now) {
 const OTHERS_A_DAY = 3;
 const OTHERS_DELAY_MS = 1500;
 const BETWEEN_PROJECTS_MS = 250;
+// The person is at work meanwhile: a long history is read in parts.
+const BREATH_MS = 5;
 // Not every host has a clock: the work goes on without the wait.
 async function pause($, ms) { try { await $.clock.sleep(ms); } catch { /* No wait. */ } }
 async function maintainOthers($, ctx, now) {
   try {
     if (ctx.signer || ctx.authConfigured || ctx.authError) return;
-    if (!await dueUpkeep($, ctx, `${ctx.dataRoot}/.maintained-others`, now)) return;
+    const marker = `${ctx.dataRoot}/.maintained-others`;
+    if (await doneToday($, marker, now)) return;
+    // Waited for first: a session that is over by then leaves the day's turn to the next one.
+    await pause($, OTHERS_DELAY_MS);
+    if (!await dueUpkeep($, ctx, marker, now)) return;
     const folder = `${ctx.dataRoot}/events`, waiting = [];
     for (const entry of await $.fs.list(folder)) {
       if (entry.kind !== 'dir' || entry.isLink || !/^[a-f0-9]{64}$/.test(entry.name) || entry.name === ctx.projectId) continue;
@@ -172,7 +181,6 @@ async function maintainOthers($, ctx, now) {
       // The mark as it is now: a deletion that comes while others are pruned takes or changes it.
       if (now - last >= DAY_MS) waiting.push({ projectId: entry.name, last, mark: await storeMark($, { ...ctx, projectId: entry.name }).catch(() => undefined) });
     }
-    if (waiting.length) await pause($, OTHERS_DELAY_MS);
     let pruned = 0;
     for (const { projectId, mark } of waiting.sort((left, right) => left.last - right.last)) {
       if (pruned === OTHERS_A_DAY) return;
@@ -186,7 +194,7 @@ async function maintainOthers($, ctx, now) {
         else if (!await $.fs.exists(`${folder}/${projectId}`)) continue;
         if (!await noteUpkeep($, other, `${folder}/${projectId}/.maintained`, String(now))) continue;
         pruned += 1;
-        await pruneProject($, other, now);
+        await pruneProject($, other, now, () => pause($, BREATH_MS));
         if (pruned < OTHERS_A_DAY && waiting.at(-1)?.projectId !== projectId) await pause($, BETWEEN_PROJECTS_MS);
       } catch { /* The others are still pruned. */ }
     }

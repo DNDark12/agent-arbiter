@@ -91,11 +91,17 @@ export function mainLessons(lessons, library, limit = MAX_LESSONS) {
   return pick([['own', lessons.filter(isMain)], ['library', library.filter(isMain)]], limit);
 }
 
+// Two texts are one lesson when only case, spacing and the punctuation of prose part them. Signs
+// that change the meaning stay: "a-b" is not "a+b", and "!=" is not "=".
+const wordingOf = text => text.normalize('NFC').toLowerCase()
+  .replace(/[\u2012-\u2015]|["'`\u2018\u2019\u201c\u201d]|[.,;:!?]+(?=\s|$)|(?<=\p{L}{2})-(?=\p{L}{2})/gu, ' ')
+  .replace(/\s*([+*/=<>%&|^~]|!=)\s*/g, '$1').replace(/\s+-\s+/g, '-').replace(/\s+/g, ' ').trim();
+
 function pick(sources, limit) {
   const seen = new Set(), picked = [];
   for (const [origin, list] of sources) {
     for (const lesson of [...list].sort((left,right)=>(right.lastAt ?? 0)-(left.lastAt ?? 0) || (right.count ?? 0)-(left.count ?? 0))) {
-      const wording=lesson.text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+      const wording=wordingOf(lesson.text);
       if (picked.length >= limit || seen.has(wording)) continue;
       seen.add(wording);
       picked.push({ ...lesson, origin });
@@ -381,9 +387,10 @@ export async function teachMain($, ctx, sent = null, ruleSignature) {
   const withdrawn = { ...before, ...Object.fromEntries(gone) };
   if (!changed && !Object.keys(before).some(id => standing.has(id))) return notice ? { sent: { ...sent, key, told: kept, withdrawn }, text: notice } : { sent };
   const picked = mainLessons(await projectLessons($, ctx, settings, true, record), sharedLessons(await loadLibrary($, ctx), ctx, record));
-  const lessons = picked.map(lesson => lesson.id), memo = { key: lessons.join(','), version: unread ? null : version, ruleSignature, told: kept, withdrawn };
+  const lessons = picked.map(lesson => lesson.id), memo = { key: [...lessons].sort().join(','), version: unread ? null : version, ruleSignature, told: kept, withdrawn };
   for (const lesson of picked) if (lesson.origin === 'own' && lesson.kind !== 'rule') { kept[lesson.id] = lesson.text; delete withdrawn[lesson.id]; }
-  const fresh = picked.length > 0 && memo.key !== key, text = [notice, fresh ? lessonBlock(picked, 'main') : ''].filter(Boolean).join('\n\n');
+  // The same lessons in another order are not news.
+  const fresh = picked.length > 0 && memo.key !== key.split(',').sort().join(','), text = [notice, fresh ? lessonBlock(picked, 'main') : ''].filter(Boolean).join('\n\n');
   return { sent: memo, ...(text && { text }), ...(fresh && { lessons }) };
 }
 

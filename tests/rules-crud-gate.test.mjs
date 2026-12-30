@@ -813,8 +813,8 @@ test('a rule for some files of the folder a placeholder stands beside still lead
 });
 test('one file put into a folder brings no other file with it; a folder may', async t => {
   await denied(t, '**/.env', [['mv src/a.js dist/','allow'],['cp -a src/a.js dist/','allow'],['rsync -av src/a.js dist/','allow'],['ln -s ../src/a.js dist/','allow'],['scp h:/x/a.js src/','allow'],['tar -xzf a.tgz src/a.js','allow'],['unzip a.zip a.js -d dist','allow'],
-    ['mv src dist/','deny'],['mv lib dist/','ask'],['cp -a src dist/','ask'],['rsync -av h:/x/src dist/','ask'],['scp -r h:/x/src dist/','ask'],['tar -xzf a.tgz','ask'],['tar -xzf a.tgz src','ask'],['tar -xzf a.tgz config/.env','ask'],['tar -xzf a.tgz config/x.env.js','allow'],['cp src/.env dist/','deny']], ['src/a.js','src/.env','lib/b.js','dist/x']);
-  const {w, ctx} = await custom(t, [{id:'user:r',action:'file.write',target:'**/.env',effect:'deny'}], ['src/a.js','dist/x'], true);
+    ['mv src dist/','deny'],['mv lib dist/','allow'],['cp -a lib dist/','allow'],['./make; cp -a lib dist/','ask'],['cp -a src dist/','ask'],['rsync -av h:/x/src dist/','ask'],['scp -r h:/x/src dist/','ask'],['tar -xzf a.tgz','ask'],['tar -xzf a.tgz src','ask'],['tar -xzf a.tgz config/.env','ask'],['tar -xzf a.tgz config/x.env.js','allow'],['cp src/.env dist/','deny']], ['src/a.js','src/.env','lib/b.js','dist/x']);
+  const {w, ctx} = await custom(t, [{id:'user:r',action:'file.write',target:'**/.env',effect:'deny'}], ['src/a.js','src/.env','dist/x'], true);
   let question = ''; w.$.ui.ask = async (text, options) => { question = text; return options[0]; };
   await enforceTool(w.$, ctx, {tool:'Bash',command:'cp -a src dist/'}, {}, 'req');
   assert.match(question, /may bring/);assert.doesNotMatch(question, /delete files/);

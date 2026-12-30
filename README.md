@@ -98,6 +98,8 @@ Choose a mode under **Settings → Project**.
 | `/arbiter rules` | Opens the protection rules. |
 | `/arbiter rules text [page]` | Lists rules as text. Omit the page number to start at page 1. |
 | `/arbiter mode observe` | Switches this project to Observe. Use `/arbiter mode enforce` to turn enforcement back on. |
+| `/arbiter docket [all]` | Lists the newest violations; `all` lists every one. |
+| `/arbiter findings [page]` | Lists run reviews, newest first. A page number shows older ones. |
 | `/arbiter reconsider` | Reopens refusals in the current project and session. Arbiter asks again when the agent retries a matching action. |
 | `/arbiter off` | Turns Arbiter off for this project. |
 | `/arbiter update` | Updates the plugin from its marketplace. |
@@ -107,13 +109,19 @@ Choose a mode under **Settings → Project**.
 
 ### Progress band
 
-The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each agent appears with the title of the task it was given. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped. If Claude provides no terminal status, the band marks the status unavailable after 30 minutes and hides the entry after 24 hours.
+The status bar above the message box shows what needs your attention and what is still running. Open its list to see more items. Each agent appears with the title of the task it was given. Each background shell command appears with its description and running time, and disappears after Claude reports that it finished, failed or was stopped. If Claude provides no terminal status, the band marks the status unavailable after 30 minutes and hides the entry after 24 hours. With status bar animations enabled, glints fade in and out across the full width of the running agent and background command strips.
 
-Turn on **Session tasks** in **Settings → Project** to also show a task list. The list stays available in **Session history** after the run ends.
+With animations enabled, a soft highlight also sweeps across completed agent strips.
+
+Press **×** to hide the band. It returns when something new waits, or press **Show progress band** in the `/arbiter` panel. When several runs of one agent type are locked in the project, unlocking one also offers to unlock them all, including those from other sessions.
+
+Turn on **Session tasks** in **Settings → Project** to also show the task list Claude keeps, including the one in Claude Desktop. The list stays available in **Session history** after the run ends. Sessions in which Claude keeps no list have no **Session tasks** button there.
 
 ### Session history
 
 Open **Agents → Session history** to see which agents Claude used and which tools each one called. History shows how many calls succeeded, failed or were blocked, and whether background work finished, failed or was stopped. For shell commands, it shows recognized program names in place of the full command line. The newest runs appear first.
+
+The check history shows tests, linting, type checks and builds. When a check runs inside a longer command, the exit code belongs to the whole line. If every part was joined with `&&` and the line succeeded, the check is shown as **Passed**. Otherwise History shows the numbers a test runner printed, and marks the tests as passed only when nothing else in the output contradicts them. Linting, type checks and builds print no such numbers, so their result can stay unknown. Checks of the same kind that left no result share one row.
 
 Each run is named by the title of its task, with the agent type beside it. Arbiter stores that title but not the full instructions or the agent's answer, which you can read in Claude Code itself.
 
@@ -170,11 +178,11 @@ The plugin blocks ordinary attempts to modify its own files and data. Rules for 
 
 ### Customize protection
 
-In **Safety rules**, choose which rules to enable. Add your own rule for a file, a folder or a command. A custom rule can ask for approval, block an action, or block it and temporarily lock the helper agent that tried it. Paths in a rule match in any letter case and count from the project or repository root; `~/` and `$HOME/` stand for your home folder. The **Violations** tab explains what happened and lets you lift a penalty.
+In **Safety rules**, choose which rules to enable. Add your own rule for a file, a folder or a command. A custom rule can ask for approval, block an action, or block it and temporarily lock the helper agent that tried it. Paths in a rule match in any letter case and count from the project or repository root; `~/` and `$HOME/` stand for your home folder. `*` and `**` are the only wildcards: write one rule per path where a shell would take `{a,b}` or `?`. A rule against deleting a folder also covers what is in it. A rule about writing covers a folder's contents when it ends in `/**`. The **Violations** tab explains what happened and lets you lift a penalty.
 
 If a particular folder is part of your normal work, choose **Always allow writing in … for this project** in the approval dialog. **Allow this rule for the session** lasts until the session ends, the project mode changes, you change that rule, or you reset the rules.
 
-For Claude configuration and other protected files, session approval applies only to the individual files shown. When a directory or search determines which protected files are affected, approval applies to that call. A formatter run over the project, such as `prettier --write .`, and a patch Git makes from the repository itself, such as `git diff | git apply -R`, are asked about only when one of your own rules covers a file they may change.
+For Claude configuration and other protected files, session approval applies only to the individual files shown. When a directory or search determines which protected files are affected, approval applies to that call. A formatter run over the project, such as `prettier --write .`, and a patch Git makes from the repository itself, such as `git diff | git apply -R`, are asked about only when one of your own rules covers a file they may change. For other patches, including the mails `git am` applies, Arbiter reads which files they change and asks when it cannot.
 
 <details>
 <summary>Common exceptions and limits for commands</summary>
@@ -182,6 +190,7 @@ For Claude configuration and other protected files, session approval applies onl
 - Common temporary and build folders have fewer prompts. A removal can still need approval if the command moves files there first or Arbiter cannot determine the paths.
 - Installing packages already listed by the project and supported preview runs with `--dry-run` usually proceed without a prompt.
 - With your own rule for pushes to a branch, Arbiter asks about a push whose destination it cannot determine, for example when Git's configuration sends branches to another name or when an earlier step in the same command, such as a script, may switch branches.
+- A rule for tags, such as `refs/tags/prod-*`, is checked against the tags in the repository when a command pushes all of them. Arbiter does not look at which tags the remote already has.
 - The plugin checks the paths it can read from a command. It may ask when the destination is unclear, even if you previously allowed the rule for the session.
 - Use permissions on the target system for writes made inside containers or over SSH. Arbiter inspects recognizable commands but cannot determine where those remote writes land.
 
@@ -225,8 +234,8 @@ Uninstalling the plugin keeps its data. To remove it, use **Settings → System*
 
 | Command | What it removes |
 |---|---|
-| `/arbiter purge` | The current project's Arbiter data. Shared lessons stay available to other projects. If Arbiter is off here, it stays off. |
-| `/arbiter purge all` | Arbiter data for the projects found before deletion starts, including shared lessons. Projects where Arbiter is off stay off. Projects that appear during deletion keep their data. |
+| `/arbiter purge` | The current project's Arbiter data. Shared lessons stay available to other projects. If Arbiter or its reviews are off here, they stay off. |
+| `/arbiter purge all` | Arbiter data for the projects found before deletion starts, including shared lessons. Projects where Arbiter or its reviews are off stay that way. Projects that appear during deletion keep their data. |
 
 During cleanup, Arbiter keeps lines you wrote in files such as `CLAUDE.md`, `MEMORY.md` and `ARBITER.md`. If it cannot tell who wrote a line, it leaves it in place and names the file for you to review.
 
