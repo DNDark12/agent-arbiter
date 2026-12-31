@@ -1243,15 +1243,26 @@ test('chains sent to the background side by side run, also where zsh is still in
  // CDPATH leads cd to a folder of that name elsewhere; an empty one, as scripts set it, does not.
  for(const set of ['CDPATH=../other; ','export CDPATH=../other; ','cdpath=(../other); '])for(const go of ['cd web && rm -rf dist','cd api && true & cd web && rm -rf dist',"zsh -c 'cd api && true & cd web && rm -rf dist'"])assert.notEqual(await made.run(set+go),'runs',set+go);
  await all(made.run,'runs',['CDPATH= cd web && rm -rf dist','CDPATH=""; cd web && rm -rf dist','CDPATH=../other; cd ./web && rm -rf dist']);
- const {get}=made.w.$.env;made.w.$.env.get=async name=>name==='CDPATH'?'/elsewhere':get(name);
- await all(made.run,'blocked',['cd api && true & cd web && rm -rf dist']);made.w.$.env.get=get;
  // One the shell starts with leads away only where a folder of that name is there, and not when it names the current folder first.
  const led=await project(t,{rules:[deny('other/web/keep.md')],files:['web/x','other/web/x','other/pkg/x','a/x']}),env=led.w.$.env.get;let roads='';
  led.w.$.env.get=async name=>name==='CDPATH'?roads:env(name);
  const away=['cd web && echo x > keep.md','cd web; echo x > keep.md','D=web; cd $D && echo x > keep.md','pushd web && echo x > keep.md','cd pkg && echo x > ../web/keep.md','bash -c "cd web && echo x > keep.md"','(cd web && echo x > keep.md)'];
  for(roads of [led.w.root+'/other','other','/nowhere:'+led.w.root+'/other'])for(const command of away)assert.notEqual(await led.run(command),'runs',roads+' '+command);
  roads=led.w.root+'/other';await all(led.run,'runs',['cd a && echo x > y','cd ./web && echo x > y']);
+ // One that this command makes there, or may make, is not known to be missing; nor is one that cannot be looked up.
+ await all(led.run,'runs',['cd api && echo x > y']);
+ for(const make of ['mkdir -p other/neu','mkdir -p other/neu/deep','cp -R a other/neu','cp -R a other','D=other/neu; mkdir -p $D','./setup.sh','./setup.sh & ls'])assert.notEqual(await led.run(make+'; cd neu && echo x > ../web/keep.md'),'runs',make);
+ const look=led.w.$.fs.stat;led.w.$.fs.stat=async(path,...rest)=>{if(path.endsWith('/other/web'))throw Object.assign(new Error('busy'),{code:'EIO'});return look(path,...rest);};
+ assert.notEqual(await led.run('cd web && echo x > keep.md'),'runs');led.w.$.fs.stat=look;
+ roads='.:'+led.w.root+'/other';for(const take of ['rm -rf web','mv web w2'])assert.notEqual(await led.run(take+'; cd web && echo x > keep.md'),'runs',take);
  for(roads of ['.:'+led.w.root+'/other',':'+led.w.root+'/other','']){await all(led.run,'runs',['cd web && echo x > keep.md','cd a && echo x > y']);if(roads)assert.notEqual(await led.run('cd pkg && echo x > ../web/keep.md'),'runs',roads);}
+ // Whatever gives it a value counts, under a name in quotes too. One that only empties, removes or reads it does not.
+ roads='';for(const set of ['read CDPATH <<< other','printf -v CDPATH other','for CDPATH in other; do :; done','mapfile -t CDPATH < f','declare "CDPATH=other"','export "CDPATH"=other','export CDPA""TH=other','C=CDPATH; export $C=other',': ${CDPATH:=other}','CDPATH[0]=other','cdpath[1]=other','set -A cdpath other','eval CDPA"TH=other"','CDPATH=""other','CDPATH=" x:other"'])
+  assert.notEqual(await led.run(set+'; cd web && echo x > keep.md'),'runs',set);
+ await all(led.run,'runs',['unset CDPATH','export CDPATH=',"CDPATH=''",'echo $CDPATH "${CDPATH}"','DIR="$(CDPATH= cd -- a && pwd)"','DIR="$(unset CDPATH; cd a && pwd)"'].map(set=>set+'; cd web && echo x > keep.md'));
+ await led.w.$.fs.write(led.w.root+'/.env','PORT=1\n');await all(led.run,'runs',['export $(cat .env); cd web && echo x > keep.md']);
+ await led.w.$.fs.write(led.w.root+'/.env','HOME=/x\nCDPATH=other\n');assert.notEqual(await led.run('export $(cat .env); cd web && echo x > keep.md'),'runs');
+ led.w.$.env.get=async name=>{if(name==='CDPATH')throw new Error('gone');return env(name);};assert.notEqual(await led.run('cd web && echo x > keep.md'),'runs');led.w.$.env.get=env;
  // A folder that cannot be looked up is not known to be missing.
  const {stat}=made.w.$.fs;made.w.$.fs.stat=async(path,...rest)=>{if(path.endsWith('/api/web'))throw Object.assign(new Error('busy'),{code:'EIO'});return stat(path,...rest);};
  await all(made.run,'blocked',['cd api && true & cd web && rm -rf dist']);

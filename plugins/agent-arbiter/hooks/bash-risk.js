@@ -541,8 +541,11 @@ const GIT_STILL = new Set(['add', 'commit', 'status', 'diff', 'log', 'show', 'fe
 // Those that change which branch is checked out, but not where a branch that is named is pushed to.
 const GIT_BRANCHES = new Set(['checkout', 'switch', 'branch', 'rebase', 'cherry-pick', 'revert', 'am', 'apply', 'clean', 'restore']);
 
-// A CDPATH that is given a value: cd web then looks for web in other folders first.
-const CD_PATH = /\bCDPATH\+?=(?!["']{0,2}(?:[\s;&|)]|$))|\bcdpath\+?=/;
+// Whether the command may give CDPATH a value: cd web then looks for web in other folders first. Many builtins can,
+// under a name in quotes too, so any mention counts but one that empties it, takes it away or reads it.
+const EMPTY_CD_PATH = /(?<![\w"'\\])CDPATH=(?:""|'')?(?=[\s;&|)`]|$)|\bunset\s+(?:-v\s+)?CDPATH\b|\$(?:CDPATH\b(?!=)|\{CDPATH\})/g;
+const setsCdPath = command => /cdpath/i.test(command) || /["'\\]/.test(command) && /cdpath/i.test(command.replace(/["'\\\n]/g, ''))
+  ? /cdpath/i.test(command.replace(EMPTY_CD_PATH, ' ; ').replace(/\\\n|["'\\]/g, '')) : false;
 
 // Whether a command may put a folder on the disk that was not there when the gate looked, or lets one that runs in
 // the background get that far. What mkdir makes under a plain name is known (budget.made).
@@ -1553,7 +1556,7 @@ const KEYWORDS = new Set([...OPENERS, ...CLOSERS, 'then', 'else', 'elif', 'do', 
 // follows an unread folder. remote: it happens in a container or on another host.
 // folders: where its cd commands go. A cd is certain to succeed only when the caller
 // names that folder in present, having seen that it exists, or in absent.
-// roads: the folders of a CDPATH the shell starts with, where cd looks for a plain name.
+// roads: the folders of a CDPATH the shell starts with, where cd looks for a plain name; null when they are not known.
 // code: the command without its comments and the text of its heredocs.
 // loads: the files that give variables names and values, as in export $(cat .env); null for one that is not known,
 // or that the command may write itself. wary: they may name any variable.
@@ -1609,7 +1612,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // How much text a pipe is followed with.
   const enough = command.length + 5000;
   // stirred: a command read so far may have put something anywhere, or taken it. made: folders made.
-  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary, shell, elsewhere: CD_PATH.test(command) };
+  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary, shell, elsewhere: shell.roads === null || setsCdPath(command) };
   const sofar = () => ({ ...(budget.stirred && { stirred: true }), ...(budget.made.length && { made: [...budget.made] }) });
   parsed ??= lex(command = trapsWithBody(command));
   const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], folders: [], prints: NOTHING };
@@ -2048,7 +2051,11 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // An archive that takes the files away it is made of: the only copy then lies in it.
   const pack = (archive, sources, base) => place([literalWord('-T'), literalWord('--'), ...sources, archive], base, { moves: true });
 
-  // Whether a CDPATH leads cd to a folder of that name elsewhere. One that names the current folder first finds it here.
+  // Whether a CDPATH may lead cd to a folder of that name elsewhere: one that is there, that could not be looked up or that this
+  // command makes. One that names the current folder first finds it here, unless this command takes that away.
+  const covers = (path, folder) => typeof path === 'string' && (path === '*' || (folder + '/').startsWith(path.replace(/[*?[].*$/, '').replace(/\/$/, '') + '/') || path.startsWith(folder + '/'));
+  const makes = folder => budget.stirred === true || budget.made.some(path => covers(resolve('/', path), folder)) || result.actions.some(item => item.action === 'file.write' && covers(item.target, folder));
+  const takes = folder => result.actions.some(item => ['fs.remove', 'exec.remote'].includes(item.action) || item.from?.some(path => covers(path, folder)));
   const ledAway = word => {
     const found = base => locate(word, base).map(place => place.target).filter(folder => isAbsolute(folder) && !/[*?[]/.test(folder));
     const here = directory ? found(directory) : [];
@@ -2056,8 +2063,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       if (!directory && !isAbsolute(road)) continue;
       const there = found(resolve(directory || '/', road));
       result.folders.push(...there);
-      if (there.some(folder => present.has(folder) && !here.includes(folder))) return true;
-      if (there.length && there.every(folder => present.has(folder))) return false;
+      if (there.some(folder => !here.includes(folder) && (!budget.shell.absent?.has(folder) || inNewItem(folder) || makes(folder)))) return true;
+      if (there.length && there.every(folder => present.has(folder) && !takes(folder))) return false;
     }
     return false;
   };

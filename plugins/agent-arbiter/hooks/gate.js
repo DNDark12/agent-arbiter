@@ -296,33 +296,42 @@ async function shellFolder($){
 }
 // Whether a file that gives variables their values, as in export $(cat .env), names one the command is followed by.
 // Only the names are looked at. A word that is no file there, such as the pattern of grep, gives nothing.
+// One that names CDPATH, which leads cd to other folders, is told as 'CDPATH'.
 async function givesKnown($,command,loads){
+  let gives=false;
   const known=new Set(['HOME','PWD','OLDPWD','TMPDIR']);
   for(const [,name] of command.matchAll(/(?:\b(?:for|read(?:\s+-\w+)*)\s+|\b(?=\w+\+?=))([A-Za-z_]\w*)/g))known.add(name);
   for(const path of new Set(loads)){
-    if(path===null)return true;
+    if(path===null){gives||=true;continue;}
     try{
       if(!await $.fs.exists(path))continue;
       const info=await $.fs.stat(path,{resolve:true});
       if(info.kind==='dir')continue;
-      if(!(info.size<=262144))return true;
+      if(!(info.size<=262144)){gives||=true;continue;}
       // xargs takes quotes and backslashes away.
-      for(const [,name] of (await $.fs.read(path)).replace(/["'\\]/g,'').matchAll(/(?<!\w)([A-Za-z_]\w*)\+?=/g))if(known.has(name))return true;
-    }catch{return true;}
+      for(const [,name] of (await $.fs.read(path)).replace(/["'\\]/g,'').matchAll(/(?<!\w)([A-Za-z_]\w*)\+?=/g)){
+        if(/^cdpath$/i.test(name))return 'CDPATH';
+        if(known.has(name))gives=true;
+      }
+    }catch{gives=true;}
   }
-  return false;
+  return gives;
 }
 // A cd into a folder that is not there leaves the shell where it was, so what follows is
 // read again once the folders the command goes to have been looked up.
 async function readCommand($,command,cwd,home){
-  // With a CDPATH, cd web can lead to another folder than the one that is not there.
-  const present=new Set(),absent=new Set(),seen=new Set(),elsewhere=await (async()=>$.env.get('CDPATH'))().catch(()=>true);
-  const roads=typeof elsewhere==='string' && elsewhere?elsewhere.split(':'):[];
+  // With a CDPATH, cd web can lead to another folder than the one that is not there. One that cannot be read may name any.
+  const present=new Set(),absent=new Set(),seen=new Set();
+  let roads=await (async()=>$.env.get('CDPATH'))().then(value=>value?String(value).split(':'):[],()=>null);
+  // By their real paths, as the rest of the command is read.
+  if(roads)roads=await Promise.all(roads.map(async road=>road.startsWith('/')?(await $.fs.stat(road,{resolve:true}).catch(()=>null))?.realPath ?? road:road));
   let wary=false;
   for(;;){
     const analysis=analyzeBash(command,cwd,home,present,wary,absent,roads),more=analysis.folders.filter(folder=>!seen.has(folder));
     if(!more.length || seen.size>32){
-      if(wary || !analysis.loads.length || !await givesKnown($,command,analysis.loads))return analysis;
+      const gives=!wary && analysis.loads.length && await givesKnown($,command,analysis.loads);
+      if(!gives)return analysis;
+      if(gives==='CDPATH')roads=null;
       wary=true;continue;
     }
     for(const folder of more){
@@ -331,7 +340,7 @@ async function readCommand($,command,cwd,home){
         const info=await $.fs.stat(folder,{resolve:true});
         if((info.isLink?await $.fs.stat(info.realPath,{resolve:true}):info).kind==='dir')present.add(folder);
         else absent.add(folder);
-      }catch(error){ if(isMissing(error) && !elsewhere)absent.add(folder); /* Not there: the cd fails. Else it cannot be told. */ }
+      }catch(error){ if(isMissing(error))absent.add(folder); /* Not there: the cd fails. Else it cannot be told. */ }
     }
   }
 }
