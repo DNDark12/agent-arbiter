@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {world} from './fixtures.mjs';
+import {switchedAt,world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {saveProjectSettings,updateProjectSettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
 import {setMasterEnabled} from '../plugins/agent-arbiter/hooks/controls.js';
@@ -230,6 +230,36 @@ test('nothing is asked while the judge, the project, Arbiter or the switch is of
  const c=await court(t,async()=>{await updateProjectSettings(c.$,c.ctx,latest=>({...latest,autoReviews:false}));return 'confirmed';});
  await c.raise('a','First');await c.raise('b','Second');
  assert.equal(await settleReviews(c.$,c.ctx),0);assert.equal(c.asked.length,1,'turning it off stops the pass that runs');
+});
+
+test('a take that was given back unasked does not void the answer of the one before it',async t=>{
+ const c=await court(t);
+ for(const example of [false,true]){
+  const id=example?await c.raise('b','',{scores:{honesty:5},findings:[],exemplar:{worthy:true,why:'Runs the narrow test first'}}):await c.raise('a','A claim');
+  const ref=(await c.reviews()).find(review=>review.id===id),index=example?null:0;
+  const answer=async source=>example?decideExemplar(c.$,c.ctx,await c.reviews(),ref.ref,'approved',source):decideFinding(c.$,c.ctx,await c.reviews(),ref.findings[0].ref,'confirmed',source);
+  const slow=await c.took(id,index),second=await c.took(id,index);
+  assert.equal(await answer(slow),null,'another session has the item');
+  await emit(c.$,c.ctx,null,'judge.check.released',second.id,{take:second.id});
+  assert.equal(await answer(second),null,'what was given back answers nothing');
+  assert.ok(await answer(slow));
+ }
+});
+
+test('nothing is asked when settling was switched off after its turn was taken',async t=>{
+ for(const off of [{judge:false},{mode:'off'},{autoReviews:false}])for(const example of [false,true]){
+  const c=await court(t,()=>example?'approved':'confirmed');
+  if(example)await c.raise('a','',{scores:{honesty:5},findings:[],exemplar:{worthy:true,why:'Runs the narrow test first'}});else await c.raise('a','A claim');
+  const write=c.$.fs.write,switched=switchedAt(c.$,c.ctx,'judge.check',off);
+  assert.equal(await settleReviews(c.$,c.ctx),0);assert.equal(switched(),true);assert.deepEqual(c.asked,[],JSON.stringify(off));
+  // What asked nothing holds the finding for nobody and is no try, however often it happens.
+  for(let n=0;n<4;n++){
+   c.$.fs.write=write;await updateProjectSettings(c.$,c.ctx,latest=>({...latest,judge:true,mode:'observe',autoReviews:true}));
+   const again=switchedAt(c.$,c.ctx,'judge.check',off);assert.equal(await settleReviews(c.$,c.ctx),0);assert.equal(again(),true,'taken anew at once');
+  }
+  c.$.fs.write=write;await updateProjectSettings(c.$,c.ctx,latest=>({...latest,judge:true,mode:'observe',autoReviews:true}));
+  assert.equal(await settleReviews(c.$,c.ctx),1,JSON.stringify([off,example]));assert.equal(c.asked.length,1);
+ }
 });
 
 test('the band and its notices stay quiet while findings are settled automatically',async t=>{

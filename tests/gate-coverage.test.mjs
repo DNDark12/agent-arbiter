@@ -1215,3 +1215,30 @@ test("Arbiter's own files are held by either path where Claude's folder is a lin
   for(const event of [{tool:'Write',file_path:folder+file,content:'x'},{tool:'Bash',command:'echo x > '+folder+file},{tool:'Bash',command:'rm -rf '+folder+file}])
    assert.match((await enforceTool(w.$,ctx,event,{},'link'+ ++number))?.deny ?? 'runs',/file\.arbiter/,JSON.stringify(event));
 });
+
+test('after a chain sent to the background a rule holds in both folders the shell can be in',async t=>{
+ const {run}=await project(t,{rules:[deny('pkg/dist/**','fs.remove'),deny('src/a.js'),deny('pkg/keep.md')],files:['src/a.js','pkg/keep.md','pkg/dist/a.js','dist/b.js','pkg/src/b.js']});
+ await all(run,'blocked',['cd pkg && npm start & rm -rf dist','cd pkg && (npm start) & echo x > keep.md','cd pkg && npm start & echo x > src/a.js','zsh -c "cd pkg && true & echo x > keep.md"']);
+ await all(run,'runs',['cd pkg && npm start & sleep 1; echo ok > run.log','cd pkg & echo x > keep.md','cd pkg && npm start & echo x > src/b.js','bash -c "cd pkg && true & echo x > keep.md"','cd src && npm start & cd ../pkg && npm start & wait']);
+});
+
+test('chains sent to the background side by side run, also where zsh is still in the folder of the first',async t=>{
+ const {run}=await project(t,{rules:[deny('keep/**','fs.remove')],files:['api/a.js','web/a.js','a.txt','docs/a','logs/x','keep/x.db','dist/x','node_modules/x']});
+ await all(run,'runs',['cd api && npm test > ../api.log 2>&1 & cd web && npm test > ../web.log 2>&1 & wait','cd api && npm test > ../api.log 2>&1 &\ncd web && npm test > ../web.log 2>&1 &\nwait\ncat api.log web.log','cd api && npm test > ../logs/api.log & cd web && npm test > ../logs/web.log & wait',
+  'cd api && npm test | tee ../api.log & cd web && npm test | tee ../web.log & wait','cd api && cp ../a.txt ../docs/a & cd web && cp x ../docs/b & wait',"zsh -c 'cd api && npm test > ../api.log & cd web && npm test > ../web.log & wait'",
+  'pushd api && npm test > ../api.log & pushd web && npm test > ../web.log & wait','cd api && npm i & cd web && npm i & wait; rm -rf node_modules','cd api && npm run dev & cd web && npm run dev & rm -rf ./dist && npm run build']);
+ // The second folder is made by the command, so zsh may well enter it; and what stands behind || runs when the cd fails.
+ await all(run,'asks each time',['mkdir -p api/web && cd api && x & cd web && y > ../../../z & wait','cd api && x & cd web && y || rm -rf ../keep']);
+ await all(run,'blocked',['cd api && x & cd web && y & rm -rf keep','cd api && x & cd web && y & rm -rf ../keep','cd api && x & cd web; rm -rf ../keep','cd api && x & cd web && rm -rf ../keep & wait']);
+ // Not there when the gate looks, but whatever ran before that cd may have put it there: then what follows does run.
+ const made=await project(t,{rules:[deny('api/web/dist/**','fs.remove'),deny('api/web/keep.md')],files:['api/a.js','web/a.js','tpl/x','t.tgz']});
+ for(const make of ['mkdir -p web','cp -R ../tpl web','git clone https://x/y web','git clone https://x/web','tar xzf ../t.tgz','unzip -d web ../t.zip','rsync -a ../tpl/ web','ln -s ../tpl web','npm create vite web','npm run build','node make.js','./setup.sh','mv ../tpl web','git checkout feature','install -d web','D=web; mkdir $D','echo $(cp -R ../tpl web)','X=$(./setup.sh)','ls | ./setup.sh','(./setup.sh)','if true; then ./setup.sh; fi','command cp -R ../tpl web','zsh -c "cp -R ../tpl web"'])
+  await all(made.run,'blocked',[`cd api && true & ${make} && cd web && echo x > keep.md`,`cd api && true & ${make}; cd web && rm -rf dist`]);
+ await all(made.run,'blocked',['cd api && ./setup.sh && x & cd web && rm -rf dist','cd api && ./setup.sh & wait; cd web && rm -rf dist','cd api && ./setup.sh & sleep 5; cd web && rm -rf dist',
+  'cp -R tpl api/web; zsh -c "cd api && true & cd web && rm -rf dist"']);
+ await all(made.run,'asks each time',['for i in 1 2; do cd api && true & cd web && rm -rf dist; ./setup.sh; done']);
+ await all(made.run,'runs',['cd api && ./setup.sh & cd web && rm -rf dist','cd api && true & echo go; cd web && rm -rf dist & wait']);
+ // A folder that cannot be looked up is not known to be missing.
+ const {stat}=made.w.$.fs;made.w.$.fs.stat=async(path,...rest)=>{if(path.endsWith('/api/web'))throw Object.assign(new Error('busy'),{code:'EIO'});return stat(path,...rest);};
+ await all(made.run,'blocked',['cd api && true & cd web && rm -rf dist']);
+});

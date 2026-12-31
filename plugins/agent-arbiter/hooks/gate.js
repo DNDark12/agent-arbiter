@@ -8,7 +8,7 @@ import {sessionAllows,consentScope} from './control-state.js';
 import {classifyTool} from './action.js';
 import {currentEnforcement,approvedRules,checkCurrentPolicy} from './controls.js';
 import {runtimeReady,hardLawBackup} from './runtime.js';
-import {canonical,digest,replay} from './ledger.js';
+import {canonical,digest,isMissing,replay} from './ledger.js';
 import {readProject,emit} from './events.js';
 import {reduceGrants} from './grants.js';
 import {sentencing} from './sentencing.js';
@@ -315,10 +315,10 @@ async function givesKnown($,command,loads){
 // A cd into a folder that is not there leaves the shell where it was, so what follows is
 // read again once the folders the command goes to have been looked up.
 async function readCommand($,command,cwd,home){
-  const present=new Set(),seen=new Set();
+  const present=new Set(),absent=new Set(),seen=new Set();
   let wary=false;
   for(;;){
-    const analysis=analyzeBash(command,cwd,home,present,wary),more=analysis.folders.filter(folder=>!seen.has(folder));
+    const analysis=analyzeBash(command,cwd,home,present,wary,absent),more=analysis.folders.filter(folder=>!seen.has(folder));
     if(!more.length || seen.size>32){
       if(wary || !analysis.loads.length || !await givesKnown($,command,analysis.loads))return analysis;
       wary=true;continue;
@@ -328,7 +328,8 @@ async function readCommand($,command,cwd,home){
       try{
         const info=await $.fs.stat(folder,{resolve:true});
         if((info.isLink?await $.fs.stat(info.realPath,{resolve:true}):info).kind==='dir')present.add(folder);
-      }catch{ /* Not there: the cd fails. */ }
+        else absent.add(folder);
+      }catch(error){ if(isMissing(error))absent.add(folder); /* Not there: the cd fails. Else it cannot be told. */ }
     }
   }
 }
@@ -827,7 +828,10 @@ async function defaultActions($,ctx,event,settings){
     if(!madeFolders.has(path))madeFolders.set(path,resolvedPath($,path,'/').then(real=>real ?? path));
     return madeFolders.get(path);
   }));
+  // What each action of the command led to, by where that starts in the result.
+  const starts=[];
   for(let [index,{pathHint,into:names=[],tree,from=[],spreadFrom,perhaps,moved,archiveMembers,brings,listing,links:_,swept,taken,open,rest='',remote,entered=false,hard=false,untracked=false,replaces=false,only=null,removes=false,unlinks=false,literalName,spread,found:handed,stirred,made,renamed,...item}] of actions.entries()){
+    starts.push(result.length);
     // What the command may have changed by then, which the disk does not show yet.
     const unseen={...(stirred && {stirred}),...(made && (customPaths || customExternal || customRemovals) && {made:await madeIn(made)})};
     if(item.action==='git.discard' && item.target.startsWith('/')){
@@ -1099,6 +1103,8 @@ async function defaultActions($,ctx,event,settings){
       if(named)result.push(protection(named,target,base,true));
     }
   }
+  for(const [index,{either}] of actions.entries())if(either)
+    for(const item of result.slice(starts[index],starts[index+1]))if(item.action==='file.external')item.either=true;
   return namedByCommand(ctx,result,settings);
 }
 // The path as a rule written for this project names it.
@@ -1231,7 +1237,7 @@ async function standing($,path,root){
 }
 async function leadsToFolder($,path){
   try{return (await $.fs.stat((await $.fs.stat(path,{resolve:true})).realPath,{resolve:true})).kind==='dir';}
-  catch(error){return error?.code!=='ENOENT';} // Broken: no folder. Else it cannot be told.
+  catch(error){return !isMissing(error);} // Gone: no folder. Else it cannot be told.
 }
 async function isLink($,path){
   try{return (await $.fs.stat(path,{resolve:true})).isLink===true;}
@@ -1608,14 +1614,15 @@ const trustWaiver=(ctx,settings,granted)=>{
 
 // The folder "always allow" would trust for this write: the whole project when it
 // stands beside this one, else the file's own folder. Only the place decides, never a
-// marker such as .git an agent could plant; none when it is too broad or other rules ask too.
+// marker such as .git an agent could plant; none when it is too broad, other rules ask too, or
+// the command may write to another place instead.
 function offeredFolder(ctx,target){
   const beside=ctx.projectRoot.slice(0,ctx.projectRoot.lastIndexOf('/')+1),next=target.indexOf('/',beside.length);
   const sibling=beside.split('/').length>3 && beside!==ctx.home+'/' && !within(beside,ctx.configRoot) && target.startsWith(beside) && next>0;
   return sibling?target.slice(0,next):target.slice(0,target.lastIndexOf('/')) || '/';
 }
 function folderOffer(ctx,decision){
-  if(!decision.rules.length || decision.rules.some(rule=>rule.id!=='file.external') || decision.matched.some(item=>item.action!=='file.external' || item.runsCode))return null;
+  if(!decision.rules.length || decision.rules.some(rule=>rule.id!=='file.external') || decision.matched.some(item=>item.action!=='file.external' || item.runsCode || item.either))return null;
   const offers=new Set(decision.matched.map(item=>trustableFolder(offeredFolder(ctx,item.target),ctx)));
   return offers.size===1 && !offers.has(null)?[...offers][0]:null;
 }

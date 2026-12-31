@@ -247,9 +247,37 @@ test('a command counts wherever the shell can run it, and options are read as th
 
 test('an & inside a block sends only its own chain to the background', () => {
   for (const [command, expected] of [
-    ['cd b && { true & true; }; echo x > w', '/project/b/w'], ['cd b && { S=/x & T=/y; }; echo x > w', '/project/b/w'], ['cd b && (true) & echo x > w', '/project/w'],
-    ['{ cd b; } & echo x > w', '/project/w'], ['cd b && { cd c; } & echo x > w', '/project/w'], ['{ cd b & echo x > w; }', '/project/w'],
+    ['cd b && { true & true; }; echo x > w', '/project/b/w'], ['cd b && { S=/x & T=/y; }; echo x > w', '/project/b/w'],
+    ['{ cd b; } & echo x > w', '/project/w'], ['{ cd b & echo x > w; }', '/project/w'],
   ]) assert.deepEqual(writes(command), [expected], command);
+});
+
+test('before an & zsh runs all but the last part of a chain in this shell, and bash none of it: both places count', () => {
+  for (const [command, ...expected] of [
+    ['cd b && true & echo x > w', '/project/w', '/project/b/w'], ['cd b && (true) & echo x > w', '/project/w', '/project/b/w'], ['cd b && true | cat & echo x > w', '/project/w', '/project/b/w'],
+    ['cd b && cd c & echo x > w', '/project/w', '/project/b/w'], ['cd b && { cd c; } & echo x > w', '/project/w', '/project/b/w'], ['cd b && cd c && true & echo x > w', '/project/w', '/project/b/c/w'],
+    ['{ cd b && true & echo x > w; }', '/project/w', '/project/b/w'], ['(cd b && true & echo x > w)', '/project/w', '/project/b/w'], ['{ cd b; true; } && true & echo x > w', '/project/w', '/project/b/w'],
+    ['cd b || exit & echo x > w', '/project/w', '/project/b/w'], ['cd /srv/deep && (a > ../o/x) & (b > ../o/y) & wait', '/srv/o/x', '/o/y', '/srv/o/y'],
+    // Each shell is followed on its own: neither of them comes to /web.
+    ['cd api && a & cd ../web && b & echo x > w', '/project/w', '/project/web/w'],
+    ['S=/etc; S=/srv && true & echo x > $S/a', '/etc/a', '/srv/a'], ['eval "cd /srv && true & echo x > w"', '/project/w', '/srv/w'],
+    // One part, a block, a subshell and a pipe go to the background in both.
+    ['cd b & echo x > w', '/project/w'], ['true && cd b & echo x > w', '/project/w'], ['(cd b) && true & echo x > w', '/project/w'], ['(cd b && true) & echo x > w', '/project/w'], ['cd /srv; true && a & echo x > w', '/srv/w'],
+    // A script says itself which shell reads it.
+    ['bash -c "cd b && true & echo x > w"', '/project/w'], ['sh -c "cd b && true & echo x > w"', '/project/w'], ['zsh -c "cd b && true & echo x > w"', '/project/b/w'], [`bash -c "eval 'cd b && true & echo x > w'"`, '/project/w'],
+  ]) assert.deepEqual(writes(command).sort(), expected.sort(), command);
+  const removed = command => analyze(command).actions.filter(item => item.action === 'fs.remove').map(item => item.target).sort();
+  assert.deepEqual(removed('cd /srv && true & rm -rf build'), ['/project/build', '/srv/build']);
+  assert.deepEqual(removed('S=/srv && true & rm -rf $S/a'), ['*', '/srv/a']);
+  assert.deepEqual(removed('cd b & rm -rf build'), ['/project/build']);
+  // What both shells do is one action, and nothing about it is open.
+  assert.deepEqual(analyze('cd b && true & echo x > /srv/w').actions, [{ action: 'file.write', target: '/srv/w' }]);
+});
+
+test('what a background chain or a subshell does to the folder on another host ends with it', () => {
+  const installs = command => analyze(command).actions.some(item => item.action === 'package.change');
+  assert.equal(installs("ssh h 'cd /tmp/a && npm i x'"), false);
+  for (const command of ["ssh h 'cd /tmp/a & npm i x'", "ssh h 'cd /tmp/a && true & npm i x'", "ssh h '(cd /tmp/a); npm i x'"]) assert.equal(installs(command), true, command);
 });
 
 test('a write counts every place it can land, and none when the list is not complete', () => {
@@ -261,9 +289,9 @@ test('a write counts every place it can land, and none when the list is not comp
     ['S="a /etc/b"; touch $S', ['*']], ['S="a b"; touch "$S"', ['/project/a b']], ['S=src; . ./env; echo x > $S/a', ['* rest:a']],
     ['c && cd /etc; echo x > a', ['/project/a', '/etc/a']], ['cd src || true; echo x > a', ['/project/a', '/project/src/a']], ['cd src || exit; echo x > a', ['/project/src/a']],
     ['if c; then cd /etc; fi; echo x > a', ['/project/a', '/etc/a']], ['while c; do cd ..; echo x > a; done', ['*']], ['for i in 1 2; do echo x > a; cd /etc; done', ['*']],
-    ['cd src || return; echo x > a', ['/project/a', '/project/src/a']], ['cd src || exit | true; echo x > a', ['/project/a', '/project/src/a']], ['cd src || exit & echo x > a', ['/project/a']], ['cd src || exit 1; echo x > a', ['/project/src/a']],
+    ['cd src || return; echo x > a', ['/project/a', '/project/src/a']], ['cd src || exit | true; echo x > a', ['/project/a', '/project/src/a']], ['cd src || exit & echo x > a', ['/project/a', '/project/src/a']], ['cd src || exit 1; echo x > a', ['/project/src/a']],
     ['(cd /etc; case a in a) true;; esac; echo x > a)', ['/etc/a']], ['f(){ cd sub; }; cd /srv; f; echo x > a', ['*']],
-    ['cd /tmp && true & echo x > a', ['/project/a']], ['S=/etc; S=/tmp || true & echo x > $S/a', ['/etc/a']],
+    ['cd /tmp && true & echo x > a', ['/tmp/a', '/project/a']], ['S=/etc; S=/tmp || true & echo x > $S/a', ['/tmp/a', '/etc/a']],
     ['S=/etc; S=/tmp true; echo x > $S/a', ['* rest:a']], ['S=/tmp true; echo x > $S/a', ['* rest:a']], ['S=/etc; S=/tmp; echo x > $S/a', ['/tmp/a']],
     ['(cd /etc && x); echo x > a', ['/project/a']], ['pushd /etc; echo x > a', ['/etc/a']], ['pushd /etc && popd && echo x > a', ['*']], ['git -C "$W" mv a b', ['*']], ['env -C "$W" touch a', ['*']],
   ]) assert.deepEqual(writes(command), expected, command);

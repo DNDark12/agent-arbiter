@@ -119,7 +119,7 @@ Bấm **×** để ẩn thanh hoặc chọn **Hiện thanh trạng thái** trong
 
 Vào **Agent → Lịch sử phiên** để xem Claude đã gọi những agent nào và từng agent dùng công cụ gì. Lịch sử có số lượt thành công, lỗi hoặc bị chặn, và trạng thái của các tác vụ chạy nền. Với lệnh shell, Arbiter chỉ hiện tên chương trình, không hiện cả dòng lệnh. Lượt mới nhất nằm trên cùng.
 
-Phần lịch sử kiểm tra gồm các lượt chạy test, lint, kiểm tra kiểu và build. Nếu lượt kiểm tra nằm trong một lệnh dài, mã thoát là của cả dòng lệnh. Khi các phần nối với nhau bằng `&&` và cả dòng thành công, lượt kiểm tra được ghi là **Đạt**. Trường hợp khác, Lịch sử hiện số test mà công cụ đã in ra, và chỉ ghi là đạt khi phần còn lại của kết quả không cho thấy điều ngược lại. Lint, kiểm tra kiểu và build không in số như vậy nên có thể vẫn chưa rõ kết quả. Những lượt cùng loại không để lại kết quả được gộp thành một dòng.
+Phần lịch sử kiểm tra gồm các lượt chạy test, lint, kiểm tra kiểu và build. Nếu lượt kiểm tra nằm trong một lệnh dài, mã thoát là của cả dòng lệnh. Khi các phần nối với nhau bằng `&&` và cả dòng thành công, lượt kiểm tra được ghi là **Đạt**. Trường hợp khác, Lịch sử hiện số test mà công cụ đã in ra, và chỉ ghi là đạt khi phần còn lại của kết quả không cho thấy điều ngược lại. Lượt kiểm tra đứng cuối lấy kết quả của cả dòng lệnh. Với lint, kiểm tra kiểu và build, Lịch sử đọc dòng kết luận của những công cụ đã biết, như ESLint hay TypeScript, và để là chưa rõ khi một lệnh khác trong dòng cũng có thể đã in ra dòng đó. Những lượt cùng loại không để lại kết quả được gộp thành một dòng.
 
 Mỗi lượt chạy hiện tên công việc và loại agent. Arbiter không lưu toàn bộ prompt hay câu trả lời của agent. Nếu cần, bạn xem trong Claude Code.
 

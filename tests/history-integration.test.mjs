@@ -377,6 +377,14 @@ test('every check of a longer command is in the history, each with what is known
   assert.deepEqual(checks.map(row=>row.label+' '+row.outcome).sort(),['go test, npm test unknown','npm run lint unknown','npm test failed']);
 });
 
+test('a script that is not there is no passed test, in the history and in what the judge is told',async t=>{
+  const {$,call}=await hooked(t),ctx=await observationContext($),ok=async()=>({result:{stdout:'',stderr:'',interrupted:false}});
+  await call({tool:'Bash',tool_use_id:'missing',command:'npm run test --if-present'},ok);
+  await call({tool:'Bash',tool_use_id:'chain',command:'cd app && npm run lint && npm run test --if-present'},ok);
+  const {checks}=sessionTimeline((await readProject($,ctx)).events,ctx.projectId,ctx.sessionId);
+  assert.deepEqual(checks.map(row=>[row.label,row.outcome,row.reason].join(' ')).sort(),['npm run lint passed chained','npm run test unknown notRun','npm run test unknown notRun']);
+});
+
 test('the list of the desktop app keeps its places, whatever a task is called',async t=>{
   const {$,call}=await hooked(t),ctx=await observationContext($),app='mcp__ccd_turn__',ok=async()=>({text:'Plan shown'});let number=0;
   await saveProjectSettings($,ctx,{checklist:true});

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
-import {world} from './fixtures.mjs';
+import {switchedAt,world} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {openRulesPane,registerRulesPane} from '../plugins/agent-arbiter/hooks/rules-pane.js';
 import {loadProjectSettings,saveProjectSettings,shareDisplaySettings,setDisplay,updateProjectSettings,withDisplaySettings} from '../plugins/agent-arbiter/hooks/project-rules.js';
@@ -62,6 +62,88 @@ test('bare arbiter opens the inbox; old rules shortcut still opens rules',async 
   await p.draw();assert.ok(p.find('panel-inbox'),args);
  }
  for(const args of ['open rules','opened'])assert.doesNotMatch((await p.command(args))?.text ?? '',/panel opened/i,args);
+});
+
+test('a drawing that comes out shorter does not move what the person scrolled to',async t=>{
+ const p=await pane(t,'inbox'),render=p.hooks.find(([event])=>event==='ui.render').at(-1);let now=Date.now();t.mock.method(Date,'now',()=>now);
+ const height=async(offset,surface='desktop',scroll={offset,bodyRows:22})=>(await render(p.$,{component:'Pane',requestId:'arbiter-rules',surface,props:{bodyColumns:60,scroll}},()=>null)).props.minHeight;
+ for(const tab of ['inbox','citizens','violations','rules','settings']){
+  await p.press('tab-'+tab);assert.equal(await height(40),undefined,tab+': a view just opened starts at its own height');
+  now+=2000;assert.equal(await height(40),62,tab);assert.equal(await height(7),29,tab);
+  assert.equal(await height(0),undefined,'nothing to keep at the top');assert.equal(await height(40,'terminal'),undefined);
+  for(const scroll of [undefined,null,{},{offset:NaN,bodyRows:22},{offset:3}])assert.equal(await height(0,'desktop',scroll),undefined);
+ }
+ // Even when the view itself cannot be read.
+ p.find('settings-global').props.onPress();await height(9);now+=2000;p.$.config={list:async()=>{throw new Error('gone');}};
+ assert.equal(await height(9),31);
+ // Another view: where the app says it stands after its own move counts at once.
+ await p.press('tab-inbox');assert.equal(await height(9),undefined);assert.equal(await height(4),26);
+});
+
+test('a list that became shorter does not leave the person looking at nothing',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);let now=Date.now();t.mock.method(Date,'now',()=>now);const ids=[];
+ for(let n=0;n<6;n++)ids.push(await emit(p.$,p.ctx,'coder','judge.review','r'+n,{scores:{honesty:3},findings:[{severity:'high',dimension:'honesty',claim:'Claim '+n,evidence:'Evidence '+n}],exemplar:{worthy:false}}));
+ const render=p.hooks.find(([event])=>event==='ui.render').at(-1),height=async offset=>(await render(p.$,{component:'Pane',requestId:'arbiter-rules',surface:'desktop',props:{bodyColumns:60,scroll:{offset,bodyRows:22}}},()=>null)).props.minHeight;
+ const settle=async count=>{for(const id of ids.splice(0,count))await emit(p.$,p.ctx,null,'judge.decision',crypto.randomUUID(),{reviewId:id,finding:0,decision:'dismissed',sequence:1,source:{kind:'ui',origin:'ui',id}});p.find('refresh-rules').props.onPress();await p.draw();};
+ p.find('refresh-rules').props.onPress();await p.draw();assert.ok(p.text().includes('Claim 5'));
+ await height(40);now+=2000;assert.equal(await height(40),62);assert.equal(await height(40),62,'the same list keeps the place');
+ await settle(4);assert.equal(await height(40),undefined,'the app may move the view up');
+ assert.equal(await height(6),28,'and where it says it stands then is kept');now+=2000;assert.equal(await height(6),28);
+ // One that cannot be read for a moment has not become shorter.
+ const list=p.$.fs.list;p.$.fs.list=async()=>{throw new Error('busy');};p.find('refresh-rules').props.onPress();assert.equal(await height(6),28);p.$.fs.list=list;
+ await settle(2);assert.equal(await height(6),undefined);
+});
+
+test('the place in a list is kept or left also when drawings overlap or a tab cannot be read',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);let now=Date.now();t.mock.method(Date,'now',()=>now);const ids=[];
+ for(let n=0;n<6;n++)ids.push(await emit(p.$,p.ctx,'coder','judge.review','r'+n,{scores:{honesty:3},findings:[{severity:'high',dimension:'honesty',claim:'Claim '+n,evidence:'Evidence '+n}],exemplar:{worthy:false}}));
+ const render=p.hooks.find(([event])=>event==='ui.render').at(-1),height=async offset=>(await render(p.$,{component:'Pane',requestId:'arbiter-rules',surface:'desktop',props:{bodyColumns:60,scroll:{offset,bodyRows:22}}},()=>null)).props.minHeight;
+ const refresh=()=>p.find('refresh-rules').props.onPress(),hold=async()=>{await height(40);now+=2000;assert.equal(await height(40),62);};
+ refresh();await p.draw();await hold();
+ // One drawing waits for a file while four reviews are settled and the next one begins; the first ends first, or last.
+ for(const [count,order] of [[4,[0,1]],[1,[1,0]]]){
+  const gates=[],real={};
+  for(const op of ['read','stat','exists','readText'])if(typeof p.$.fs[op]==='function'){
+   real[op]=p.$.fs[op];p.$.fs[op]=async(path,...rest)=>{if(String(path).endsWith('ARBITER.md') && gates.length<2)await new Promise(resolve=>gates.push(resolve));return real[op](path,...rest);};
+  }
+  const waiting=async wanted=>{for(let n=0;n<500 && gates.length<wanted;n++)await new Promise(resolve=>setTimeout(resolve,2));assert.equal(gates.length,wanted,'the drawing waits');};
+  const drawings=[height(40)];await waiting(1);
+  for(const id of ids.splice(0,count))await emit(p.$,p.ctx,null,'judge.decision',crypto.randomUUID(),{reviewId:id,finding:0,decision:'dismissed',sequence:1,source:{kind:'ui',origin:'ui',id}});
+  refresh();drawings.push(height(40));await waiting(2);
+  const heights=[];for(const index of order){gates[index]();heights[index]=await drawings[index];}
+  Object.assign(p.$.fs,real);
+  assert.equal(heights[1],undefined,'the newer drawing lets go');
+  now+=5000;assert.equal(await height(18),40,'and what it stands at then is kept');await hold();
+ }
+
+ for(const [tab,section] of [['tab-citizens',null],['tab-citizens','agent-section-reviews'],['tab-violations',null],['tab-inbox',null]]){
+  await p.press(tab);if(section)await p.press(section);
+  refresh();await p.draw();await hold();
+  const list=p.$.fs.list;p.$.fs.list=async()=>{throw new Error('busy');};refresh();assert.equal(await height(40),62,(section ?? tab)+' keeps its place');p.$.fs.list=list;refresh();await p.draw();
+ }
+});
+
+test('findings that were answered let go of the height, and settings that cannot be read for a moment keep it',async t=>{
+ const p=await pane(t,'inbox');await byHand(p);let now=Date.now();t.mock.method(Date,'now',()=>now);const ids=[];
+ for(let n=0;n<4;n++)ids.push(await emit(p.$,p.ctx,'coder','judge.review','r'+n,{scores:{honesty:3},findings:Array.from({length:5},(_,k)=>({severity:'high',dimension:'honesty',claim:'Claim '+n+'-'+k,evidence:'Evidence '+n+'-'+k})),exemplar:{worthy:false}}));
+ const render=p.hooks.find(([event])=>event==='ui.render').at(-1),height=async offset=>(await render(p.$,{component:'Pane',requestId:'arbiter-rules',surface:'desktop',props:{bodyColumns:60,scroll:{offset,bodyRows:22}}},()=>null)).props.minHeight;
+ const hold=async()=>{await height(40);now+=2000;assert.equal(await height(40),62);};
+ p.find('refresh-rules').props.onPress();await p.draw();await hold();
+ for(const id of ids)for(let k=0;k<4;k++)await emit(p.$,p.ctx,null,'judge.decision',crypto.randomUUID(),{reviewId:id,finding:k,decision:'dismissed',sequence:1,source:{kind:'ui',origin:'ui',id}});
+ p.find('refresh-rules').props.onPress();assert.equal(await height(40),undefined,'every review is still there, but shorter');
+ for(const tab of ['rules','citizens']){
+  await p.press('tab-'+tab);await hold();const read=p.$.fs.read;
+  p.$.fs.read=async(path,...rest)=>{if(/preferences/.test(String(path)))throw new Error('busy');return read(path,...rest);};
+  assert.equal(await height(40),62,tab);p.$.fs.read=read;await p.draw();
+ }
+});
+
+test('a list of trusted folders that is emptied lets go of the height it had',async t=>{
+ const p=await pane(t,'rules');
+ await updateProjectSettings(p.$,p.ctx,latest=>({...latest,trustedFolders:Array.from({length:10},(_,n)=>'/elsewhere/folder-'+n)}));await p.draw();let now=Date.now();t.mock.method(Date,'now',()=>now);
+ const render=p.hooks.find(([event])=>event==='ui.render').at(-1),height=async offset=>(await render(p.$,{component:'Pane',requestId:'arbiter-rules',surface:'desktop',props:{bodyColumns:60,scroll:{offset,bodyRows:22}}},()=>null)).props.minHeight;
+ await height(40);now+=2000;assert.equal(await height(40),62);
+ await p.find('untrust:/elsewhere/folder-0').props.onPress();assert.equal(await height(40),undefined);
 });
 
 test('in a terminal the menu keeps to one row and leaves the height to the content',async t=>{
@@ -724,6 +806,14 @@ async function turnedDown(t,{answers=true}={}){
  await p.press('review-rule-batch:'+batch.id);await p.select(p.first('rule-scope:'),'skip');await p.press('confirm-rule-batch');
  return {p,other:ids[1]};
 }
+test('the panel does not say it looked for rules when the judge was switched off before it could',async t=>{
+ const p=await ruleLab(t),id=await p.review('turn-off',HONEST);
+ await updateProjectSettings(p.$,p.ctx,latest=>latest);const switched=switchedAt(p.$,p.ctx,'rule.batch.started',{judge:false});
+ await p.open('reviews');await p.select('review-filter','all');await p.press('review:'+id);
+ p.find('classify-rule-batch').props.onPress();
+ for(let n=0;n<200 && !/so nothing was checked/.test(p.text());n++){await new Promise(done=>setTimeout(done,10));await p.draw();}
+ assert.equal(switched(),true);assert.equal(p.calls,0);assert.match(p.text(),/Scoring was switched off, so nothing was checked/);assert.doesNotMatch(p.text(),/Checked for reusable rules/);
+});
 test('skipping a rule does not hold back an unrelated one that was already waiting',async t=>{
  const told=await turnedDown(t);await told.p.command('judge off');
  await told.p.decide(told.other,0,'confirm');await told.p.savedSoon(OTHER.key);
@@ -1486,6 +1576,37 @@ test('failed auto translation does not retry on redraw and remains manually retr
  }
  assert.match(p.text(),/Dịch lại: The auto retry fixture/);
  assert.equal(calls,2);
+});
+
+test('automatic translation sends no further part once it, the mode or Arbiter is switched off',async t=>{
+ const stops={'its switch':p=>setDisplay(p.$,p.ctx,'autoTranslate',false),'mode off':p=>updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'off'})),
+  '/arbiter off':async()=>setEmergencyOff(true),'the global switch':async()=>setMasterEnabled(false),'damaged settings':p=>damages['text that is not JSON'](p)};
+ t.after(()=>{setMasterEnabled(true);setEmergencyOff(false);});
+ for(const [name,stop] of Object.entries(stops)){
+  const p=await pane(t,'inbox');await byHand(p);await setDisplay(p.$,p.ctx,'autoTranslate',true);
+  for(let n=0;n<6;n++)await emit(p.$,p.ctx,'a'+n,'judge.review','many-'+n,{scores:{correctness:2},exemplar:{worthy:false},
+   findings:[0,1,2,3,4].map(at=>({severity:'high',dimension:'correctness',basis:'shown',claim:`${name} claim ${n}.${at}`,evidence:`${name} evidence ${n}.${at}`}))});
+  // Each finding shows a note of its check as well: more than one part holds.
+  let notes=0;p.$.model={complete:async()=>({isAnswered:true,text:JSON.stringify({decision:'unsure',why:`${name} note ${notes++}`})})};
+  await p.draw();p.find('auto-review').props.onPress();
+  for(let n=0;n<200 && !p.find('review-auto-summary');n++){await new Promise(resolve=>setTimeout(resolve,5));await p.draw();}
+  assert.equal(notes,30);
+  const first=Promise.withResolvers(),held=Promise.withResolvers();let asked=0;
+  p.$.model={complete:async({prompt})=>{asked++;assert.equal(JSON.parse(prompt).length,40);first.resolve();await held.promise;return {isAnswered:true,text:JSON.stringify(JSON.parse(prompt).map(text=>'Dịch: '+text))};}};
+  const kept=await fs.readFile(preferencesPath(p),'utf8');
+  setLanguage('vi');await p.draw();await first.promise;await stop(p);held.resolve();await new Promise(resolve=>setTimeout(resolve,80));
+  assert.equal(asked,1,name);
+  await p.draw();await new Promise(resolve=>setTimeout(resolve,20));assert.equal(asked,1,name+': nor does drawing the page again');
+  // What was not sent is translated once it is switched on again, or the settings are repaired.
+  {
+   if(name==='damaged settings')await fs.writeFile(preferencesPath(p),kept);
+   p.$.model={complete:async({prompt})=>{asked++;return {isAnswered:true,text:JSON.stringify(JSON.parse(prompt).map(text=>'Dịch: '+text))};}};
+   setMasterEnabled(true);setEmergencyOff(false);await setDisplay(p.$,p.ctx,'autoTranslate',true);await updateProjectSettings(p.$,p.ctx,latest=>({...latest,mode:'observe'}));
+   for(let n=0;n<200 && asked<2;n++){await p.draw();await new Promise(resolve=>setTimeout(resolve,5));}
+   assert.ok(asked>=2,name+': the rest is sent later');await new Promise(resolve=>setTimeout(resolve,40));
+  }
+  setLanguage('en');setMasterEnabled(true);setEmergencyOff(false);
+ }
 });
 
 test('the lesson list says which lessons wait because a record was damaged',async t=>{

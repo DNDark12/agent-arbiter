@@ -1,4 +1,4 @@
-import { digest, canonical } from './ledger.js';
+import { digest, canonical, isMissing } from './ledger.js';
 import { withProjectLock, projectInstructionFile } from './project-rules.js';
 import { redact } from './privacy.js';
 import { t } from './i18n.js';
@@ -1019,7 +1019,7 @@ export async function purgeManagedRuleFiles($, ctx, all) {
       try { return await globalEntry($, ctx); }
       catch (error) {
         // A link that points at nothing has nothing to take.
-        const info = await $.fs.stat(claude, { resolve: true }).catch(failure => failure?.code === 'ENOENT' ? { isLink: true } : null);
+        const info = await $.fs.stat(claude, { resolve: true }).catch(failure => isMissing(failure) ? { isLink: true } : null);
         if (info?.isLink && !(info.realPath && await $.fs.exists(info.realPath))) return null;
         throw error;
       }

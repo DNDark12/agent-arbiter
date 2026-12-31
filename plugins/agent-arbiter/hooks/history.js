@@ -4,7 +4,7 @@
 import { roleOf } from './roles.js';
 import { digest } from './ledger.js';
 import { redact } from './privacy.js';
-import { analyzeBash, andChain, literalCommandWords } from './bash-risk.js';
+import { analyzeBash, andChain, lastChain, listedCommands, literalCommandWords } from './bash-risk.js';
 import { RETENTION_DAYS } from './retention.js';
 
 // A run with no recorded end this long after its last sign of life is not
@@ -48,16 +48,55 @@ export function checkKind(command) {
   return found && !(found.words?.join(' ').length > MAX_PART) ? found.check.kind : null;
 }
 
-const onlyDescribes = words => words.some(word => ['--help','--version','--showConfig','--listFilesOnly','--init'].includes(word));
+// Told only what it would do: help, a configuration, the names of the tests, a build of them that is not run.
+const DESCRIBES = new Set(['--help', '--version', '--showConfig', '--listFilesOnly', '--init', '--listTests', '--list-tests', '--list', '--collect-only', '--co', '--no-run', '--print-config', '--dry-run']);
+// The short ones mean this to one program only, which may stand behind a variable or a container.
+const DESCRIBES_FOR = [[/^go$/, /^test$/, /^--?(?:c|n|list(?:=.*)?)$/], [/^make$/, /^/, /^(?:-n|--just-print|--recon)$/]];
+const onlyDescribes = all => {
+  // What follows -args is for the tests that Go runs.
+  const words = all.includes('-args') ? all.slice(0, all.indexOf('-args')) : all;
+  return words.some(word => DESCRIBES.has(word)) || DESCRIBES_FOR.some(([program, task, option]) => {
+    const at = words.findIndex((word, index) => program.test(word) && task.test(words[index + 1] ?? ''));
+    return at >= 0 && words.slice(at + 1).some(word => option.test(word));
+  });
+};
 const joined = words => words.map(word => word.replace(/\s/g, '_') || '_').join(' ');
 
-// The kinds of check a line such as cd app && npm test 2>&1 is certain to have run, and
-// passed, once the whole line succeeded; empty when that is not certain of any.
-export function chainedChecks(command) {
-  if (typeof command !== 'string' || command.length > 20000) return [];
-  const kinds = (andChain(command) ?? []).filter(words => !onlyDescribes(words)).map(joined)
-    .filter(part => part.length <= MAX_PART).map(part => checkPart(part)?.kind).filter(Boolean);
-  return [...new Set(kinds)];
+const MAX_COMMAND = 20000;
+// The checks of a line such as cd app && npm test 2>&1, once the whole line succeeded, each with
+// whether it is certain to have run; empty when that is not certain of any part.
+function chainedParts(command, reply, chain = andChain) {
+  if (typeof command !== 'string' || command.length > MAX_COMMAND) return [];
+  const found = (chain(command) ?? []).filter(words => !onlyDescribes(words)).map(joined).filter(part => part.length <= MAX_PART)
+    .map(part => ({ part, check: checkPart(part) })).filter(({ check }) => check);
+  if (!found.length) return [];
+  // The output is read once for all of them: a line can hold very many.
+  const shown = shownBy(reply), several = found.filter(({ check }) => check.kind === 'test').length > 1;
+  return found.map(({ part, check }) => ({ ...check, ran: !foundNothing(part, check.kind, shown, { several }) }));
+}
+// The kinds of check that such a line ran and passed.
+export const chainedChecks = (command, reply) => [...new Set(chainedParts(command, reply).filter(check => check.ran).map(check => check.kind))];
+
+// npm and pnpm pass over a script that is not there without a word when asked to: --if-present.
+const PACKAGE_SCRIPT = /(?:^| )(?:npm|pnpm) (?:run )?([\w:.-]+)((?: .*)?)$/;
+function optionalScript(part) {
+  const [, script, rest] = PACKAGE_SCRIPT.exec(part) ?? [];
+  const [options] = rest?.split(' -- ') ?? [];
+  return script && / --if-present(?:=true)?(?= |$)/.test(options) ? { script, silent: / (?:-s|--silent|--loglevel[= ]silent)(?= |$)/.test(options) } : null;
+}
+// They name the script they start: > name@1.0.0 test. A package may have no name or version.
+const startedScripts = output => new Set(output.split('\n').flatMap(raw => {
+  const words = raw.length > MAX_LINE ? [] : plainLine(raw).split(' ');
+  return words[0] === '>' ? words.slice(1, 3) : [];
+}));
+const shownBy = reply => ({ ...readOutput(reply), started: startedScripts(outputOf(reply)), empty: !outputOf(reply).trim() });
+// Whether a check that ended without an error leaves open that it ran at all: a script that may be
+// missing and did not show, or a test runner that found no test to run.
+// alone: nothing else in the command can have printed. Told to be silent, npm does not name the script,
+// and prints nothing at all about one that is missing. several: another test command may have run the tests that show.
+function foundNothing(part, kind, { idle, ran, started, empty }, { alone = false, several = false } = {}) {
+  const optional = optionalScript(part), tests = kind === 'test';
+  return tests && idle || Boolean(optional) && !(tests && ran && !several) && !started.has(optional.script) && !(alone && optional.silent && !empty);
 }
 
 // What test runners printed about their own runs, as [passed, failed] pairs with null for a
@@ -67,42 +106,69 @@ const MAX_RUNS = 8, MAX_OUTPUT = 200000, MAX_LINE = 300;
 const ITEMS = String.raw`(\d+ [a-z]+(?:, \d+ [a-z]+)*)`;
 const PYTEST = new RegExp(`^(?:=+ )?${ITEMS} in \\d[\\d.]*s\\b`);
 // A test file that did not load, a snapshot, a crash: no test that was counted failed, yet the run did.
-const RUN_FAILED = /^(?:(?:Test Suites:|Test Files|Snapshots:)\s.*\b[1-9]\d* failed\b|Errors\s+[1-9]\d* errors?$|error: (?:test failed|\d+ targets? failed)\b|(?:npm (?:ERR!|error) )?(?:Test failed\b|Lifecycle script `test\S*` failed))/;
+// The first four name a test that failed, in the words of node --test, TAP, Bun and Go. The heading "failing tests:"
+// of node --test says nothing: it also stands over tests marked todo, which fail no run.
+const RUN_FAILED = /^(?:✖ .+ \(\d[\d.]*m?s\)$|not ok \d+ (?!.*# (?:TODO|SKIP)\b)|\(fail\) .+ \[\d[\d.]*m?s\]$|--- FAIL: |(?:Test Suites:|Test Files|Snapshots:)\s.*\b[1-9]\d* failed\b|Errors\s+[1-9]\d* errors?$|error: (?:test failed|\d+ targets? failed)\b|(?:npm (?:ERR!|error) )?(?:Test failed\b|Lifecycle script `test\S*` failed))/;
 const TROUBLE = /^(?:FAIL(?:ED)?\b|--- FAIL|error:|npm (?:ERR!|error)\b|ELIFECYCLE)|threshold.* not met|does not meet|didn't exit successfully|exit(?:ed)?(?: with)? (?:code|status):? [1-9]|Segmentation fault|\btruncated\b.*\]/;
 const counted = (text, word) => Number(new RegExp(`\\b(\\d+) ${word}\\b`).exec(text)?.[1] ?? 0);
 const labelled = (text, word) => Number(new RegExp(`\\b${word}: (\\d+)`).exec(text)?.[1] ?? 0);
+// No test at all, in the words of Jest, Vitest, Pest and PHPUnit, of Go for one package, and of Mocha, unittest,
+// RSpec and Deno, whose numbers are not read otherwise. Then the same five when a test did run.
+const NO_TESTS = /^(?:INFO\s+)?No tests? (?:files? )?(?:found|executed)\b|\[no test(?:s to run| files)\]$|^(?:0 passing\b|Ran 0 tests in\b|0 examples, 0 failures\b|ok \| 0 passed\b)/;
+const TESTS_RAN = /^ok\s+(?!\|)\S+\s.*(?<!\[no tests to run\])$|^(?:[1-9]\d* passing\b|Ran [1-9]\d* tests? in\b|[1-9]\d* examples?, \d+ failures?\b|ok \| [1-9]\d* passed\b)/;
+// The same of other runners, so that one that found nothing does not speak for another that ran: Playwright, AVA, dotnet,
+// Maven, XCTest and Karma; then ExUnit, minitest and Jasmine; CTest; Cypress.
+const OTHERS_RAN = new RegExp([String.raw`(?:^|[^\d.])[1-9]\d* (?:(?:tests?|specs?|scenarios?|checks?) )?(?:passed|passing|pass|succeeded)\b`,
+  String.raw`\b(?:passed|tests run|total tests|executed):? +[1-9]\d*\b`, String.raw`(?:^|[^\d.])[1-9]\d* (?:tests?|specs?|runs?), \d+ (?:failures?|assertions)\b`,
+  String.raw`\btests passed, \d+ tests failed out of [1-9]`, String.raw`\ball specs passed\b`].join('|'), 'i');
 export const testCounts = reply => readOutput(reply).runs;
-// failed: it also printed that the run failed as a whole. doubt: something is wrong or missing in what is shown.
-function readOutput(reply) {
+function outputOf(reply) {
   const result = reply?.result;
   const output = typeof result === 'string' ? result : typeof result?.stdout === 'string' ? `${result.stdout}\n${result.stderr ?? ''}` : reply?.text;
-  if (typeof output !== 'string') return { runs: [], failed: false, doubt: false };
-  const runs = [];
-  let failed = false, doubt = output.length > MAX_OUTPUT, files = false;
+  return typeof output === 'string' ? output : '';
+}
+const plainLine = raw => raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
+// failed: it also printed that the run failed as a whole. doubt: something is wrong or missing in what is shown.
+// idle: it printed that no test ran, and nothing that is shown says one did. printers: for each result, also those that
+// are added up in runs, in whose words it is and its numbers.
+function readOutput(reply) {
+  const output = outputOf(reply), runs = [], printers = [];
+  const add = (printer, passed, broken) => { const run = [passed, broken]; runs.push(run); printers.push([printer, run]); };
+  const one = (printer, kind, number) => {
+    const last = runs.at(-1);
+    if (kind === 'pass') add(printer, number, null);
+    else if (kind === 'cancelled') { if (number && last) last[1] = (last[1] ?? 0) + number; }
+    else if (last && last[1] === null) last[1] = number;
+    else add(printer, null, number);
+  };
+  let failed = false, doubt = output.length > MAX_OUTPUT, files = false, none = false, ran = false;
   for (const raw of output.slice(-MAX_OUTPUT).split('\n')) {
+    // A failure in the middle of a line, or in one too long to read, is not taken for a result, yet speaks against a pass.
+    if (raw.slice(0, Math.max(0, raw.search(/[ℹ#] fail [1-9]/))).trim()) doubt = true;
     if (raw.length > MAX_LINE) continue;
-    const line = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    const line = plainLine(raw);
     let match;
+    if (NO_TESTS.test(line)) none = true;
+    if (TESTS_RAN.test(line) || OTHERS_RAN.test(line)) ran = true;
     if (RUN_FAILED.test(line)) failed = true;
     if (TROUBLE.test(line)) doubt = true;
     if (/^(?:Test Suites:|Test Files)\s/.test(line)) files = true;
-    // node --test and Bun print one number a line, the passed ones first.
-    if ((match = /^(?:[ℹ#] (pass|fail|cancelled) (\d+)|(\d+) (pass|fail))$/.exec(line))) {
-      const kind = match[1] ?? match[4], number = Number(match[2] ?? match[3]), last = runs.at(-1);
-      if (kind === 'pass') runs.push([number, null]);
-      else if (kind === 'cancelled') { if (number && last) last[1] = (last[1] ?? 0) + number; }
-      else if (last && last[1] === null) last[1] = number;
-      else runs.push([null, number]);
+    // node --test and Bun print one number a line, the passed ones first. An agent may have put its lines in one.
+    if (/^(?:\d+:)?\s*[ℹ#] (?:.* )?pass \d+\b.*[ℹ#] fail \d/.test(line)) for (const [, kind, number] of line.matchAll(/[ℹ#] (pass|fail|cancelled) (\d+)\b/g)) one('node', kind, Number(number));
+    else if ((match = /^(?:[ℹ#] (pass|fail|cancelled) (\d+)|(\d+) (pass|fail))$/.exec(line))) {
+      one(match[1] ? 'node' : 'bun', match[1] ?? match[4], Number(match[2] ?? match[3]));
     // Pest, Jest and Vitest; pytest; Cargo.
     } else if ((match = /^Tests:?\s+(\d+ (?:passed|failed|skipped|todo|risky|warnings?|incomplete|deprecated)\b.*)$/.exec(line) ?? PYTEST.exec(line) ??
         /^test result: (?:ok|FAILED)\. (\d+ passed; \d+ failed;)/.exec(line))) {
       // Jest and Vitest name the files that did not load on a line of their own.
       if (/ total$| \(\d+\)$/.test(line)) { if (!files) doubt = true; files = false; }
-      if (/\d (?:passed|failed|errors?)\b/.test(match[1])) runs.push([counted(match[1], 'passed'), counted(match[1], 'failed') + counted(match[1], 'errors?')]);
-    } else if ((match = /^OK \((\d+) tests?, \d+ assertions?\)/.exec(line))) runs.push([Number(match[1]), 0]);
+      if (/^\d+ (?:skipped|todo|deselected)(?:, \d+ (?:skipped|todo|deselected|warnings?))*(?: \(|$)/.test(match[1])) none = true;
+      else if (/\d (?:passed|failed|errors?)\b/.test(match[1])) add(line.startsWith('test result:') ? 'cargo' : !/^Tests/.test(line) ? 'pytest' : /\bassertions?\)/.test(line) ? 'pest' : 'jest',
+        counted(match[1], 'passed'), counted(match[1], 'failed') + counted(match[1], 'errors?'));
+    } else if ((match = /^OK \((\d+) tests?, \d+ assertions?\)/.exec(line))) add('phpunit', Number(match[1]), 0);
     else if ((match = /^Tests: (\d+), Assertions: \d+/.exec(line))) {
       const failed = labelled(line, 'Failures') + labelled(line, 'Errors');
-      runs.push([Math.max(0, Number(match[1]) - failed - labelled(line, 'Skipped') - labelled(line, 'Incomplete')), failed]);
+      add('phpunit', Math.max(0, Number(match[1]) - failed - labelled(line, 'Skipped') - labelled(line, 'Incomplete')), failed);
     }
   }
   // Of too many, the first are added up: a failure among them still counts.
@@ -110,7 +176,10 @@ function readOutput(reply) {
     const first = runs.splice(0, runs.length - MAX_RUNS + 1), sum = at => first.reduce((total, run) => total + (run[at] ?? 0), 0);
     runs.unshift([first.every(run => run[0] === null) ? null : sum(0), sum(1) || (first.some(run => run[1] === null) ? null : 0)]);
   }
-  return { runs, failed, doubt };
+  // What was cut off may have been a test that ran.
+  const whole = output.length <= MAX_OUTPUT && !reply?.result?.persistedOutputPath && !/\btruncated\b.*\]/.test(output);
+  const idle = whole && !ran && (runs.length ? runs.every(([passed, broken]) => passed === 0 && !broken) : none);
+  return { runs, printers, failed, doubt, idle, ran: ran || runs.some(([passed, broken]) => passed || broken) };
 }
 
 // The pairs in words, or '' when they are not such pairs, as in a damaged record.
@@ -145,15 +214,43 @@ function checkPart(part) {
 }
 
 const PARTS = /&&|\|\||[;|\n]/;
-function findCheck(command) {
-  if (typeof command !== 'string') return null;
-  for (const part of command.split(PARTS)) {
-    if (part.length > MAX_PART) continue;
-    const check = checkPart(part);
-    if (check) return check;
-  }
-  return null;
+// A shell that reads its commands from a heredoc.
+const FED = /(?:^|[\s/])(?:ba|z|da|k)?sh\b[^\n|;&]*<<|(?:^|[\s/])(?:ssh|docker|su)\s[^\n|;&]*<<|<<[^\n]*\|\s*(?:ssh\s|(?:(?:sudo|docker|podman|kubectl|env)\s[^\n|]*[\s/]|[\w./]*\/)?(?:ba|z|da|k)?sh(?=\s|$))/;
+// A loop or a function in such a text.
+const REPEATS = /(?:^|[\s;])(?:for|while|until)\s[^\n]*(?:;|\n)\s*do\s|(?:^|[\s;])(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))\s*\{/;
+// The commands of a longer one, each with the check it is, if any, and the files it shows (see shownFiles).
+function commandParts(command) {
+  if (typeof command !== 'string') return [];
+  const text = command.length > MAX_COMMAND || FED.test(command), again = text && REPEATS.test(command), written = new Set();
+  // After a cd, dir/x.log can be the x.log that was written there.
+  let went = false;
+  const own = file => written.has(file) || went && [...written].some(name => /^\0?\w/.test(name) && file.endsWith('/' + name.replace('\0', '')));
+  const parts = text ? command.split(PARTS).map(part => ({ text: part.trim(), words: null, repeated: again })) :
+    listedCommands(command).map(item => ({ ...item, text: joined(item.words) }));
+  return parts.map(part => {
+    const all = part.words ?? part.text.split(/\s+/), first = all.findIndex(word => !/^[A-Za-z_]\w*\+?=/.test(word)), words = first < 0 ? [] : all.slice(first);
+    const same = words[0] === 'cd' ? [...written].filter(file => /^\w/.test(file)) : [], files = shownFiles(words, part.piped, own);
+    if (words[0] === 'cd') {
+      went = true;
+      // The same name now stands for another file.
+      for (const file of same) { written.delete(file); written.add('\0' + file); }
+    }
+    for (const file of [...part.wrote ?? [], ...(words[0] === 'rm' || words[0] === 'tee' && !words.some(word => /^(?:-[a-z]*a|--append)/.test(word)) ? words.slice(1) : [])]) written.add(file);
+    return { ...part, own: words, files, check: part.text.length > MAX_PART || part.words && onlyDescribes(part.words) ? null : checkPart(part.text) };
+  });
 }
+// The files a command prints from that no command of the line wrote, or null when it only passes on what those printed.
+// '' stands for one whose name is not known.
+const READERS = new Set(['cat', 'tail', 'head', 'less', 'more', 'nl', 'sort', 'uniq', 'cut', 'grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk']);
+function shownFiles([name, ...args], piped, own) {
+  if (!READERS.has(name)) return null;
+  const files = args.filter((word, index) => !/^-/.test(word) && word !== '/dev/null' && !(/^\d+$/.test(word) && /^-/.test(args[index - 1] ?? '')));
+  // The first word of these is what they look for or do.
+  if (/^(?:[ef]?grep|rg|sed|awk)$/.test(name) && !args.some(word => /^(?:-[A-Za-z]*[ef]|--(?:regexp|expression|file)(?:=.*)?)$/.test(word))) files.shift();
+  const foreign = files.length ? files.filter(file => !own(file)) : piped ? [] : [''];
+  return foreign.length ? foreign : null;
+}
+const findCheck = command => commandParts(command).find(part => part.check)?.check ?? null;
 
 export async function verificationCheck(command, scope) {
   const found = commandCheck(command);
@@ -166,16 +263,18 @@ export async function verificationCheck(command, scope) {
   return { ...check, key: words ? await digest(JSON.stringify([scope, identity])) : null };
 }
 
-export function verificationResult(check, reply) {
+// command: as it was called, to tell a check that found nothing to run from one that passed.
+export function verificationResult(check, reply, command = '') {
   const result = reply?.result;
   if (result?.interrupted) return { outcome: 'unknown', reason: 'interrupted' };
   if (result?.timedOutAfterMs) return { outcome: 'unknown', reason: 'timedOut' };
   if (result?.backgroundTaskId) return { outcome: 'unknown', reason: 'background' };
   if (!check.key) return { outcome: 'unknown', reason: 'compound' };
   if (!result) return { outcome: 'unknown', reason: 'unreported' };
+  const nothing = () => check.kind !== undefined && foundNothing(joined(literalCommandWords(command.trim()) ?? []), check.kind, shownBy(reply), { alone: true });
   if (Number.isInteger(result.exitCode)) {
     if (result.exitCode !== 0) return { outcome: 'failed', exitCode: result.exitCode };
-    return reply.isError ? { outcome: 'unknown', reason: 'toolError' } : { outcome: 'passed', exitCode: 0 };
+    return reply.isError ? { outcome: 'unknown', reason: 'toolError' } : nothing() ? { outcome: 'unknown', reason: 'notRun' } : { outcome: 'passed', exitCode: 0 };
   }
   if (reply.isError) {
     const message = typeof result === 'string' ? result : reply.text;
@@ -183,34 +282,140 @@ export function verificationResult(check, reply) {
     return code ? { outcome: 'failed', exitCode: Number(code[1]) } : { outcome: 'unknown', reason: 'toolError' };
   }
   return result.interrupted === false && typeof result.stdout === 'string' && typeof result.stderr === 'string'
-    ? { outcome: 'passed' } : { outcome: 'unknown', reason: 'unreported' };
+    ? nothing() ? { outcome: 'unknown', reason: 'notRun' } : { outcome: 'passed' } : { outcome: 'unknown', reason: 'unreported' };
 }
 
 // What the history shows of the checks in a longer command, whose exit code belongs to all of it: a line joined by
-// && that succeeded ran each of its parts, and otherwise the numbers the test runner printed tell. runs: those numbers.
+// && that succeeded ran each of its parts, a check that came last has the exit code of the line, and otherwise what
+// the checks printed tells. runs: the numbers of the test runners.
 export function combinedResults(check, command, reply) {
-  const parts = command.split(PARTS).map(text => ({ text: text.trim(), check: text.length <= MAX_PART ? checkPart(text) : null }));
-  const found = parts.filter(part => part.check), tests = found.filter(part => part.check.kind === 'test');
+  const parts = commandParts(command), found = parts.filter(part => part.check), tests = found.filter(part => part.check.kind === 'test');
   const others = new Map(found.filter(part => part.check.kind !== 'test').map(part => [part.check.label, part.check]));
   // Which of several test commands printed a number cannot be told, so they are one entry.
   const all = [...(tests.length ? [{ kind: 'test', label: [...new Set(tests.map(part => part.check.label))].slice(0, 4).join(', ') }] : []), ...others.values()].slice(0, 6);
-  const whole = verificationResult({ key: true }, reply).outcome, chained = whole === 'passed' ? chainedChecks(command) : [];
-  return (all.length ? all : [check]).map(({ kind, label }) => ({ kind, label, key: null, ...(chained.includes(kind) ? { outcome: 'passed', reason: 'chained' } :
-    kind === 'test' ? printedResult(command, reply, whole, tests.length === 1 && !parts.some(part => !part.check && !QUIET.test(part.text) && RUNNER.test(part.text))) :
-      { outcome: 'unknown', reason: 'compound' }) }));
+  const { outcome: whole, exitCode } = verificationResult({ key: true }, reply), chained = whole === 'passed' ? chainedParts(command, reply) : [];
+  const last = chained.length || typeof command !== 'string' || command.length > MAX_COMMAND ? null : lastChain(command);
+  const ended = last && whole === 'passed' ? chainedParts(command, reply, () => last) : [];
+  const belongs = (kind, label) => part => part.kind === kind && (kind === 'test' || part.label === label);
+  // What stands in quotes, such as a title or a script for node -p, names no program.
+  const named = part => part.words ? part.words.filter(word => !/[\s(){}"'|]/.test(word)).join(' ') : part.text;
+  const ranAlone = !parts.some(part => !part.check && !QUIET.test(part.text) && RUNNER.test(named(part)));
+  // foreign: a file from before is shown, which may hold the numbers of an earlier run.
+  const foreign = parts.some(part => !part.check && part.files?.some(file => LOGGED.test(file) && !SOURCE.test(file))), alone = ranAlone && !foreign;
+  // The shell gave up before the end of the line, so its exit code is not that of the last command.
+  const gaveUp = whole === 'failed' && typeof command === 'string' && (/(?:^|[\s;])set\s+-\w*e|\$\{\w+:?\?/.test(command) || /^(?:\(eval\)|zsh|bash)\S*: (?!command )\S+ not found$/m.test(outputOf(reply).slice(0, 2000)));
+  // The tests come first. Those that passed did not end on what a tool they started found wrong.
+  let passed = false;
+  return (all.length ? all : [check]).map(({ kind, label }) => {
+    const own = found.filter(part => belongs(kind, label)(part.check)), repeated = own.some(part => part.repeated), others = parts.filter(part => !own.includes(part));
+    const told = () => {
+      for (const [list, reason] of [[chained, 'chained'], [ended, 'last']]) {
+        // Of the parts one entry stands for: every one of them ran, or none did.
+        const run = list.filter(belongs(kind, label));
+        if (!run.length || run.length < own.length) continue;
+        if (kind === 'test') {
+          const { runs, printers, failed } = readOutput(reply);
+          // Something else in the line may have run tests too, and these failed: whose they are cannot be told.
+          if (reason === 'last' && !ranAlone && (failed || runs.some(([, broken]) => broken))) return { outcome: 'unknown', reason: 'doubted', ...(runs.length && { runs }) };
+          // One of them ran no test, though another did.
+          if (run.length > 1 && run.some(part => part.ran) && run.every(part => printerOf(part.label)) && printers.some(([printer, [passed, broken]]) => printer !== 'cargo' && passed === 0 && !broken)) continue;
+        }
+        if (run.every(part => part.ran)) return { outcome: 'passed', reason };
+        if (!run.some(part => part.ran)) return { outcome: 'unknown', reason: 'notRun' };
+      }
+      // One of those it stands for came last and failed.
+      const lastFailed = whole === 'failed' && !gaveUp && last?.length > 0 && last.every(words => !onlyDescribes(words) && belongs(kind, label)(checkPart(joined(words)) ?? {}));
+      const printed = kind === 'test' ? printedResult(command, reply, whole, { alone, foreign, labels: own.map(part => part.check.label), repeated }) : saidResult(label, kind, reply, repeated ? Infinity : own.length, others, passed);
+      // The line failed, and not by another check that came last: that may have been a test which printed no number.
+      if (kind === 'test' && whole === 'failed' && !lastFailed && printed.outcome === 'unknown' && printed.runs && !((checkPart(joined(last?.at(-1) ?? [])) ?? { kind }).kind !== kind)) return { ...printed, reason: 'doubted' };
+      return lastFailed && printed.outcome !== 'failed' ? { outcome: 'failed', reason: printed.runs ? 'printed' : 'last', exitCode, ...(printed.runs && { runs: printed.runs }) } : printed;
+    };
+    const result = told();
+    if (kind === 'test') passed = result.outcome === 'passed';
+    return { kind, label, key: null, ...result };
+  });
+}
+// The words in which a tool other than a test runner says how it ended, by the end of its label. One without the
+// first says nothing when all is well.
+const SAID = [
+  ['lint', /plugin validate$/, /^✔ Validation passed\b/, /^[✘✖] Validation failed\b/],
+  ['lint', /eslint$/, null, /^✖ \d+ problems? \([1-9]\d* errors?\b/],
+  ['lint', /ruff$/, /^All checks passed!$/, /^Found [1-9]\d* errors?\b(?!.*\b0 remaining\b)/],
+  ['lint', /phpstan$/, /^\[OK\] No errors$/, /^\[ERROR\] Found [1-9]\d* errors?\b/],
+  ['lint', /clippy$/, null, /^error: could not compile\b/],
+  ['typecheck', /tsc$/, null, /(?:^|: )error TS\d+:|^Found [1-9]\d* errors?\b/],
+  ['build', /cargo build$/, null, /^error: could not compile\b/],
+  ['build', /make build$/, null, /^make: \*\*\* /],
+];
+const PASSED = 2, FAILED = 3;
+// The label without the container it ran in.
+const bare = label => label.replace(/^(?:Docker · |sail (?!test$))/, '');
+// A script such as npm run lint may start any of the tools of its kind, and a build often checks first.
+const STARTS = { lint: ['lint', 'typecheck'], typecheck: ['typecheck'], build: ['build', 'lint', 'typecheck'], test: ['lint', 'typecheck', 'build'] };
+const isScript = label => PACKAGE_TASK.test(bare(label)) || /^(?:make|composer) /.test(bare(label));
+// Commands that print nothing of what a check says, whatever they are given, and those of git that start no hook either.
+const SILENT = new Set(['cd', 'pushd', 'popd', 'pwd', 'true', 'false', ':', 'ls', 'wc', 'rm', 'mkdir', 'rmdir', 'cp', 'mv', 'ln', 'touch', 'chmod', 'export', 'set', 'unset', 'local', 'declare', 'read', 'sleep',
+  'date', 'exit', 'return', 'break', 'continue', 'test', '[', '[[', 'tr', 'tee', 'kill', 'wait', 'which', 'type']);
+const SILENT_GIT = /^git (?:-C \S+ )?(?:status|add|rev-parse|branch|remote|fetch|ls-files|diff (?:\S+ )*--(?:stat|shortstat|name-only|name-status|quiet)\b)/;
+// Files that hold a program, not what one printed.
+const SOURCE = /\.(?:[cm]?[jt]sx?|vue|py|rb|php|go|rs|java|kt|swift|cs|[ch](?:pp)?|s?css|html|sh)$/;
+// Words that only claude plugin validate uses: another command shows them from a file that holds what it printed.
+const VALIDATED = /^[✔✘✖] Validation (?:passed|failed)\b/;
+// Whether this other command may have printed the line, which says how a check ended.
+// reread: a command of the line shows a file that the line wrote.
+function maySay({ check, own, files, wrote }, line, at, reread) {
+  // What goes to a file is not in the output.
+  if (!reread && own.length && own[0] !== 'tee' && wrote?.some(file => !/^(?:\d+|-|\/dev\/.*)$/.test(file))) return false;
+  if (VALIDATED.test(line) && (check ? check.kind !== 'lint' : !['echo', 'printf'].includes(own[0]))) return files?.some(file => LOGGED.test(file)) ?? false;
+  if (!check) {
+    if (!own[0] || SILENT.has(own[0]) || own[0] === 'sed' && own.some(word => /^(?:-[nErsuz]*i|--in-place)/.test(word))) return false;
+    if (READERS.has(own[0])) return files?.some(file => !SOURCE.test(file)) ?? false;
+    if (/^(?:source|\.) \S*(?:activate|nvm\.sh)$/.test(own.join(' '))) return false;
+    return own[0] === 'echo' || own[0] === 'printf' ? own.slice(1).join(' ').includes(line) : !SILENT_GIT.test(own.join(' '));
+  }
+  if (/^make: /.test(line)) return /^make /.test(bare(check.label));
+  if (/^error: could not compile\b/.test(line) && /^cargo /.test(bare(check.label))) return true;
+  return SAID.some(tool => (isScript(check.label) ? STARTS[check.kind].includes(tool[0]) : tool[1].test(check.label)) && tool[at]?.test(line));
+}
+// count: how many commands have this label. others: the other commands. What one of them may have printed says nothing.
+// passed: the tests among them did.
+function saidResult(label, kind, reply, count, others, passed) {
+  const script = isScript(label), tools = SAID.filter(([of, name]) => of === kind && (script || name.test(label)));
+  const lines = tools.length ? outputOf(reply).slice(-MAX_OUTPUT).split('\n').filter(line => line.length <= MAX_LINE).map(plainLine) : [];
+  const reread = others.some(part => READERS.has(part.own[0]) && !part.piped && part.files === null);
+  const said = at => tools.map(tool => tool[at] ? lines.filter(line => tool[at].test(line)) : []), own = at => said(at).map(found => found.filter(line => !others.some(part => !(passed && at === FAILED && part.check?.kind === 'test') && maySay(part, line, at, reread))));
+  if (own(FAILED).some(found => found.length)) return { outcome: 'failed', reason: 'said' };
+  return !script && !said(FAILED).some(found => found.length) && own(PASSED).some(found => found.length >= count) ? { outcome: 'passed', reason: 'said' } : { outcome: 'unknown', reason: 'compound' };
 }
 // Another program that may run tests as well, and those that only pass on what others print.
 const RUNNER = /(?:^|[\s/:._-])(?:tests?|specs?|e2e|jest|vitest|mocha|ava|jasmine|karma|cypress|playwright|tox|nox|rspec|ctest|coverage|verify)(?=$|[\s:._-])/;
-const QUIET = /^(?:cd|echo|printf|export|set|sleep|true|ls|wc|tail|head|e?grep|rg|sed|awk|tee|cat|sort|uniq|cut|tr|rm|mkdir|cp|mv|git)(?:\s|$)/;
-// alone: nothing else in the command may have printed these numbers.
-function printedResult(command, reply, whole, alone) {
-  const { runs, failed, doubt } = readOutput(reply), sum = at => runs.reduce((total, run) => total + (run[at] ?? 0), 0);
-  if (!runs.length) return failed ? { outcome: 'failed', reason: 'summary' } : { outcome: 'unknown', reason: 'compound' };
+const QUIET = /^(?:cd|echo|printf|export|set|sleep|true|ls|wc|tail|head|e?grep|rg|sed|awk|tee|cat|sort|uniq|cut|tr|rm|mkdir|cp|mv|git|gh|jq|curl)(?:\s|$)/;
+// The runners that print one result each, by the end of their label, in whose words it is. Cargo prints one for every part of a
+// project, Go none that is read. Any other, such as npm test, may print any number of any kind.
+const PRINTERS = [[/node --test$/, 'node'], [/(?:claude plugin|^bun) test$/, 'bun'], [/pytest$/, 'pytest'], [/phpunit$/, 'phpunit'], [/(?:pest|artisan test|sail test)$/, 'pest'], [/cargo test$/, 'cargo'], [/go test$/, 'go']];
+const printerOf = label => PRINTERS.find(([name]) => name.test(label))?.[1];
+// A file by whose name it may hold what an earlier run printed.
+const LOGGED = /\.(?:log|out|txt|tap)\b|(?:^|[/._-])(?:output|results?)(?=$|[/._-])/i;
+// Whether each of several test commands is certain to have printed a result of its own, of at least one test.
+function eachPrinted(labels, results) {
+  const wanted = labels.map(printerOf), printers = results.map(([printer]) => printer), times = (list, printer) => list.filter(item => item === printer).length;
+  const some = printer => results[printer === 'cargo' ? 'some' : 'every'](([name, [passed]]) => name === printer ? passed > 0 : printer !== 'cargo');
+  return !wanted.includes(undefined) && printers.every(printer => wanted.includes(printer)) && wanted.every(some) &&
+    wanted.every(printer => printer === 'cargo' ? times(wanted, printer) === 1 && printers.includes(printer) : times(printers, printer) === times(wanted, printer));
+}
+// alone: no other program in the command may have printed these numbers. foreign: a file from before may hold them. labels: those of the test commands it holds;
+// repeated: one of them in a loop.
+function printedResult(command, reply, whole, { alone, foreign, labels, repeated }) {
+  const count = labels.length, { runs, printers, failed, doubt } = readOutput(reply), sum = at => runs.reduce((total, run) => total + (run[at] ?? 0), 0);
+  if (!runs.length) return failed ? foreign ? { outcome: 'unknown', reason: 'doubted' } : { outcome: 'failed', reason: 'summary' } : { outcome: 'unknown', reason: 'compound' };
   // The exit code is that of the tests when they came last and did run.
-  const last = whole === 'failed' && alone && checkPart(joined(andChain(command)?.at(-1) ?? []))?.kind === 'test';
+  const last = whole === 'failed' && alone && count === 1 && checkPart(joined(andChain(command)?.at(-1) ?? []))?.kind === 'test';
+  if (foreign && !last && (sum(1) || failed)) return { outcome: 'unknown', reason: 'doubted', runs };
   if (sum(1) || failed || last) return { outcome: 'failed', reason: 'printed', runs };
-  // A number that was not shown may be a failure nobody sees.
-  return { outcome: whole === 'passed' && alone && !doubt && sum(0) && runs.every(run => run[1] !== null) ? 'passed' : 'unknown', reason: 'printed', runs };
+  // A number that was not shown may be a failure nobody sees, and a run that printed none may have stopped before
+  // it could. One command may print several, as for the packages of a project.
+  const every = alone && !repeated && (count === 1 || eachPrinted(labels, printers)) && sum(0) > 0 && runs.every(run => run[1] !== null);
+  return { outcome: whole === 'passed' && every && !doubt ? 'passed' : 'unknown', reason: doubt ? 'doubted' : 'printed', runs };
 }
 
 export const verificationOutcome = (check, reply) => verificationResult(check, reply).outcome;
@@ -236,7 +441,8 @@ export function verificationHistory(events) {
       lastKnownAt: earlier?.outcome !== 'unknown' ? earlier?.at : earlier.lastKnownAt,
       resolvedAt: outcome === 'passed' && earlier && earlier.outcome !== 'passed' ? at : null });
   }
-  return [...checks.values()].sort((left, right) => right.at - left.at);
+  // What tells nothing stands below what has a result.
+  return [...checks.values()].sort((left, right) => Number(left.untold) - Number(right.untold) || right.at - left.at);
 }
 
 function mergedIntervals(intervals) {

@@ -1,6 +1,6 @@
 import { canonical, digest } from './ledger.js';
 import { emit, readProject, readProjectShared, withProjectEvents, withRecord } from './events.js';
-import { CHECK_LEASE_MS, PENDING_DAYS, reduceReviews } from './judge.js';
+import { CHECK_LEASE_MS, checksTaken, PENDING_DAYS, reduceReviews } from './judge.js';
 import { judging } from './control-state.js';
 import { loadProjectSettings } from './project-rules.js';
 import { redact } from './privacy.js';
@@ -67,10 +67,12 @@ export function canClassifyReview(events, review) {
 // While a finding of it is being checked the review waits: a dismissed one needs no rule.
 function retryDue(events, review, now = Date.now()) {
   if (!canClassifyReview(events, review)) return false;
-  if (review.findings.some(finding => finding.state === 'open') && events.some(event => event.kind === 'judge.check' &&
+  if (review.findings.some(finding => finding.state === 'open') && checksTaken(events).some(event =>
     event.data.reviewId === review.id && now - event.occurredAt < CHECK_LEASE_MS)) return false;
   const key = reviewKey(review), last = events.findLastIndex(event => event.kind === 'rule.batch' && event.data.key === key);
-  const tries = events.slice(last + 1).filter(event => event.kind === 'rule.batch.started' && event.data.key === key);
+  // One that ended before the model was asked, as the judge was switched off, is no try.
+  const unasked = new Set(events.filter(event => event.kind === 'rule.batch.failed' && event.data.unasked).map(event => event.data.startId));
+  const tries = events.slice(last + 1).filter(event => event.kind === 'rule.batch.started' && event.data.key === key && !unasked.has(event.id));
   if (!tries.length) return now - review.at < PENDING_DAYS * 24 * HOUR_MS;
   return tries.length < RETRY_AFTER_MS.length && now - tries.at(-1).occurredAt >= RETRY_AFTER_MS[tries.length];
 }
@@ -81,7 +83,7 @@ export async function classifyWaiting($, ctx) {
   let count = 0;
   try {
     if (ctx.authError || !judging(await loadProjectSettings($, ctx))) return 0;
-    const { events } = await readProjectShared($, ctx), records = events.filter(event => event.kind.startsWith('rule.batch') || event.kind === 'judge.check');
+    const { events } = await readProjectShared($, ctx), records = events.filter(event => event.kind.startsWith('rule.batch') || event.kind.startsWith('judge.check'));
     const waiting = reduceReviews(events, ctx.projectId).filter(review => retryDue(records, review)).reverse().slice(0, SWEEP);
     for (const review of waiting) if (await classifyReview($, ctx, review.id, true)) count += 1;
   } catch { /* A later turn or session tries again. */ }
@@ -127,6 +129,15 @@ function parseItems(answer, findings, catalogs, recent, role, declined, compared
   return selected;
 }
 
+// Thrown when the judge was switched off before the model was asked: the claim is given back.
+const SWITCHED_OFF = new Error('The judge is switched off.');
+// The choices that hold right before the model is asked, whatever was waited for since the call began.
+async function askingSettings($, ctx) {
+  const settings = await loadProjectSettings($, ctx);
+  if (!judging(settings)) throw SWITCHED_OFF;
+  return settings;
+}
+
 // Claim the turn under the project lock, then release the lock before inference.
 // again: a try nobody asked for (classifyWaiting), refused once another session made it.
 export async function classifyReview($, ctx, reviewId, again = false) {
@@ -148,12 +159,13 @@ export async function classifyReview($, ctx, reviewId, again = false) {
   });
   if (!work) return null;
   let batch;
-  try { batch = await finishClassification($, ctx, work, settings); }
+  try { batch = await finishClassification($, ctx, work); }
   catch (error) {
     // This failure says nothing about the rules that were already classified.
     await saveReadyRules($, ctx).catch(() => 0);
-    try { await withRecord($, ctx, work.startId, () => emit($, work.origin, work.review.agentId, 'rule.batch.failed', work.startId, { key: work.key, startId: work.startId })); }
+    try { await withRecord($, ctx, work.startId, () => emit($, work.origin, work.review.agentId, 'rule.batch.failed', work.startId, { key: work.key, startId: work.startId, ...(error === SWITCHED_OFF && { unasked: true }) })); }
     catch { /* The failed claim can be retried after its lease expires. */ }
+    if (error === SWITCHED_OFF) return null;
     throw error;
   }
   if (batch) {
@@ -166,7 +178,7 @@ export async function classifyReview($, ctx, reviewId, again = false) {
   return null;
 }
 
-async function finishClassification($, ctx, work, settings) {
+async function finishClassification($, ctx, work) {
   const { review, key, findings, events } = work;
   const saved = await ruleCatalogs($, ctx), catalogs = await activeRuleCatalogs($, ctx, saved);
   const history = classifyState(events, ctx.projectId), declined = declinedRules(history, saved, catalogs), shown = declined.slice(0, DECLINED_SHOWN);
@@ -197,6 +209,7 @@ async function finishClassification($, ctx, work, settings) {
       role: active?.role ?? prior.role, severity: finding.severity, ...(active ? { revision: active.revision } : {}) });
   }
   if (unseen.length) {
+    const settings = await askingSettings($, ctx);
     const reply = await $.model.complete({ model: settings.judgeModel, system: SYSTEM + SAME, maxTokens: CLASSIFICATION_TOKENS, timeoutMs: 40000,
       prompt: JSON.stringify({ scope: review.role, known, findings: unseen.map(finding => ({
         index: finding.index, severity: finding.severity, dimension: finding.dimension,
@@ -539,12 +552,15 @@ const questionOf = rule => digest(canonical([rule.id, comparable(rule.item.text)
 // an answer about its rule since: each answer settles a pair, so this comes to an end.
 async function openQuestions($, ctx, passed, read) {
   const { settings, events, unproven = [] } = await automaticRules($, ctx, read) ?? {};
-  if (!unproven.length || !judging(settings)) return { settings, waiting: [] };
+  if (!unproven.length || !judging(settings)) return { waiting: [] };
   const tried = new Map(), held = new Set(), claims = [], waiting = [], answered = new Map();
   const closed = new Set(events.filter(event => event.kind === 'rule.compared').map(event => event.data.claim));
+  // Closed before the model was asked: no try.
+  const unasked = new Set(events.filter(event => event.kind === 'rule.compared' && event.data.unasked).map(event => event.data.claim));
   for (const [at, event] of events.entries()) {
     if (event.kind === 'rule.compared') for (const { id } of event.data.items) answered.set(id, at);
     const claim = event.kind === 'rule.compare.started', open = claim && !closed.has(event.id) && Date.now() - event.occurredAt < CLAIM_MS;
+    if (unasked.has(event.id)) continue;
     if (claim && event.data.asked) {
       claims.push({ at, open, rules: new Set(event.data.asked.rules.map(sideKey)), declined: new Set(event.data.asked.declined.map(sideKey)) });
       continue;
@@ -572,7 +588,7 @@ async function openQuestions($, ctx, passed, read) {
     }).filter(other => !other.open).sort((left, right) => left.tries - right.tries);
     if (missing.length && missing[0].tries < COMPARE_TRIES) waiting.push({ ...rule, missing, question, side, tries: missing[0].tries });
   }
-  return { settings, waiting: waiting.sort((left, right) => left.tries - right.tries) };
+  return { waiting: waiting.sort((left, right) => left.tries - right.tries) };
 }
 async function compareDeclined($, ctx) {
   if (comparing.has(ctx.projectId)) { comparing.set(ctx.projectId, true); return; }
@@ -586,7 +602,7 @@ async function compareDeclined($, ctx) {
       // Mostly there is nothing to ask: seen without holding up the project's ledger.
       if (!(await openQuestions($, ctx, passed)).waiting.length) continue;
       const work = await withProjectEvents($, ctx, async (events, invalid) => {
-        const { settings, waiting } = await openQuestions($, ctx, passed, { events, invalid });
+        const { waiting } = await openQuestions($, ctx, passed, { events, invalid });
         if (!waiting.length) return null;
         // One call compares with the declined rules the first one misses, and takes along the rules that
         // miss all of these too: a pair that has its answer, or waits for one, is not put to the model.
@@ -597,18 +613,19 @@ async function compareDeclined($, ctx) {
         }).slice(0, 12);
         const asked = { rules: rules.map(rule => rule.side), declined: declined.map(rule => rule.side) };
         const claim = await emit($, ctx, null, 'rule.compare.started', crypto.randomUUID(), { questions: rules.map(rule => rule.question), asked });
-        return { settings, rules, declined, ids, claim, asked, askedAt: Date.now() };
+        return { rules, declined, ids, claim, asked, askedAt: Date.now() };
       });
       if (!work) continue;
-      const { settings, rules, declined, ids, claim, asked, askedAt } = work;
+      const { rules, declined, ids, claim, asked, askedAt } = work;
       comparing.set(ctx.projectId, true);
       const brief = ({ id, text, claim }) => ({ key: id, text, claim: redact(claim ?? '').slice(0, 220) });
       // A reply that is missing or unusable answers nothing, and the waiting rules get their turn.
-      let rows = [];
+      let rows = [], off = false;
       try {
+        const settings = await askingSettings($, ctx);
         rows = rowsOf(await $.model.complete({ model: settings.judgeModel, system: COMPARE, maxTokens: CLASSIFICATION_TOKENS, timeoutMs: 40000,
           prompt: JSON.stringify({ candidates: rules.map(rule => brief({ ...rule, text: rule.item.text })), declined: declined.map(brief) }) }));
-      } catch { /* As above. */ }
+      } catch (error) { off = error === SWITCHED_OFF; }
       const items = rules.flatMap(rule => {
         const row = rows.find(entry => entry?.key === rule.id);
         return row && (row.same === null || ids.includes(row.same)) ? [{ id: rule.id, same: row.same }] : [];
@@ -616,7 +633,8 @@ async function compareDeclined($, ctx) {
       const unanswered = rules.filter(rule => !items.some(item => item.id === rule.id));
       for (const rule of unanswered) passed.add(rule.id);
       await withRecord($, ctx, claim, () => emit($, ctx, null, 'rule.compared', crypto.randomUUID(),
-        { claim, askedAt, asked, items, declined: ids, ...(unanswered.length ? { unanswered: unanswered.map(rule => rule.question) } : {}) }));
+        { claim, askedAt, asked, items, declined: ids, ...(off && { unasked: true }), ...(unanswered.length ? { unanswered: unanswered.map(rule => rule.question) } : {}) }));
+      if (off) break;
       if (items.length) await autoApproveRules($, ctx);
     }
   } finally { comparing.delete(ctx.projectId); }

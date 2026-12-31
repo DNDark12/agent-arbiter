@@ -315,7 +315,7 @@ function lex(command, arrays = true) {
   }
   if (quote) unknown = true;
   flush();
-  return { tokens, unknown, hidden };
+  return { tokens, unknown, hidden, open: Boolean(quote) };
 }
 
 export function literalCommandWords(command) {
@@ -327,6 +327,9 @@ export function literalCommandWords(command) {
 // The commands of a line joined only by &&, each as its words, or null. When such a line
 // succeeds every command in it ran and succeeded. One that can end or change the shell
 // itself, such as exit, proves nothing about those after it.
+// What only prepares the shell for the commands after it: a virtual environment, and options.
+const prepares = words => ['source', '.'].includes(words[0]?.value) && words.length === 2 && /(?:^|\/)(?:activate|nvm\.sh)$/.test(words[1].value) ||
+  words[0]?.value === 'set' && words.length > 1 && words.slice(1).every(word => /^(?:-[eux]*o?|pipefail)$/.test(word.value)) || words[0]?.value === 'command' && words[1]?.value === '-v';
 const SHELL_CONTROL = new Set(['exit', 'exec', 'return', 'eval', 'source', '.', 'trap', 'alias', 'set', 'shopt', 'enable', 'kill', 'command', 'builtin', 'hash']);
 export function andChain(command) {
   const { tokens, unknown } = lex(command.trim());
@@ -341,9 +344,90 @@ export function andChain(command) {
   const certain = segments.every(({ words, end }, index) => {
     const first = words.find(word => !leads(word));
     return end === (index === segments.length - 1 ? '\n' : '&&') &&
-      (first ? !KEYWORDS.has(first.value) && !SHELL_CONTROL.has(basename(first.value)) : words.length > 0);
+      (first ? !KEYWORDS.has(first.value) && (!SHELL_CONTROL.has(basename(first.value)) || prepares(words)) : words.length > 0);
   });
   return certain ? segments.map(({ words }) => words.map(word => word.value)) : null;
+}
+
+// The commands of a longer line in order, each as its words. What stands in quotes or in the text of a
+// heredoc is none of them, except a script another shell is given: that one's commands stand in its place, and
+// those of $( … ) before the command they are part of. repeated: it stands in a loop or in a function, so how often it
+// runs is not known. piped: it reads what the one before it prints. wrote: the files its output goes to, without what was
+// in them; one without words is the end of a group. A call of a function is not listed, as the commands in it are.
+export function listedCommands(command, level = 0) {
+  let loops = 0, before = null;
+  const segments = split(lex(command).tokens), defined = new Set();
+  const found = segments.flatMap(({ segment, words, end }, index) => {
+    const piped = before === '|' || before === '|&', wrote = segment.filter((item, at) => item.type === 'word' && /^(?:1?>\|?|&>|>&)$/.test(segment[at - 1]?.type === 'redirect' ? segment[at - 1].value : '')).map(item => item.value);
+    before = end;
+    if (words[0]?.value === 'function' && words[1]) { defined.add(words[1].value); words = words.slice(2); }
+    else if (words.length === 1 && end === '(' && segments[index + 1]?.end === ')' && !segments[index + 1].segment.length) { defined.add(words[0].value); return []; }
+    const first = words.findIndex(word => !KEYWORDS.has(word.value));
+    const keywords = words.slice(0, first < 0 ? words.length : first).map(word => word.value);
+    loops = Math.max(0, loops + keywords.filter(word => LOOPS.has(word)).length - keywords.filter(word => word === 'done').length);
+    const repeated = loops > 0, within = text => level < MAX_DEPTH ? listedCommands(text, level + 1).map(item => ({ ...item, repeated: repeated || item.repeated })) : [];
+    const inside = segment.flatMap(token => token.refs ?? []).flatMap(ref => ref.runs ?? []).flatMap(within);
+    // The words of a loop or a case are no command.
+    if (first < 0 || ['for', 'select', 'case'].includes(keywords.at(-1))) return [...inside, ...(wrote.length ? [{ words: [], repeated, piped, wrote }] : [])];
+    const own = words.slice(first).map(withoutRuns), script = level >= MAX_DEPTH ? null : handedScript(own);
+    if (script === null) return [...inside, { words: own.map(word => word.value), repeated, piped, wrote }];
+    const many = own.some(word => ['find', 'xargs', 'parallel'].includes(basename(word.value)));
+    return [...inside, ...within(script).map(item => ({ ...item, repeated: item.repeated || many })), ...(wrote.length ? [{ words: [], repeated, piped, wrote }] : [])];
+  });
+  if (!defined.size) return found;
+  const calls = found.filter(({ words }) => defined.has(words[0])), once = [...defined].every(name => {
+    const own = calls.filter(({ words }) => words[0] === name);
+    return own.length === 1 && !own[0].repeated;
+  });
+  return found.filter(item => !calls.includes(item)).map(item => once ? item : { ...item, repeated: true });
+}
+// A word without the text of what $( … ) in it runs.
+function withoutRuns(word) {
+  if (!word.refs?.some(ref => ref.runs?.length)) return word;
+  let value = '', at = 0;
+  for (const { start, end, runs } of word.refs) if (runs?.length) { value += word.value.slice(at, start) + '$()'; at = end; }
+  return { ...word, value: value + word.value.slice(at) };
+}
+// The script a command hands to another shell, here, in a container or on another host. null: it hands on none.
+function handedScript(words) {
+  const { words: own, script } = unwrap(words, null), [first, ...args] = own, text = list => list.map(word => word.value).join(' ');
+  if (script) return text([script, ...(first ? [first] : []), ...args]);
+  if (!first) return null;
+  const name = basename(first.value);
+  if (SHELLS.has(name)) return args[shellCode(name, args).code]?.value ?? null;
+  if (name === 'eval') return text(args);
+  if (name === 'ssh') return text(args.slice(skipOptions(args, skipOptions(args, 0, SSH_VALUE) + 1, SSH_VALUE))) || null;
+  if (['echo', 'printf', 'grep', 'rg', 'man'].includes(name)) return null;
+  // su, vagrant ssh and gcloud compute ssh take the script as an option.
+  if (['su', 'runuser', 'fish', 'vagrant', 'lando', 'gcloud'].includes(name)) {
+    const at = args.findIndex(word => /^(?:-c|--command(?:=.*)?)$/s.test(word.value));
+    if (at >= 0) return args[at].value.startsWith('--command=') ? args[at].value.slice(10) : args[at + 1]?.value ?? null;
+  }
+  const several = own.findIndex(word => basename(word.value) === 'concurrently');
+  if (several >= 0) return own.slice(several + 1).map(word => word.value).filter(value => !value.startsWith('-')).join('\n');
+  // docker exec, xargs, find -exec and others that start what follows them.
+  const shell = args.findIndex(word => SHELLS.has(basename(word.value)));
+  return shell < 0 ? null : handedScript(args.slice(shell));
+}
+const LOOPS = new Set(['for', 'while', 'until', 'select']);
+// The last commands of a longer line, joined by && alone: the exit code of the whole line is theirs.
+// null when the line may have ended before them, or when that code is of something else.
+export function lastChain(command) {
+  const { tokens, open } = lex(command.trim());
+  if (open || tokens.some(({ type, value }) => type === 'separator' && '();;'.includes(value) && value !== ';')) return null;
+  let joined = false;
+  const segments = split(tokens.filter(({ type, value }) => {
+    if (joined && type === 'separator' && value === '\n') return false;
+    joined = type === 'separator' && value === '&&';
+    return true;
+  })).filter(({ words }) => words.length);
+  if (!segments.length || segments.some(({ words }) => {
+    const first = words.find(word => !leads(word));
+    return first && (KEYWORDS.has(first.value) || SHELL_CONTROL.has(basename(first.value)) && !prepares(words));
+  })) return null;
+  let from = segments.length - 1;
+  while (from > 0 && segments[from - 1].end === '&&') from--;
+  return ['|', '||'].includes(segments[from - 1]?.end) || !['\n', ';'].includes(segments.at(-1).end) ? null : segments.slice(from).map(({ words }) => words.map(word => word.value));
 }
 
 const assignment = word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word.value);
@@ -456,6 +540,14 @@ const GIT_STILL = new Set(['add', 'commit', 'status', 'diff', 'log', 'show', 'fe
 
 // Those that change which branch is checked out, but not where a branch that is named is pushed to.
 const GIT_BRANCHES = new Set(['checkout', 'switch', 'branch', 'rebase', 'cherry-pick', 'revert', 'am', 'apply', 'clean', 'restore']);
+
+// Whether a command may put a folder on the disk that was not there when the gate looked, or lets one that runs in
+// the background get that far. What mkdir makes under a plain name is known (budget.made).
+const mayMakeFolders = words => {
+  const first = words.find(word => !KEYWORDS.has(word.value) && !assignment(word)), name = first && basename(first.value);
+  return words.some(word => word.opaque || word.refs?.some(ref => ref.runs?.length)) ||
+    Boolean(first) && !(first.literal && (STILL.has(name) && name !== 'sleep' || ENTERS.has(name) || name === 'mkdir' && words.every(word => word.literal)));
+};
 
 // Prefix commands that run the rest of their line as another command.
 const PREFIXES = ['env', 'sudo', 'doas', 'command', 'exec', 'nohup', 'time', 'nice', 'timeout', 'stdbuf',
@@ -1457,11 +1549,11 @@ const KEYWORDS = new Set([...OPENERS, ...CLOSERS, 'then', 'else', 'elif', 'do', 
 // A write may carry open: the name is known only as the wildcard in its target. rest: what
 // follows an unread folder. remote: it happens in a container or on another host.
 // folders: where its cd commands go. A cd is certain to succeed only when the caller
-// names that folder in present, having seen that it exists.
+// names that folder in present, having seen that it exists, or in absent.
 // code: the command without its comments and the text of its heredocs.
 // loads: the files that give variables names and values, as in export $(cat .env); null for one that is not known,
 // or that the command may write itself. wary: they may name any variable.
-export function analyzeBash(command, cwd = '/', home = null, present = new Set(), wary = false) {
+export function analyzeBash(command, cwd = '/', home = null, present = new Set(), wary = false, absent = new Set()) {
   let code = '', from = 0;
   const parsed = typeof command === 'string' ? lex(command) : null;
   if (parsed) {
@@ -1471,9 +1563,33 @@ export function analyzeBash(command, cwd = '/', home = null, present = new Set()
     }
     code = (code + command.slice(from)).trim();
   }
-  const loads = [], result = analyze(command, cwd, 0, typeof home === 'string' && isAbsolute(home) ? home : null, null, present, { parsed: parsed && trapsWithBody(command) === command ? parsed : null, loads, wary });
+  const loads = [], ownHome = typeof home === 'string' && isAbsolute(home) ? home : null, whole = parsed && trapsWithBody(command) === command ? parsed : null;
+  const readBy = shell => analyze(command, cwd, 0, ownHome, null, present, { parsed: whole, loads, wary, shell });
+  // zsh and the other shells differ about what an & leaves behind, and which one reads this is not known.
+  const shell = { zsh: false, differs: false, absent }, result = readBy(shell);
+  if (shell.differs) eitherWay(result, readBy({ zsh: true, differs: false, absent }));
   const writes = loads.length ? result.actions.filter(item => item.action === 'file.write') : [];
   return { code, ...result, loads: loads.map(path => path !== null && rewrites(writes, path) ? null : path) };
+}
+
+// Adds what the command does in another shell, in the order it runs. either: it happens in one of the two only.
+function eitherWay(result, other) {
+  const textOf = ({ either: _, ...item }) => JSON.stringify(item);
+  for (const key of ['actions', 'optional']) {
+    const own = result[key], texts = own.map(textOf), others = other[key].map(textOf);
+    const here = new Set(texts), sure = new Set(others.filter((_, index) => !other[key][index].either)), merged = [];
+    let at = 0;
+    const upTo = end => { for (; at < end; at++) merged.push(sure.has(texts[at]) ? own[at] : { ...own[at], either: true }); };
+    for (const [index, item] of other[key].entries()) {
+      if (here.has(others[index])) upTo(texts.indexOf(others[index], at) + 1);
+      else merged.push({ ...item, either: true });
+    }
+    upTo(own.length);
+    result[key] = merged;
+  }
+  result.commands = [...new Set([...result.commands, ...other.commands])];
+  result.folders.push(...other.folders);
+  result.unknown ||= other.unknown;
 }
 
 // What a command reads: its text where the command line shows it, and whether a download
@@ -1482,13 +1598,14 @@ const NOTHING = { text: null, fetched: false };
 // nearby: when cwd is not certain, every folder it can be; null when that is not known.
 // lent: for a substitution, what the shell around it knows. reads: what this script finds on
 // its standard input. budget: how many scripts inside scripts, how much of their text, and how many commands
-// inside commands are still followed.
-function analyze(command, cwd, depth, home, nearby, present, { lent = null, reads = NOTHING, budget = null, parsed = null, loads = [], wary = false } = {}) {
+// inside commands are still followed. zsh: whether that is what reads it; null where nothing says so, and
+// shell then tells which one to take, and learns whether it makes a difference.
+function analyze(command, cwd, depth, home, nearby, present, { lent = null, reads = NOTHING, budget = null, parsed = null, loads = [], wary = false, zsh = null, shell = { zsh: false, differs: false } } = {}) {
   if (typeof command !== 'string') return { actions: [], unknown: true, optional: [], commands: [], folders: [] };
   // How much text a pipe is followed with.
   const enough = command.length + 5000;
   // stirred: a command read so far may have put something anywhere, or taken it. made: folders made.
-  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary };
+  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary, shell };
   const sofar = () => ({ ...(budget.stirred && { stirred: true }), ...(budget.made.length && { made: [...budget.made] }) });
   parsed ??= lex(command = trapsWithBody(command));
   const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], folders: [], prints: NOTHING };
@@ -1502,7 +1619,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // sure the variables that have been given one by this point, and places the folders
   // the shell can be in while directory is not certain.
   const segments = split(withArrays(parsed.tokens)), values = new Map(), outer = [];
-  let sure = new Set(), places = directory ? null : nearby, passed = [], at = 0, arrived = false;
+  // mixed holds the variables that have one of their values here, and not each in turn as in a loop over a list.
+  let sure = new Set(), mixed = new Set(lent?.mixed), places = directory ? null : nearby, passed = [], at = 0, arrived = false;
   const functions = /\bfunction\s|\)\s*\{/.test(command), repeats = functions || /\b(?:for|while|until|select)\b/.test(command);
   // Whether the command names a variable other than to read it. Quotes can split the name, as in TMP"DIR", so
   // the words are looked at as well as the text.
@@ -1648,6 +1766,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     })));
     return found.length > MAX_COMMANDS ? [{ target: '*' }] : found;
   };
+  const isMixed = word => Boolean(word.refs?.some(({ name, cut }) => mixed.has(cut ? cut.of : name) || name === 'PWD' && folders()?.length > 1));
+  // Whether a word that locate finds several places for stands for only one of them.
+  const oneOf = (word, base) => word ? isMixed(word) || (!base || base === directory) && folders()?.length > 1 && fill(word).some(({ value }) => !isAbsolute(value)) : false;
   const landing = ({ value, first: unread, last: end, wild }, folder) => {
     // Wildcards name what is there, inside the folder before them. An unread value at the
     // very start could be any path.
@@ -1671,7 +1792,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   };
   const add = (action, word, path = false, base = directory) => {
     // found: what find hands on. The gate searches for it, so its name is not listed as spread.
-    if (action === 'file.write') { result.actions.push(...locate(word, base).map(({ spread, ...place }) => ({ action, ...place, ...(word?.found ? { found: true } : spread && { spread }) }))); return; }
+    // either: it lands in one of several places.
+    if (action === 'file.write') { result.actions.push(...locate(word, base).map(({ spread, ...place }, _, all) => ({ action, ...place, ...(all.length > 1 && oneOf(word, base) && { either: true }), ...(word?.found ? { found: true } : spread && { spread }) }))); return; }
     if (path && base && base === directory && base !== REMOTE && folderMoves()) base = null;
     // What find hands to a recursive rm can be any folder below: no single place names it.
     const destination = word?.found ? '*' : target(word, path, base);
@@ -1835,13 +1957,13 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     if (!text.trim()) return null;
     if (level >= MAX_DEPTH || --budget.left < 0 || (budget.text -= text.length) < 0) { result.unknown = true; return null; }
     const lost = base !== REMOTE && base === directory && !folders();
-    const inner = analyze(text, lost ? null : base, level + 1, otherHome ? null : home, base === null || base === directory ? folders() : null, present, { ...more, budget });
+    const inner = analyze(text, lost ? null : base, level + 1, otherHome ? null : home, base === null || base === directory ? folders() : null, present, { zsh, ...more, budget });
     merge(inner);
     return inner;
   };
   // What a script of this same shell starts with. changed: what the command around it sets by itself.
   const lend = (text, changed) => {
-    const found = { vars: new Map(), values: new Map(), ownPwd };
+    const found = { vars: new Map(), values: new Map(), mixed, ownPwd };
     for (const [, name] of text.matchAll(/\$\{?([A-Za-z_]\w*)/g)) {
       if (['PWD', 'HOME'].includes(name) || changed.has(name) || found.values.has(name)) continue;
       const value = known(name), all = possible({ name });
@@ -1904,9 +2026,10 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     if (symbolic && base !== REMOTE) extra.links = [...new Set(sources.flatMap(word => fill(word).map(({ value, first, wild }) => first >= 0 || wild ? null : value)))];
     const finish = () => { for (const item of result.actions.slice(written)) Object.assign(item, extra); };
     if (!moves && !hard || base === REMOTE) return finish();
-    const places = sources.flatMap(word => locate(word, base).map(source => ({ ...source, entered: enters(word) }))), from = places.filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
+    const places = sources.flatMap(word => locate(word, base).map((source, _, all) => ({ ...source, entered: enters(word), either: all.length > 1 && oneOf(word, base) }))), from = places.filter(source => source.target !== '*').map(source => source.pathHint ?? source.target);
     if (places.some(source => source.target === '*')) extra.taken = true;
     if (from.length) extra.from = from;
+    if (places.some(source => source.either)) extra.either = true;
     // By source, the patterns with a wildcard in a folder part.
     for (const source of places) if (source.spread) ((extra.spreadFrom ??= {})[source.pathHint ?? source.target] ??= []).push(...source.spread);
     const entered = places.filter(source => source.entered && source.target !== '*').map(source => source.pathHint ?? source.target);
@@ -2257,6 +2380,10 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     if (name === 'cd' || name === 'pushd' && args.length && !args[0].value.startsWith('+')) {
       if (!top) return;
       const to = moveTo(args, folders());
+      // zsh is still in the folder of a chain that went to the background. What is not there was meant from the one before: this cd fails,
+      // unless something that ran before it may have put it there.
+      missed = kept && !budget.acted && !repeats && Boolean(to?.length) && to.every(folder => budget.shell.absent?.has(folder) && !inNewItem(folder) && !budget.made.some(path => (folder + '/').startsWith(resolve('/', path) + '/')));
+      if (missed) return;
       if (directory === REMOTE) { remoteScratch = args[0]?.literal === true && TEMPORARY.test(resolve('/', args[0].value)) && isAbsolute(args[0].value); return; }
       if (args.length === 1 && args[0].literal && !args[0].value.startsWith('-') && (directory || isAbsolute(args[0].value))) {
         const next = resolve(directory || '/', args[0].value);
@@ -2739,7 +2866,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
           for (const [index, word] of args.slice(code + 1).entries()) {
             if (!word.refs && !word.opaque && (word.literal || word.found)) lent.values.set(String(index), [word.value]);
           }
-        follow(text, childDirectory, level, unwrapped.elevated || ownHome, script ? { reads: reading, lent } : { lent });
+        follow(text, childDirectory, level, unwrapped.elevated || ownHome, { zsh: name === 'zsh', lent, ...(script && { reads: reading }) });
       }
       return;
     }
@@ -2750,7 +2877,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       // Without a command, the shell at the other end reads its script from here.
       const text = remote.length ? remote.map(word => scriptOf(word)).join(' ') : args.length ? reading.text : null;
       if (!remote.length && args.length && (text === null || reading.partial) && reading.fetched) add('exec.remote');
-      if (text !== null) follow(text, REMOTE, level, true, remote.length ? { reads: reading } : {});
+      if (text !== null) follow(text, REMOTE, level, true, { zsh: null, ...(remote.length && { reads: reading }) });
       return;
     }
     // What kubectl exec runs behind the -- runs in a pod.
@@ -3133,10 +3260,12 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   };
   // Follow variables and the working directory only where their value is certain:
   // not from a loop or condition, a subshell, or a chain that may have stopped.
-  let before = ';', chained = [], hoped = [], moved = false, steady = true, escape = null;
+  // acts: a part of the chain, still to end or go to the background, may make folders; budget.acted: one that ran did.
+  // kept: a chain sent to the background has moved this shell. missed: the cd just read fails. skipped: so this part of its chain does not run.
+  let before = ';', chained = [], hoped = [], moved = false, steady = true, escape = null, kept = false, missed = false, skipped = false, acts = false;
   const scopes = [];
-  const snapshot = () => ({ directory, places, vars: new Map(vars), sure: new Set(sure), values: new Map(values), moved, passed: passed && [...passed], chained: [...chained], hoped: [...hoped] });
-  const restore = state => { ({ directory, places, vars, sure, moved, passed, chained, hoped } = state); values.clear(); for (const [name, found] of state.values) values.set(name, found); };
+  const snapshot = () => ({ directory, places, remoteScratch, vars: new Map(vars), sure: new Set(sure), mixed: new Set(mixed), values: new Map(values), moved, passed: passed && [...passed], chained: [...chained], hoped: [...hoped] });
+  const restore = state => { ({ directory, places, remoteScratch, vars, sure, mixed, moved, passed, chained, hoped } = state); values.clear(); for (const [name, found] of state.values) values.set(name, found); };
   // The chain may have stopped before its cd: the shell is in any folder it passed.
   const doubt = () => {
     if (directory === REMOTE) return;
@@ -3167,13 +3296,17 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       }
       if (word?.literal && !word.value) blank.add(name); else blank.delete(name);
       const earlier = values.get(name), replaces = runs && steady && !compound && !functions;
+      // Looked at before the old value goes: the new one may be made of it.
+      const unsure = (items ?? [word]).some(item => item && isMixed(item));
+      if (replaces) mixed.delete(name);
+      if (unsure || !replaces && !items && earlier && found?.some(value => !earlier.includes(value))) mixed.add(name);
       values.set(name, replaces || earlier === undefined ? found : earlier && found && [...new Set([...earlier, ...found])]);
       if (!found) sure.delete(name);
       // The body of a loop runs only with its variable set, whatever came before the loop.
       else if (runs) { if (!steady && !items && !sure.has(name)) hoped.push(name); sure.add(name); }
     }
     if (words.some(word => ENTERS.has(word.value)) && (conditional || after === '|' || after === '&')) doubt();
-    else if (ENTERS.has(words[0]?.value) && !(steady && arrived)) moved = true;
+    else if (ENTERS.has(words[0]?.value) && !(steady && arrived) && !missed) moved = true;
     const set = ['export', 'readonly', 'declare', 'typeset'].includes(words[0]?.value) ? words.slice(1) : words;
     if (conditional || after === '|' || after === '&' || !set.length || !set.every(assignment)) return;
     for (const word of set) {
@@ -3188,12 +3321,13 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // it sends only the chain it ends there to the background: start is where that one began,
   // kept only while an & still follows, as copying it each time takes long.
   const background = segments.findLastIndex(({ end }) => end === '&'), begin = () => at <= background ? snapshot() : null;
-  let start = begin();
+  // ran: where the last && or || of the chain stood. zsh has run all before it in this very shell.
+  let start = begin(), ran = null;
   const scope = words => {
     for (const word of words) {
       if (!KEYWORDS.has(word.value) || word.literal === false) break;
-      if (OPENERS.has(word.value)) { nesting++; scopes.push({ sure: new Set(sure), kind: word.value, start }); start = begin(); }
-      else if (CLOSERS.has(word.value) && nesting > 0) { nesting--; const closed = scopes.pop(); sure = closed.sure; start = closed.start; }
+      if (OPENERS.has(word.value)) { nesting++; scopes.push({ sure: new Set(sure), kind: word.value, start, ran }); start = begin(); ran = null; }
+      else if (CLOSERS.has(word.value) && nesting > 0) { nesting--; const closed = scopes.pop(); sure = closed.sure; ({ start, ran } = closed); }
       else if (['else', 'elif'].includes(word.value) && scopes.length) sure = new Set(scopes.at(-1).sure);
     }
   };
@@ -3222,7 +3356,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       looks -= 1 + trap.text.length / 1000;
       const set = [...names].filter(name => values.has(name));
       if (names.size && !set.length) continue;
-      const lent = { vars: new Map(), values: new Map(), ownPwd }, empty = new Set();
+      // As it is now: a later part of the command can give the name one value again.
+      const lent = { vars: new Map(), values: new Map(), mixed: new Set(mixed), ownPwd }, empty = new Set();
       for (const name of names) {
         const found = values.get(name);
         if (found) { lent.values.set(name, found); if (found.length === 1 && PLAIN_VALUE.test(found[0])) lent.vars.set(name, found[0]); }
@@ -3233,7 +3368,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       const text = !empty.size ? trap.text : trap.text
         .replace(/(?<!\S)("?)\$(?:(\w+)|\{(\w+)\})\1(?=[\s;&|)]|$)/g, (all, _quote, bare, braced) => empty.has(bare ?? braced) ? NEW_ITEM : all)
         .replace(/\$(?:(\w+)|\{(\w+)\})(?!"?\/)/g, (all, bare, braced) => empty.has(bare ?? braced) ? '' : all);
-      const key = JSON.stringify([directory, places, text, [...lent.values]]);
+      const key = JSON.stringify([directory, places, text, [...lent.values], [...names].filter(name => mixed.has(name))]);
       if (!seen.has(key)) seen.set(key, { text, lent, directory, places });
     }
   };
@@ -3257,12 +3392,16 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     }
     flow = end === '|' ? part : NOTHING;
   };
-  for (const { segment, words, end, changed } of segments) {
+  for (let { segment, words, end, changed } of segments) {
     // A pipe goes on after a line break.
     if (before === '|' && end === '\n' && !segment.length) { at++; continue; }
+    skipped = (before === '&&' && missed || ['&&', '|'].includes(before) && skipped) && end !== '(' && !words.some(word => KEYWORDS.has(word.value) && word.literal);
+    if (skipped) segment = words = [];
+    else missed = false;
     scope(words);
     arrived = false;
     carry(words, end, changed, segment);
+    missed &&= skipped || ENTERS.has(words[0]?.value);
     // The way out after || is taken only when what came before it failed. A return outside
     // a function, or an exit in a pipe or the background, leaves the shell running.
     const leaves = !shadowed && certainRedirects(segment) && words[0]?.value === 'exit' && (words.length === 1 || words.length === 2 && /^\d+$/.test(words[1].value)) && [';', '\n', ')'].includes(end);
@@ -3276,34 +3415,53 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     // steady: nothing in the chain so far can have failed, so the next part surely runs.
     steady = steady && (words.length === 0 || ENTERS.has(words[0].value) && arrived || segment.length === words.length && words.every(word => assignment(word) && !word.opaque));
     if (end === ';;' && scopes.length) sure = new Set(scopes.at(-1).sure);
-    if (end === '(') outer.push({ ...snapshot(), depth: scopes.length, start });
+    if (end === '(') outer.push({ ...snapshot(), depth: scopes.length, start, ran });
     // The ) after a case pattern closes no subshell.
     const pattern = scopes.at(-1)?.kind === 'case' && scopes.length > (outer.at(-1)?.depth ?? 0);
-    if (end === ')' && outer.length && !pattern) { const opened = outer.pop(); restore(opened); start = opened.start; steady = false; }
-    else if (end === ')' || end === '(') start = begin();
+    if (end === ')' && outer.length && !pattern) { const opened = outer.pop(); restore(opened); ({ start, ran } = opened); steady = false; }
+    else if (end === ')' || end === '(') { start = begin(); ran = null; }
     if (end === '||') {
       if (segments[at + 1]?.words[0]?.value === 'exit') escape = snapshot();
       for (const name of chained) vars.delete(name);
       for (const name of hoped) sure.delete(name);
       if (!passed || passed.length) doubt();
     }
-    // A chain sent to the background changes nothing in this shell.
-    if (end === '&') restore(start);
+    acts ||= mayMakeFolders(words);
+    if (end === '&') acts = false;
+    else if (acts && !['|', '(', ')'].includes(end)) { budget.acted = true; acts = false; }
+    // Where another && or || of the same chain follows at once, that one counts.
+    const next = segments[at + 1];
+    if (['&&', '||'].includes(end) && !(['&&', '||'].includes(next?.end) && !KEYWORDS.has(next.words[0]?.value))) ran = begin();
+    // A chain sent to the background changes nothing in this shell. zsh sends only its last part there.
+    if (end === '&') {
+      if (ran && zsh === null) budget.shell.differs = true;
+      const stays = ran && (zsh ?? budget.shell.zsh);
+      restore(stays ? ran : start);
+      if (stays) kept = true;
+    }
     if ([';', '\n', '&'].includes(end)) {
       for (const name of chained.splice(0)) vars.delete(name);
       for (const name of hoped.splice(0)) sure.delete(name);
       if (moved) doubt();
       moved = false; steady = true; passed = [];
     }
-    if (!['&&', '||', '|', '(', ')'].includes(end)) start = begin();
+    if (!['&&', '||', '|', '(', ')'].includes(end)) { start = begin(); ran = null; }
     // A subshell does not run the traps of the shell around it.
     if (traps.length && !outer.length) watch(changed);
     before = end; at++;
   }
   const last = { directory, places };
-  for (const { seen, level, ownHome } of traps) for (const { text, lent, ...then } of seen.values()) {
-    ({ directory, places } = then);
-    follow(text, directory, level, ownHome, { lent, reads: NOTHING });
+  for (const { seen, level, ownHome } of traps) {
+    const runs = [];
+    for (const { text, lent, ...then } of seen.values()) {
+      const from = result.actions.length;
+      ({ directory, places } = then);
+      follow(text, directory, level, ownHome, { lent, reads: NOTHING });
+      runs.push(result.actions.slice(from));
+    }
+    // It runs at one of these moments: what it does at every one of them is certain, the rest is not.
+    const named = runs.map(run => new Set(run.map(({ action, target }) => action + ' ' + target)));
+    for (const item of runs.flat()) if (!named.every(names => names.has(item.action + ' ' + item.target))) item.either = true;
   }
   ({ directory, places } = last);
   for (const run of atEnd) run();

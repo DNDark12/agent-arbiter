@@ -1,4 +1,8 @@
 // Runtime-neutral ESM: Claude function hooks provide the filesystem and process API.
+
+// Whether $.fs refused a path because nothing is there. The engine's errors have no code: the reason ends the message.
+export const isMissing = error => / failed: (?:ENOENT|ENOTDIR)$/.test(error?.message ?? '');
+
 export function canonical(value) {
   return encodeJSON(value, new Set());
 }

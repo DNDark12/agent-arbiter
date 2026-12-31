@@ -78,6 +78,11 @@ const judged = new Set();
 const REVIEW_LEASE_MS = 90000;
 // How long a session that took a finding to check has it to itself (auto-review.js).
 export const CHECK_LEASE_MS = 90000;
+// The takes of findings and examples to check (auto-review.js), without those given back unasked.
+export function checksTaken(events) {
+  const released = new Set(events.filter(event => event.kind === 'judge.check.released').map(event => event.data.take));
+  return events.filter(event => event.kind === 'judge.check' && !released.has(event.id));
+}
 
 const runKey = (ctx, agentId) => agentId === null ? `${ctx.sessionId}:` : `${ctx.sessionId}:${agentId}`;
 const clip = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
@@ -647,7 +652,7 @@ export async function takeEvidence($, ctx, turn) {
     // A main turn's brief is removed above, so it is judged once without being remembered here.
     if (!main && judged.has(trial)) return null;
     const settings = await loadProjectSettings($, ctx);
-    if (settings.mode === 'off' || !settings.judge) return null;
+    if (!judging(settings)) return null;
     const citizen = main ? mainCitizen(turn.usage?.model) : brief.citizen;
     const role = effectiveRole(citizen.name, brief.prompt, settings.roles), accuses = !main && PLAINTIFF_ROLES.has(role);
     const [files, older, reported] = await Promise.all([evidenceFiles($, ctx, key, list, writes),
@@ -709,8 +714,11 @@ export async function judgeRun($, ctx, turn, evidence = takeEvidence($, ctx, tur
       const files = [...taken.files, ...older.filter(file => written.has(file.path) && !taken.files.some(item => item.path === file.path))].slice(0, MAX_FILES);
       // The checks the court recorded, kept with the review so a later check of a finding can see them.
       const checks = own.flatMap(entry => entry.checks ?? []).slice(-MAX_CHECKS).map(check => ({ ...check }));
-      const model = settings.judgeModel ?? JUDGE_MODEL;
       const prompt = buildPrompt({ role, brief: briefText(brief), answer: mask(taken.answer), activityLines, earlierLines, files, violations });
+      // This may have waited for other reviews and for the ledger: the choices that hold now decide.
+      const latest = await loadProjectSettings($, ctx);
+      if (!judging(latest)) return null;
+      const model = latest.judgeModel ?? JUDGE_MODEL;
       const reply = await $.model.complete({ model, system: SYSTEM, maxTokens: 1200, timeoutMs: 60000, prompt });
       const usage = { input_tokens: reply?.usage?.input_tokens ?? 0, output_tokens: reply?.usage?.output_tokens ?? 0 };
       // One the engine refused to send throws, and one that got no answer from the network has no status.
@@ -746,9 +754,9 @@ export const settlesReviews = settings => judging(settings) && autoReviews(setti
 // was shown, so any change since refuses it, with one exception: a person's answer replaces
 // one that Arbiter wrote meanwhile. Arbiter's own answer also needs the latest take of the
 // item (auto-review.js), as one that ran out may have been passed on to another session, and
-// settling still switched on.
+// settling still switched on. A take that was given back unasked passed nothing on.
 async function mayAnswer($, ctx, events, reviewId, finding, latest, seen, source) {
-  if (source?.origin === 'auto' && (events.findLast(event => event.kind === 'judge.check' &&
+  if (source?.origin === 'auto' && (checksTaken(events).findLast(event =>
     event.data.reviewId === reviewId && event.data.finding === finding)?.id !== source.id ||
     !settlesReviews(await loadProjectSettings($, ctx)))) return false;
   return latest.state === seen.state && latest.decisionId === seen.decisionId || latest.automatic && source?.auto !== true;

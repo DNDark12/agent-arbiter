@@ -104,12 +104,16 @@ export function historyCheckRows(h, checks, agents, surface) {
   const names = new Map(agents.map(agent => [agent.agentId, agent.task || agent.name]));
   return checks.map(check => {
     const agent = check.agentId ? [names.get(check.agentId), check.agentId.slice(0, 8)].filter(Boolean).join(' · ') : t('pane.agentKind.main');
-    const status = check.resolvedAt !== null ? 'resolved' : check.outcome;
+    // Every number that was printed says no test failed, though that all of them ran is not certain.
+    const clean = check.outcome === 'unknown' && check.reason !== 'doubted' && check.runs?.every(run => run[1] === 0);
+    const status = check.resolvedAt !== null ? 'resolved' : clean ? 'clean' : check.outcome;
     const total = at => check.runs.reduce((sum, run) => sum + (run[at] ?? 0), 0), hidden = check.runs?.some(run => run[1] === null);
     const printed = () => check.outcome === 'failed' && !total(1) ? 'progress.checkPrintedBroken' : hidden ? 'progress.checkPrintedPart' :
       check.runs.every(run => run[0] === null) ? 'progress.checkPrintedFailed' : check.outcome === 'unknown' ? 'progress.checkPrintedUnsure' : 'progress.checkPrinted';
+    // One that a later version recorded has no words here.
+    const why = name => { const key = 'progress.checkReason.' + name, text = t(key); return text === key ? t('progress.checkReason.legacy') : text; };
     const reason = check.runs ? t(printed(), { passed: total(0), failed: total(1) }) :
-      ['chained', 'summary'].includes(check.reason) ? t('progress.checkReason.' + check.reason) : check.outcome === 'unknown' ? t('progress.checkReason.' + (check.reason ?? 'legacy')) : '';
+      ['chained', 'last', 'said', 'summary'].includes(check.reason) ? why(check.reason) : check.outcome === 'unknown' ? why(check.reason ?? 'legacy') : '';
     const prior = check.outcome === 'unknown' ? check.lastKnownOutcome : check.resolvedAt !== null ? check.previousOutcome : null;
     const priorAt = check.outcome === 'unknown' ? check.lastKnownAt : check.previousAt;
     return markedRow(h, 'check:' + check.id, stateMark(h, surface, CHECK_STATES[status] ?? 'unknown', { key: check.id }), [

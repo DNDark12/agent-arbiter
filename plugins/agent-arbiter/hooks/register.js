@@ -508,7 +508,7 @@ export const register = (on, options = {}) => {
       result = await next(e); returnedAt = Date.now();
       // Its place in line is taken as the answer comes: Claude's own list took the calls in that order.
       if (ctx?.preferences.checklist && !actor && NATIVE_TASKS.has(e.tool)) {
-        listed = recordChecklist($, ctx, key, state => nativeOperation(e, result, state)).catch(() => { /* Leave the original native task operation intact. */ });
+        listed = recordChecklist($, ctx, key, (state, live) => nativeOperation(e, result, state, live)).catch(() => { /* Leave the original native task operation intact. */ });
       }
       if(result && !result.deny && !result.isError)handback?.();
     }
@@ -521,7 +521,7 @@ export const register = (on, options = {}) => {
       await wrote?.(Boolean(result) && !result.deny && !result.isError);
       if (settle) await settle();
       if (check && result && result.deny === undefined) {
-        const read = verificationResult(check, result);
+        const read = verificationResult(check, result, e.command);
         outcome = read.outcome;
         try {
           const previous = outcome === 'failed' && check.key && ctx.preferences.progressSounds ?
@@ -554,7 +554,7 @@ export const register = (on, options = {}) => {
         { description: e.description, programs: data.names, startedAt: e.run_in_background === true ? returnedAt : calledAt });
     }
     // A line joined by && that succeeded ran its checks to the end, though it is no single command.
-    const chained=judgedCheck && !check?.key && !result.deny && verificationResult({key:true},result).outcome==='passed'?chainedChecks(e.command):[];
+    const chained=judgedCheck && !check?.key && !result.deny && verificationResult({key:true},result).outcome==='passed'?chainedChecks(e.command,result):[];
     // Otherwise the numbers its test runner printed say more than that a check was there.
     const runs=judgedCheck && !check?.key && !chained.length && !result.deny?testCounts(result):[];
     if(ctx)noteActivity(ctx,actor,{tool:e.tool,target:data.file?.path ?? data.command,status:result.deny?'denied':result.isError?'error':'completed',...(wrote?{writeNoted:true}:{}),

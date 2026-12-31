@@ -103,6 +103,33 @@ test('the folder offer appears only for a plain outside write to a narrow enough
  assert.equal((await loadProjectSettings(w.$,ctx)).trustedFolders,undefined,'nothing is trusted without the answer');
 });
 
+test('a folder is not offered where the command may write to another place instead',async t=>{
+ const {w,ctx,project}=await fresh(t),bash=command=>enforceTool(w.$,ctx,{tool:'Bash',command},{},'req');
+ const offered=()=>w.asked.at(-1).options.some(option=>option.startsWith(text('ask.folder',{folder:'|'}).split('|')[0]));
+ await w.mkdir('/private/tmp/r5/gate');await w.mkdir(project+'/src');
+ // bash would write beside the project, zsh in the temporary folder.
+ for(const command of ['cd /private/tmp/r5/gate && (a > ../notes/x.log) & (b > ../notes/plugin.log) & wait','cd src || true; echo x > ../notes/a','cd src || true; mv ../../notes/a b',`cd src || true; mv ../../notes/a ${project}/b`,'S='+FAKE+'/work/one; c && S='+FAKE+'/work/two; echo x > $S/a']){
+  const before=w.asked.length;await bash(command);
+  assert.equal(w.asked.length,before+1,command);assert.equal(offered(),false,command);
+ }
+ // A loop writes to each place of its list, whatever the name stood for in an earlier loop.
+ for(const command of ['for f in a b c; do echo x > ../notes/$f; done','for f in a b c; do cp x ../notes/$f.bak; done','for f in a b; do mv ../notes/$f src/; done','for f in x y; do echo $f; done; for f in a b; do echo x > ../notes/$f; done',
+  'D=../notes; for f in a b; do echo x > $D/$f; done','for f in a b; do g=$f.txt; echo x > ../notes/$g; done','for f in a b; do bash -c "echo x > ../notes/$f"; done']){await bash(command);assert.equal(offered(),true,command);}
+ // One of two values, and what is made of it, is still one place or the other.
+ for(const command of ['S=src; c && S=../notes; echo x > $S/a','S=src; c && S=../notes; for f in a b; do echo x > $S/$f; done','S=src; c && S=../notes; T=$S/in; echo x > $T/a','S=src; c && S=../notes; for f in $S/a $S/b; do echo x > $f; done','S=src; c && S=../notes; cp a $S/','S=src; c && S=../notes; bash -c "echo x > $S/a"']){await bash(command);assert.equal(offered(),false,command);}
+ // Also when it is made of itself, and in a trap, which finds each value the name had on the way.
+ for(const command of ['S=src; c && S=../notes; S=$S/in; echo x > $S/a','S=src; c && S=../notes; S="${S}/in"; S=$S/b; echo x > $S/a','S=src; c && S=../notes; export S=$S/in; echo x > $S/a','S=src; c && S=../notes; S+=/in; echo x > $S/a',
+  "trap 'echo x > $S/a' EXIT; S=src; c && S=../notes; ls","trap 'echo x > $S/a' EXIT; S=src; c && S=../notes; ls; S=src","trap 'echo x > $S/a' EXIT; S=src; c && S=../notes; S=$S/in; ls; S=src",
+  // Given one value after the other, it is only one of them when the trap runs.
+  "S=../notes; trap 'echo x > $S/a' EXIT; S=src; ls"]){
+  const before=w.asked.length;await bash(command);assert.ok(w.asked.length===before || !offered(),command);
+ }
+ await bash("S=../notes; trap 'echo x > $S/a' EXIT; ls; ls");assert.equal(offered(),true,'the same place at every moment');
+ // A new value that rests on nothing before it is one place again.
+ for(const command of ['S=src; c && S=../notes; S=../notes; echo x > $S/a','S=../notes; S=$S/in; echo x > $S/a']){await bash(command);assert.equal(offered(),true,command);}
+ for(const command of ['cd src && echo x > ../../notes/a','cd src && mv ../../notes/a b',`cd src && true & echo x > ${FAKE}/work/notes/a`]){await bash(command);assert.equal(offered(),true,command);}
+});
+
 test('trusted folders are validated, kept unique and can be removed',async t=>{
  const {w,ctx}=await fresh(t);
  assert.throws(()=>trustFolder({},'relative/path',ctx),/folder/);

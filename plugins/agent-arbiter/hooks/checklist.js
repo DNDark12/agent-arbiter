@@ -70,13 +70,16 @@ function movedOn(input, state) {
     (input.advance === true || Number.isInteger(input.start)) && task.status === 'in_progress' && input.start !== index + 1 ? { ...task, status: 'completed' } : task);
   const next = Number.isInteger(input.start) ? input.start - 1 : input.advance === true ? tasks.findIndex(task => task.status === 'pending') : -1;
   tasks = tasks.map((task, index) => index === next ? { ...task, status: 'in_progress' } : task);
+  // Said at the end of every turn, also about a list that was finished long ago.
+  if (tasks.every((task, index) => task.status === state.tasks[index].status)) return null;
   return { type: 'replace', source: 'native', tasks: tasks.map(({ id, label, stage, status }) => ({ id, label, ...(stage !== undefined && { stage }), status })), ...(state.truncated && { truncated: true }) };
 }
 
-export async function nativeOperation(input, reply, state = null) {
+// live: whether the list so far is still shown.
+export async function nativeOperation(input, reply, state = null, live = true) {
   if ([APP_PLAN, APP_DONE].includes(input.tool)) {
     if (!reply || reply.deny !== undefined || reply.isError) return null;
-    return input.tool === APP_PLAN && Array.isArray(input.items) ? listedTasks(input.items) : movedOn(input, state);
+    return input.tool === APP_PLAN && Array.isArray(input.items) ? listedTasks(input.items) : input.tool === APP_DONE && !live ? null : movedOn(input, state);
   }
   const result = reply?.result;
   if (reply?.deny !== undefined || reply?.isError || !result) return null;
@@ -136,14 +139,48 @@ function validStoredOperation(operation) {
     new Set(operation.tasks.map(task => task.id)).size === operation.tasks.length;
 }
 
+const usable = event => event.kind === 'progress.tasks' && event.agentId === null && Number.isSafeInteger(event.data?.revision) &&
+  event.data.revision > 0 && validStoredOperation(event.data.operation);
+const byRevision = (a, b) => a.data.revision - b.data.revision || a.occurredAt - b.occurredAt || a.id.localeCompare(b.id);
+const replay = changes => changes.reduce((state, { data, occurredAt }) => ({ ...apply(state, data.operation, occurredAt), revision: data.revision }),
+  { tasks: [], source: null, revision: 0 });
+const changesOf = (events, sessionId) => events.filter(event => event.sessionId === sessionId && usable(event)).sort(byRevision);
+
+// A list is as old as its last change: a task that was created long ago and finished since is still in it.
 export function checklistOf(events, sessionId, now = Date.now()) {
-  const cutoff = now - RETENTION_DAYS * 86400_000;
-  const changes = events.filter(event => event.kind === 'progress.tasks' && event.sessionId === sessionId &&
-    event.agentId === null && event.occurredAt >= cutoff && Number.isSafeInteger(event.data?.revision) &&
-    event.data.revision > 0 && validStoredOperation(event.data.operation));
-  changes.sort((a, b) => a.data.revision - b.data.revision || a.occurredAt - b.occurredAt || a.id.localeCompare(b.id));
-  return changes.reduce((state, { data, occurredAt }) => ({ ...apply(state, data.operation, occurredAt), revision: data.revision }),
-    { tasks: [], source: null, revision: 0 });
+  const cutoff = now - RETENTION_DAYS * 86400_000, changes = changesOf(events, sessionId);
+  return replay(changes.some(event => event.occurredAt >= cutoff) ? changes : []);
+}
+
+// Whether the list can be told from this change on, given the list before it. What a new list leaves out
+// of a task, its status or its stage, it takes from that one.
+function startsAnew({ type, source, tasks }, before) {
+  if (type === 'clear' || before.source !== source || !before.tasks.length && !before.truncated) return true;
+  const known = new Map(before.tasks.map(task => [task.id, task]));
+  return type === 'replace' && tasks.every(task => (task.status !== undefined || (known.get(task.id)?.status ?? 'pending') === 'pending') &&
+    (task.stage !== undefined || known.get(task.id)?.stage === undefined));
+}
+// The records that the lists changed since the cutoff rest on: each from the last time before it that
+// the list was written as a whole.
+export function checklistRecords(events, cutoff) {
+  const lists = new Map(), keep = new Set();
+  for (const event of events) if (usable(event)) {
+    if (!lists.has(event.sessionId)) lists.set(event.sessionId, []);
+    lists.get(event.sessionId).push(event);
+  }
+  for (const changes of lists.values()) {
+    const recent = changes.sort(byRevision).findIndex(event => event.occurredAt >= cutoff);
+    if (recent < 0) continue;
+    let base = 0, state = { tasks: [], source: null };
+    for (const [index, { data, occurredAt }] of changes.slice(0, recent).entries()) {
+      const next = apply(state, data.operation, occurredAt);
+      // One that changed nothing leaves the list before it in place.
+      if (next !== state && startsAnew(data.operation, state)) base = index;
+      state = next;
+    }
+    for (const event of changes.slice(base)) keep.add(event.id);
+  }
+  return keep;
 }
 
 export function checklistSummary(state) {
@@ -159,15 +196,17 @@ export function saveChecklist($, ctx, id, wanted) {
   const scope = canonical([ctx.archiveRoot, ctx.projectId, ctx.sessionId]);
   const previous = queues.get(scope);
   const next = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
-    const { events } = await readProjectShared($, ctx), state = checklistOf(events, ctx.sessionId);
+    const { events } = await readProjectShared($, ctx), state = replay(changesOf(events, ctx.sessionId));
     const operationId = await digest(id);
     if (events.some(event => event.kind === 'progress.tasks' && event.sessionId === ctx.sessionId && event.data.operationId === operationId)) return state;
-    const operation = typeof wanted === 'function' ? await wanted(state) : wanted;
+    // Of a list that is no longer shown, the same words again show it anew.
+    const live = checklistOf(events, ctx.sessionId).revision === state.revision;
+    const operation = typeof wanted === 'function' ? await wanted(state, live) : wanted;
     if (!operation) return state;
     if (operation.type === 'patch' && operation.source === 'report' && !operation.task.label &&
         !state.tasks.some(task => task.id === operation.task.id)) throw new Error('Unknown task ID.');
     const updated = apply(state, operation, Date.now());
-    if (canonical(updated) === canonical(state)) return state;
+    if (updated === state || live && canonical(updated) === canonical(state)) return state;
     const revision = state.revision + 1;
     await emit($, ctx, null, 'progress.tasks', operationId, { revision, operationId, operation });
     redrawActivity($);

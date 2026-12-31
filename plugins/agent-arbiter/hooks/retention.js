@@ -6,13 +6,14 @@
 import { damagedRecords, invalidateProjectScan, noteUpkeep, readProject } from './events.js';
 import { storeMark } from './ledger.js';
 import { gateSettings } from './project-rules.js';
+import { checklistRecords } from './checklist.js';
 
 export const RETENTION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BATCH = 100;
 // Only these kinds are ever removed; a kind not listed here is kept.
 const ROUTINE = new Set(['tool.request', 'tool.result', 'tool.background', 'turn.complete', 'session.start', 'spawn.request',
-  'judge.reservation', 'judge.reservation.released', 'judge.check', 'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
+  'judge.reservation', 'judge.reservation.released', 'judge.check', 'judge.check.released', 'rule.decision', 'tool.consent', 'policy.preview', 'acceptance.delivery', 'progress.wait', 'progress.check', 'progress.tasks']);
 
 // The losses that may have changed what the ledger says about findings, practices and rules: a
 // finding marked wrong reads as confirmed again once that answer is damaged. Routine records
@@ -74,8 +75,8 @@ const byTime = (left, right) => left.occurredAt - right.occurredAt || (left.id <
 export function prunable(all, now = Date.now(), days = RETENTION_DAYS) {
   const events = [...all].sort(byTime);
   const cutoff = now - days * DAY_MS, cited = citedIds(events), turns = citedMainTurns(events, cited);
-  const history=agentHistoryRecords(events);
-  const obsolete = events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) && !history.has(event.id) &&
+  const history=agentHistoryRecords(events), lists=checklistRecords(events,cutoff);
+  const obsolete = events.filter(event => ROUTINE.has(event.kind) && event.occurredAt < cutoff && !cited.has(event.id) && !history.has(event.id) && !lists.has(event.id) &&
     !(event.kind === 'turn.complete' && event.agentId === null && turns.has(`${event.sessionId}:${event.data?.turnId}`)));
   const ids = new Set(obsolete.map(event => event.id)), retained = new Set(), starts = new Map();
   for (const event of events) {

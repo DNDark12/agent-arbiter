@@ -1,5 +1,5 @@
 import { observationContext } from './context.js';
-import { ACTIONS, EFFECTS, PATH_ACTIONS, JUDGE_MODELS, autoReviews, loadProjectSettings, setDisplay, updateProjectSettings, listRules, switchBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
+import { ACTIONS, EFFECTS, PATH_ACTIONS, JUDGE_MODELS, autoReviews, loadProjectSettings, setDisplay, updateProjectSettings, withDisplaySettings, listRules, switchBuiltin, createUserRule, updateUserRule, deleteUserRule, untrustFolder } from './project-rules.js';
 import { disciplineState, docket, releaseViolations, sessionsOf } from './discipline.js';
 import { t, ruleLabel, ruleNames, localTime, actionLabel, currentLanguage } from './i18n.js';
 import { checkFinding, translateTexts, translated } from './review-assist.js';
@@ -18,7 +18,7 @@ import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,settlesRe
 import {refreshStatus,diagnostics,bandSnapshot,soundsEnabled,showBand} from './status.js';
 import {settleReviews} from './auto-review.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules,forgetAnswers} from './panel-actions.js';
-import {emergencyStopped,judging,masterIsEnabled} from './control-state.js';
+import {courtDisabled,emergencyStopped,judging,masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
 import {COLORS,levelRow,markedRow,roleIcon,runningTime,stateMark,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
@@ -74,6 +74,28 @@ function terminalTable(h){
   }};
 }
 const PANE_ROWS=20;
+// Outside the terminal a drawing shorter than what the person scrolled to moves their view up, and the next
+// full one leaves it there. So while the same view is open, it stays as high as what they are looking at.
+// Another view may be shorter: the app moves them once, and says where within this time.
+const VIEW_SETTLE_MS=1000;
+const viewOf=state=>JSON.stringify([state.tab,state.scope,state.agentSection,state.settingsSection,state.group,state.search,state.violationFilter,
+  state.scoreScope,state.scoreKind,state.agentSearch,state.lessonScope,state.reviewFilter,state.historySession,state.historyView,state.progressKind,
+  state.detail,state.pages,Boolean(state.confirm),Boolean(state.editor)]);
+// draw: the number of this drawing, listed: its lists. Of two that overlap, the one begun first may end last:
+// what it read is older, so it leaves no trace.
+function heldRows(state,surface,scroll,draw,listed){
+  const offset=scroll?.offset,rows=scroll?.bodyRows,view=viewOf(state);
+  // The same when a list in it has really become shorter or is gone: held on, the person would look at nothing.
+  // A view that could not be read tells nothing about its lists.
+  const held=state.heldView,late=held?.draw>draw,before=held?.listed,shorter=!late && listed && [...before ?? []].some(([id,count])=>(listed.get(id) ?? 0)<count);
+  if(late && held.view!==view)return null;
+  if(held?.view!==view || shorter){state.heldView={view,offset,at:Date.now(),listed:listed ?? before,draw};return null;}
+  if(!late)Object.assign(held,{listed:listed ?? before,draw});
+  if(surface==='terminal' || !(offset>0) || !(rows>0) || !Number.isFinite(offset+rows))return null;
+  state.heldView.offset??=offset;
+  if(offset===state.heldView.offset && Date.now()-state.heldView.at<VIEW_SETTLE_MS)return null;
+  return offset+rows;
+}
 const COMMAND='/arbiter';
 // The words each command takes, one list for each form: a|b is one of these words, # the start of an id
 // (local: and the rest where a violation could not be saved),
@@ -200,8 +222,8 @@ async function runClassify($,ctx,reviewId){
   try{
     const current=await observationContext($);
     if(key(current)!==key(ctx))throw new Error(t('settings.projectChanged'));
-    await classifyReview($,current,reviewId);
-    state.classified.set(reviewId,t('pane.ruleClassified'));
+    const batch=await classifyReview($,current,reviewId);
+    state.classified.set(reviewId,t(batch || judging(await loadProjectSettings($,current))?'pane.ruleClassified':'pane.ruleClassifyOff'));
   }catch(error){state.classified.set(reviewId,errorText(error));}
   finally{state.classifying.delete(reviewId);state.data=null;change($,state,{});}
 }
@@ -376,6 +398,7 @@ async function rulesView($,h,ctx,state,settings){
 function trustedView($,h,ctx,state,settings){
   const folders=settings.trustedFolders ?? [];
   if(!folders.length || state.search || !['all','file'].includes(state.group))return [];
+  listedRows(h,'trusted',folders.length);
   return [h.Box({flexDirection:'column',gap:1,children:[
     h.Text({bold:true,children:t('pane.trustedHead')}),
     h.Text({dimColor:true,children:t('pane.trustedHint')}),
@@ -405,6 +428,9 @@ async function dataset($,ctx,state){
   state.dataLoad={scan,scope,promise};
   return promise;
 }
+// How many rows each list has on show, for every drawing by its own elements. None for one that could not be read.
+const drawnLists=new WeakMap();
+const listedRows=(h,id,count)=>{drawnLists.get(h)?.set(id,count);};
 function paged($,h,state,id,rows,size=PAGE_SIZE){
   const last=Math.ceil(rows.length/size)-1;
   const page=Math.max(0,Math.min(state.pages[id] || 0,last));
@@ -420,12 +446,14 @@ function paged($,h,state,id,rows,size=PAGE_SIZE){
     ]}),
     step('next','›',page+1),
   ]})]:[];
+  listedRows(h,id,end-start);
   return {visible:rows.slice(start,end),controls};
 }
 
 // What Claude has running in the background: its name, how long, and whether that is still known.
-function backgroundView(h,ctx,surface){
-  const commands=backgroundCommands(ctx),now=Date.now(),effects=ctx.preferences.effects!==false;
+function backgroundView(h,ctx,state){
+  const {surface}=state,commands=backgroundCommands(ctx),now=Date.now(),effects=ctx.preferences.effects!==false;
+  listedRows(h,'background',commands.length);
   return h.Box({key:'background-commands',flexDirection:'column',gap:1,children:[
     h.Text({bold:true,children:t('band.background')}),
     ...(commands.length?commands.map(({id,label,startedAt,uncertain})=>markedRow(h,'background:'+id,
@@ -438,7 +466,7 @@ function backgroundView(h,ctx,surface){
 }
 function progressView($,h,ctx,state){
   const kind=state.progressKind;
-  if(kind==='background')return backgroundView(h,ctx,state.surface);
+  if(kind==='background')return backgroundView(h,ctx,state);
   const snapshot=bandSnapshot(ctx), scoped=snapshot && {...snapshot,
     recentReviews:snapshot.recentReviews?.filter(review=>inScope(ctx,state,review)),
     detainedRecords:snapshot.detainedRecords?.filter(record=>inScope(ctx,state,record)),
@@ -546,7 +574,7 @@ async function autoReview($,ctx,state,settings,reviewState){
     for(const {review,finding,drawn} of items){
       if(!await goesOn())break;
       let verdict=null;
-      try{verdict=await checkFinding($,ctx,review,finding,model);}catch{ /* The finding stays open. */ }
+      try{verdict=await checkFinding($,ctx,review,finding,model,goesOn);}catch{ /* The finding stays open. */ }
       if(!await goesOn())break;
       if(!verdict){run.failed+=1;state.autoNotes.set(finding.ref,{decision:'failed'});}
       else if(verdict.decision==='unsure'){run.unsure+=1;state.autoNotes.set(finding.ref,verdict);}
@@ -560,13 +588,27 @@ async function autoReview($,ctx,state,settings,reviewState){
     if(run.confirmed || run.dismissed)void refreshStatus($,ctx);
   }
 }
-async function translatePage($,state,texts,view,language,automatic=false){
+const translatesItself=settings=>!courtDisabled() && settings.mode!=='off' && settings.autoTranslate===true;
+async function translatePage($,ctx,state,texts,view,language,automatic=false){
   if(state.translating)return;
   state.translating=true;state.translationMessage=null;
   if(!automatic)redraw($);
   try{
     if(automatic)await Promise.resolve();
-    const {added,requested}=await translateTexts($,texts,language);
+    // What nobody pressed for ends with the switches that allow it, before each part that is sent.
+    let off=false;
+    const goesOn=automatic?async()=>{
+      try{
+        const settings=await withDisplaySettings($,ctx,await loadProjectSettings($,ctx));
+        off=!translatesItself(settings);
+        return !off;
+      // Unreadable settings are no answer: the texts have their turn once they are repaired.
+      }catch{off=true;return false;}
+    }:null;
+    const {added,requested,left}=await translateTexts($,texts,language,goesOn);
+    // They have their turn once it is switched on again.
+    if(off)for(const text of left)state.autoTranslationAttempts?.delete(text);
+    if(left.length && !added)return;
     const key=added?'pane.translated':requested?'pane.translationUnchanged':'pane.translateNone';
     state.translationMessage={view,key,count:added};
   }catch{state.translationMessage={view,key:'pane.translationUnavailable'};}
@@ -577,14 +619,14 @@ function translationControls($,h,ctx,state,settings,reviews,view,visibleTexts){
   const language=currentLanguage();
   if(language!=='vi' || !reviews.length || ctx.preferencesError)return [];
   const automatic=settings.autoTranslate===true;
-  if(automatic && masterIsEnabled() && settings.mode!=='off' && !state.pending && !state.translating && !state.autoRun){
+  if(translatesItself(settings) && !state.pending && !state.translating && !state.autoRun){
     const attempted=state.autoTranslationAttempts ??= new Set();
     const texts=[...new Set(visibleTexts.filter(text=>typeof text==='string' && text.trim() &&
       !attempted.has(text) && translated(text,language)===null))];
     if(texts.length){
       for(const text of texts)attempted.add(text);
       while(attempted.size>MAX_AUTO_TRANSLATION_ATTEMPTS)attempted.delete(attempted.values().next().value);
-      void translatePage($,state,texts,view,language,true);
+      void translatePage($,ctx,state,texts,view,language,true);
     }
   }
   return [
@@ -593,7 +635,7 @@ function translationControls($,h,ctx,state,settings,reviews,view,visibleTexts){
         const texts=reviews.flatMap(review=>[...review.findings.flatMap(finding=>[
           finding.claim,finding.evidence,state.autoNotes.get(finding.ref)?.why,
         ]),review.exemplar.why]);
-        void translatePage($,state,texts,view,language);
+        void translatePage($,ctx,state,texts,view,language);
       }}),
     h.Button({key:'toggle-auto-translate',label:t('pane.autoTranslate',{state:t(automatic?'pane.toggle.on':'pane.toggle.off')}),
       onPress:()=>runAction($,ctx,async()=>{await setDisplay($,ctx,'autoTranslate',!automatic);return t('settings.savedGlobal');})}),
@@ -679,6 +721,7 @@ async function lessonsView($,h,ctx,state,settings,data){
   ]);
   const rows=library?sharedLessons:lessons;
   const {visible,controls}=paged($,h,state,'lessons',rows);
+  if(library && Object.hasOwn(sharedLessons,'problem'))drawnLists.delete(h);
   // The scope selector is not shown here, so every number is the project's, like the lessons themselves.
   const effects=library?null:(data.lessonEffects ??= lessonEffects(data.projectEvents,ctx.projectId,lessons,data.projectDiscipline));
   const held=heldNotice(lessons);
@@ -778,6 +821,7 @@ function reviewsView($,h,ctx,state,settings,data,inbox=false){
   const answer=(key,label,ref,run)=>h.Button({key,label:state.busy.has(ref)?t('settings.working'):label,onPress:()=>state.busy.has(ref) || state.autoRun?undefined:run()});
   const {visible,controls}=paged($,h,state,inbox?'inbox-reviews':'reviews',rows),usage=judgeUsage(data.projectEvents,ctx.projectId);
   const visibleFindings=review=>review.findings.filter(finding=>filter==='unseen'?isUnseen(finding):auto?!isUnseen(finding) && (filter!=='noted' || finding.state==='noted'):finding.state===reviewState && !isUnseen(finding) || filter==='all' && isNote(finding));
+  listedRows(h,'review-findings',visible.reduce((sum,review)=>sum+visibleFindings(review).length,0));
   const detail=state.detail?.kind==='review'?data.reviews.find(review=>review.id===state.detail.id):null;
   const drawn=detail?asDrawn(detail):null;
   if(detail)return h.Box({flexDirection:'column',gap:1,children:[
@@ -985,7 +1029,7 @@ async function citizensView($,h,ctx,state,settings){
     const data=await dataset($,ctx,state);
     body=section==='lessons'?await lessonsView($,h,ctx,state,settings,data):section==='reviews'?reviewsView($,h,ctx,state,settings,data):
       section==='history'?await historyView($,h,ctx,state,settings,data):section==='ruleBatches'?await ruleBatchesView($,h,ctx,state,data,settings):await scoresView($,h,ctx,state,settings,data);
-  }catch(error){body=h.Text({children:errorText(error)});}
+  }catch(error){body=h.Text({children:errorText(error)});drawnLists.delete(h);}
   const tabs=sectionTabs(h,state.surface,{key:'agent-sections',prefix:'agent-section-',parent:t('pane.tab.citizens'),selected:section,
     sections:AGENT_SECTIONS.map(value=>[value,t('settings.section.'+value)]),
     onSelect:value=>change($,state,{agentSection:value,detail:null,message:''})});
@@ -1130,6 +1174,8 @@ async function inboxView($,h,ctx,state,settings){
   const needsReview=!auto && data.reviews.some(review=>review.exemplar.state==='candidate' || review.findings.some(finding=>finding.state==='open'));
   const noted=auto?0:data.reviews.reduce((count,review)=>count+review.findings.filter(finding=>finding.state==='noted' && !isUnseen(finding)).length,0);
   const waits=pendingWaits(ctx);
+  listedRows(h,'waits',waits.length);
+  listedRows(h,'detained',Math.min(detained.length,3));
   const section=(role,label,options={})=>h.Box({flexDirection:'row',alignItems:'center',gap:1,children:[
     roleIcon(h,state.surface,role,18,options,label),h.Text({bold:true,children:label}),
   ]});
@@ -1266,7 +1312,7 @@ export function registerRulesPane(on,failures=()=>0){
     return next(e);
   });
   on('ui.render',{component:'Pane',requestId:PANE},async($,e)=>{
-    const elements=$.ui.resolve(e),h=e.surface==='terminal'?terminalTable(elements):elements;let ctx;
+    const elements=$.ui.resolve(e),h=e.surface==='terminal'?terminalTable(elements):Object.create(elements);let ctx;
     try{ctx=await observationContext($);}
     catch(error){return h.Box({flexDirection:'column',children:[h.Text({children:t('pane.unavailable')}),h.Text({children:shownError(error)}),h.Button({key:'refresh-rules',label:t('pane.retry'),onPress:()=>redraw($)})]});}
     const state=stateFor(ctx);
@@ -1279,14 +1325,15 @@ export function registerRulesPane(on,failures=()=>0){
     // Navigation can change while a ledger or metadata request is in flight.
     // Return the controls and body for the latest view in the same tree.
     let revision;
+    const draw=state.draws=(state.draws ?? 0)+1;
     do{
-      revision=state.viewRevision;
+      revision=state.viewRevision;drawnLists.set(h,new Map());
       try{
         if(state.confirm)body=confirmationView($,h,ctx,state);
         else if(state.tab==='progress')body=progressView($,h,ctx,state);
-        else if(closed())body=h.Text({dimColor:true,children:t('pane.closedTab')});
+        else if(closed()){body=h.Text({dimColor:true,children:t('pane.closedTab')});drawnLists.delete(h);}
         else body=state.tab==='inbox'?await inboxView($,h,ctx,state,settings):state.tab==='rules'?await rulesView($,h,ctx,state,settings):state.tab==='violations'?await violationsView($,h,ctx,state,settings):state.tab==='citizens'?await citizensView($,h,ctx,state,settings):await settingsView($,h,ctx,state,settings,failures);
-      }catch(error){body=h.Text({children:errorText(error)});}
+      }catch(error){body=h.Text({children:errorText(error)});drawnLists.delete(h);}
     }while(revision!==state.viewRevision);
     if(problem && !state.confirm)body=h.Box({flexDirection:'column',gap:1,children:[h.Text({children:t('pane.unavailable')}),h.Text({children:shownError(problem)}),
       h.Button({key:'reset-rules',label:t('pane.reset'),onPress:()=>askConfirmation($,state,'reset')}),body]});
@@ -1323,7 +1370,8 @@ export function registerRulesPane(on,failures=()=>0){
       })}),
       ...(digits?[h.Text({key:'pane-focus-hint',dimColor:true,children:t('pane.focusHint')})]:[]),
     ];
-    return elements.Box({flexDirection:'column',gap:1,children:[
+    const minHeight=heldRows(state,e.surface,e.props?.scroll,draw,drawnLists.get(h));
+    return elements.Box({flexDirection:'column',gap:1,...(minHeight && {minHeight}),children:[
       ...(terminal?[h.Box({key:'pane-header',flexDirection:'column',children:header})]:header),
       body,
       ...(state.pending || state.message?[h.Text({children:state.pending?t('settings.working'):state.message})]:[]),

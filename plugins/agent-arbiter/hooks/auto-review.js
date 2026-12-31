@@ -3,20 +3,21 @@
 // and checks its review names. What it cannot settle is noted, without effect. The person
 // can still change any answer from the review's details.
 import { emit, readProjectShared, withProjectEvents } from './events.js';
-import { CHECK_LEASE_MS, decideExemplar, decideFinding, JUDGE_MODEL, reduceReviews, settlesReviews } from './judge.js';
+import { CHECK_LEASE_MS, checksTaken, decideExemplar, decideFinding, JUDGE_MODEL, reduceReviews, settlesReviews } from './judge.js';
 import { loadProjectSettings } from './project-rules.js';
 import { checkExemplar, checkFinding } from './review-assist.js';
 
 // One pass settles this many at most, newest first. A session takes an item in the ledger
 // before it asks the model, so that no other session pays for it too. The item is free
 // again when the lease ends without an answer, and is left to expire after a few tries.
+// A take that asked nothing, as settling was switched off by then, is given back and is no try.
 // The answer is written only while that take is still the latest one (judge.js, mayAnswer).
 const PASS = 10, TRIES = 3;
 const running = new Map();
 
 function nextItem(events, ctx) {
   const takes = new Map();
-  for (const event of events) if (event.kind === 'judge.check') {
+  for (const event of checksTaken(events)) {
     const key = `${event.data.reviewId}:${event.data.finding}`, take = takes.get(key) ?? { count: 0, at: 0 };
     takes.set(key, { count: take.count + 1, at: Math.max(take.at, event.occurredAt) });
   }
@@ -43,7 +44,8 @@ async function takeItem($, ctx) {
 }
 
 async function pass($, ctx) {
-  let settled = 0;
+  let settled = 0, stopped = false;
+  const goesOn = async () => { stopped = !settlesReviews(await loadProjectSettings($, ctx)); return !stopped; };
   for (let count = 0; count < PASS; count += 1) {
     const settings = await loadProjectSettings($, ctx);
     if (!settlesReviews(settings)) break;
@@ -51,10 +53,13 @@ async function pass($, ctx) {
     if (!item) break;
     const { review, finding, take } = item, model = settings.judgeModel ?? JUDGE_MODEL;
     let verdict = null;
-    try { verdict = finding ? await checkFinding($, ctx, review, finding, model) : await checkExemplar($, review, model); }
+    try { verdict = finding ? await checkFinding($, ctx, review, finding, model, goesOn) : await checkExemplar($, review, model, goesOn); }
     catch { /* The same as no answer. */ }
     // No usable answer: likely the model, so the rest waits for a later turn too.
-    if (!verdict) break;
+    if (!verdict) {
+      if (stopped) await emit($, ctx, null, 'judge.check.released', take, { take });
+      break;
+    }
     const source = { kind: 'auto', origin: 'auto', auto: true, model, id: take };
     if (finding ? await decideFinding($, ctx, [review], finding.ref, verdict.decision, source)
       : await decideExemplar($, ctx, [review], review.ref, verdict.decision, source)) settled += 1;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { world } from './fixtures.mjs';
+import { switchedAt, world } from './fixtures.mjs';
 import { observationContext } from '../plugins/agent-arbiter/hooks/context.js';
 import { readProject, emit, forgetCaches } from '../plugins/agent-arbiter/hooks/events.js';
 import { digest } from '../plugins/agent-arbiter/hooks/ledger.js';
@@ -1421,6 +1421,18 @@ test('one sweep classifies a few reviews, stops at a failure and asks nothing wh
   assert.equal(await classifyWaiting(w.$,w.ctx),3);assert.equal(await classifyWaiting(w.$,w.ctx),2);assert.equal(await classifyWaiting(w.$,w.ctx),0);assert.equal(model.calls,5);
 });
 
+test('a finding is not sent for classification once the judge was switched off, and can be classified later',async t=>{
+  const w=await fixture(t),model=classifier(w,true);model.working=true;
+  await updateProjectSettings(w.$,w.ctx,latest=>latest);
+  const id=await review(w,'t1'),write=w.$.fs.write,switched=switchedAt(w.$,w.ctx,'rule.batch.started',{judge:false});
+  assert.equal(await classifyReview(w.$,w.ctx,id),null);assert.equal(switched(),true);assert.equal(model.calls,0);
+  w.$.fs.write=write;await updateProjectSettings(w.$,w.ctx,latest=>({...latest,judge:true}));
+  // What asked nothing is no try: the sweep takes the review up as if it had never been begun.
+  for(let n=0;n<5;n++){const again=switchedAt(w.$,w.ctx,'rule.batch.started',{judge:false});assert.equal(await classifyReview(w.$,w.ctx,id),null);assert.equal(again(),true);
+    w.$.fs.write=write;await updateProjectSettings(w.$,w.ctx,latest=>({...latest,judge:true}));}
+  assert.equal(await classifyWaiting(w.$,w.ctx),1,'its claims were given back');assert.equal(model.calls,1);
+});
+
 test('comparing with a skipped rule ends after a few tries without an answer, whatever session asks',async t=>{
   for(const reply of [()=>result([{key:'name-skipped-steps',same:'not-in-the-list'}]),()=>({isAnswered:false}),()=>{throw new Error('offline');}]){
     const w=await fixture(t);let next={...draft,same:null},compared=0,compare=reply;
@@ -1460,6 +1472,16 @@ async function uncompared(t, text = 'Name any verification step that was skipped
 }
 const settle=()=>new Promise(done=>setTimeout(done,400));
 const other={index:0,key:'name-skipped-steps',same:null};
+
+test('rules are not sent to be compared once the judge was switched off after the claim',async t=>{
+  const x=await uncompared(t),before=x.asked.length,write=x.$.fs.write;
+  const switched=switchedAt(x.$,x.ctx,'rule.compare.started',{judge:false});
+  await x.session();await settle();
+  assert.equal(switched(),true);assert.equal(x.asked.length,before);assert.equal((await x.of('rule.compared')).length,1,'its claim is closed');
+  for(let n=0;n<4;n++){x.$.fs.write=write;await updateProjectSettings(x.$,x.ctx,latest=>({...latest,judge:true}));const again=switchedAt(x.$,x.ctx,'rule.compare.started',{judge:false});await x.session();await settle();assert.equal(again(),true,'no try was used up');}
+  x.$.fs.write=write;x.compare=()=>result([other]);await updateProjectSettings(x.$,x.ctx,latest=>({...latest,judge:true}));
+  await x.session();assert.ok(await until(async()=>(await savedRules(x)).length===1),'asked again once it is on');assert.equal(x.asked.length,before+1);
+});
 
 test('sessions that start together ask the model once about one question',async t=>{
   const x=await uncompared(t),reply=Promise.withResolvers();x.compare=()=>reply.promise;

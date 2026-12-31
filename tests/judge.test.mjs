@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
-import {world} from './fixtures.mjs';
+import {world,switchedAt} from './fixtures.mjs';
 import {observationContext} from '../plugins/agent-arbiter/hooks/context.js';
 import {enforceSpawn} from '../plugins/agent-arbiter/hooks/spawn.js';
 import {readProject,emit} from '../plugins/agent-arbiter/hooks/events.js';
@@ -194,6 +194,24 @@ test('nothing is reviewed, and no model is called, when there is no work, no bri
  const before=w.requests.length;
  assert.equal(await judge.judgeRun(w.$,ctx,turn('dev-1','capped')),null);
  assert.equal(w.requests.length,before,'the daily cap stops the call itself');
+});
+
+test('a review that waited is not sent once the judge was switched off, and its slot is given back',async t=>{
+ for(const off of [{judge:false},{mode:'off'}]){
+  const {w,ctx}=await fresh(t);await ran(w,ctx);
+  const switched=switchedAt(w.$,ctx,'judge.reservation',off);
+  assert.equal(await judge.judgeRun(w.$,ctx,turn()),null);
+  assert.equal(switched(),true);assert.equal(w.requests.length,0,JSON.stringify(off));
+  const events=(await readProject(w.$,ctx)).events;
+  assert.ok(events.some(event=>event.kind==='judge.reservation.released' && !event.data.called));assert.equal(judge.judgeUsage(events,ctx.projectId).today,0);
+ }
+ // As the person does it, while the review waits for the ledger.
+ const {w,ctx}=await fresh(t);await ran(w,ctx);
+ const evidence=await judge.takeEvidence(w.$,ctx,turn());assert.ok(evidence);
+ await w.command('judge off');assert.equal(await judge.judgeRun(w.$,ctx,turn(),evidence),null);assert.equal(w.requests.length,0);
+ // Another model chosen meanwhile is the one that is asked.
+ const other=await fresh(t);await ran(other.w,other.ctx);switchedAt(other.w.$,other.ctx,'judge.reservation',{judgeModel:'sonnet'});
+ assert.ok(await judge.judgeRun(other.w.$,other.ctx,turn()));assert.equal(other.w.requests[0].model,'sonnet');
 });
 
 test('findings count only when the person confirms; a dismissed finding withdraws the review; an approved exemplar is taught',async t=>{
