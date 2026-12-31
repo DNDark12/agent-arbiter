@@ -1224,6 +1224,7 @@ export async function maybeOpenPinnedPane($,ctx,recheck=false){
   }catch{state.pinChecked=false;}
   finally{state.pinOpening=false;}
 }
+export const paneAwaitingSurface=opened=>opened?.isPlaced===false && typeof opened.reason==='string' && opened.reason.startsWith('no-surface');
 // takesKeys: false where the person may be typing on, as words meant for the message box would
 // go to the panel.
 export async function openRulesPane($,ctx,tab='rules',focus=null,takesKeys=true){
@@ -1232,13 +1233,16 @@ export async function openRulesPane($,ctx,tab='rules',focus=null,takesKeys=true)
   state.opened=false;state.dismissed=false;
   void refreshStatus($,ctx);
   const opened=await $.ui.open({id:PANE,title:'Agent Arbiter',...(takesKeys && {focus:true}),rows:PANE_ROWS});
-  if(!state.dismissed)state.opened=opened.isPlaced===true;
+  if(!state.dismissed)state.opened=opened.isPlaced===true || paneAwaitingSurface(opened);
   return opened;
 }
 // Opens the panel for a command taken out of the message box. Where it cannot open, the command goes
 // back in the box, unless something else is there by now: sent, it answers in words.
 async function openForCommand($){
-  try{if((await openRulesPane($,await observationContext($),'inbox',null,false))?.isPlaced)return;}catch{ /* Given back below. */ }
+  try{
+    const opened=await openRulesPane($,await observationContext($),'inbox',null,false);
+    if(opened?.isPlaced || paneAwaitingSurface(opened))return;
+  }catch{ /* Given back below. */ }
   try{if(!(await $.prompt.read()).text)await $.prompt.fill({text:COMMAND});}catch{ /* It can be typed again. */ }
 }
 function takeCommand($,typing,ms){typing.lookout=null;typing.taken={at:Date.now(),until:Date.now()+ms,restored:false};void openForCommand($);}

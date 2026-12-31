@@ -163,6 +163,8 @@ const TEXT = {
 
 Object.assign(TEXT.en, {
  'pane.opened':'Arbiter panel opened.',
+ 'pane.awaitingSurface':'Requested the Arbiter panel. It will open when a compatible interface connects.',
+ 'pane.notPlaced':'The Arbiter panel is not visible yet. You can use this text view in the meantime.',
  'pane.focusHint':'Ctrl+X Tab to focus the panel · 1–5 to switch tabs',
  'pane.tab.inbox':'Inbox','panel.scope.thread':'This session','panel.scope.project':'Project','panel.pin':'Auto-open in new sessions','panel.unpin':'Stop auto-opening in new sessions','panel.scopeLabel':'Showing','panel.modeStatus':'Mode: {mode}','panel.reviews':'Reviews','panel.viewActive':'View violations in effect ({count})',
  'pane.tab.rules':'Safety rules', 'pane.tab.violations':'Violations', 'pane.tab.settings':'Settings', 'pane.tab.citizens':'Agents',
@@ -209,6 +211,8 @@ Object.assign(TEXT.en, {
 });
 Object.assign(TEXT.vi, {
  'pane.opened':'Đã mở bảng Arbiter.',
+ 'pane.awaitingSurface':'Đã yêu cầu mở bảng Arbiter. Bảng sẽ hiện khi giao diện hỗ trợ kết nối với phiên.',
+ 'pane.notPlaced':'Bảng Arbiter chưa hiện. Bạn có thể xem bản chữ trong lúc chờ.',
  'pane.focusHint':'Ctrl+X Tab để chuyển vào bảng · 1–5 để đổi thẻ',
  'pane.tab.inbox':'Cần xử lý','panel.scope.thread':'Phiên này','panel.scope.project':'Dự án','panel.pin':'Tự mở ở phiên mới','panel.unpin':'Tắt tự mở ở phiên mới','panel.scopeLabel':'Đang xem','panel.modeStatus':'Chế độ: {mode}','panel.reviews':'Đánh giá','panel.viewActive':'Xem vi phạm đang áp dụng ({count})',
  'pane.tab.rules':'Quy tắc bảo vệ', 'pane.tab.violations':'Vi phạm', 'pane.tab.settings':'Cài đặt', 'pane.tab.citizens':'Công dân',

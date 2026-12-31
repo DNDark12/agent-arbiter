@@ -68,7 +68,7 @@ To try it, ask Claude to delete a folder you no longer need. The approval dialog
 
 Run `/arbiter` to open the panel. In Claude Desktop, the panel opens as soon as you type `/arbiter` in the message box, even while Claude is working, and nothing is sent to the chat. To run another command, keep typing, for example `/arbiter off`, and send it.
 
-In editors such as VS Code or Zed, it shows a text overview when there is no place for the panel. Arbiter blocks actions that need approval if the editor cannot show the approval dialog. Use Claude Desktop or an interactive Claude Code terminal to review those actions.
+In editors such as VS Code or Zed, it shows a text overview when there is no place for the panel. If you run `/arbiter` while Desktop is still connecting to the session, Claude can keep the request and show the panel once it connects. Arbiter blocks actions that need approval if the editor cannot show the approval dialog. Use Claude Desktop or an interactive Claude Code terminal to review those actions.
 
 | Tab | What you can do |
 |---|---|

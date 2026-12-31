@@ -1,6 +1,6 @@
 import {ruleLabel,t} from './i18n.js';
 import {INVALID_PREFERENCES,autoReviews,gateSettings,listRules,loadProjectSettings,updateProjectSettings} from './project-rules.js';
-import {openRulesPane,shownError} from './rules-pane.js';
+import {openRulesPane,paneAwaitingSurface,shownError} from './rules-pane.js';
 import { profileRuntime, bootstrapRuntime, probeRuntime, runtimeReady, hardLawBackup, inspectRuntime } from './runtime.js';
 import { handleCaseCommand } from './court.js';
 import { canonical, digest, replay } from './ledger.js';
@@ -53,7 +53,7 @@ async function unsettledLines($, ctx) {
 }
 // The panel in words, for a host that draws none: what waits and how the session goes, then the
 // commands that say more. Written as markdown, which an editor renders and a console still reads.
-async function textPanel($, ctx, rulesPage = null, failure = null) {
+async function textPanel($, ctx, rulesPage, notice) {
   const mode = (await currentEnforcement($,ctx)).mode;
   const title = 'Agent Arbiter · '+t('pane.modeLabel.'+mode);
   if (rulesPage === null) {
@@ -61,7 +61,7 @@ async function textPanel($, ctx, rulesPage = null, failure = null) {
     return [title,'',...(lines.some(line=>line.waiting)?[]:['- '+t('overview.calm')]),
       ...lines.map(({text,command})=>'- '+text+(command?' · `/arbiter '+command+'`':'')),'',
       ...['rules','status','docket','findings','citizens','help commands'].map(command=>`- \`/arbiter ${command}\` ${t('cmd.editor.'+command)}`),'',
-      failure?t('pane.failed',{error:failure.message ?? String(failure)}):t('cmd.editorOverview')].join('\n');
+      notice].join('\n');
   }
   const size = 12;
   const rules = listRules(ctx.preferences);
@@ -73,7 +73,7 @@ async function textPanel($, ctx, rulesPage = null, failure = null) {
     return `- ${effect} · \`${rule.id}\` · ${rule.source==='user'?'`'+label+'`':label}`;
   });
   return [title,t('cmd.editorRules',{page,pages}),'',...(ctx.preferencesError?[t('overview.settingsDamaged'),'']:[]),...items,
-    ...(page<pages?['',t('cmd.editorRulesNext',{page:page+1})]:[])].join('\n');
+    ...(page<pages?['',t('cmd.editorRulesNext',{page:page+1})]:[]),...(notice?['',notice]:[])].join('\n');
 }
 // Markdown joins lines that follow each other, and reads <id> as a tag. Where no pane can be drawn
 // the reader is an editor, so each such line ends in a hard break and usage lists its commands as code.
@@ -210,12 +210,16 @@ export async function handleCourt($, e) {
     if(command==='' || command==='rules'){
       const page = /^text(?:\s+([1-9]\d{0,2}))?$/.exec(body);
       if (command==='rules' && body && !page) return reply(t('cmd.editorRulesUsage'));
-      let failure = null;
-      if (!page && !await editorOnly($)) {
-        const opened = await openRulesPane($,ctx,command===''?'inbox':'rules').catch(error=>{failure=error;return null;});
-        if (opened?.isPlaced) return reply(t('pane.opened'));
+      let notice = command === '' ? t('cmd.editorOverview') : '';
+      // A person's request can reach the session before Desktop attaches. The host keeps an undrawn pane until then.
+      if (!page && (trusted(e) || !await editorOnly($))) {
+        try {
+          const opened = await openRulesPane($,ctx,command===''?'inbox':'rules');
+          if (opened?.isPlaced) return reply(t('pane.opened'));
+          notice = t(paneAwaitingSurface(opened) ? 'pane.awaitingSurface' : 'pane.notPlaced');
+        } catch (error) { notice = t('pane.failed',{error:error.message ?? String(error)}); }
       }
-      return reply(await textPanel($,ctx,command==='rules'?Number(page?.[1] ?? 1):null,failure));
+      return reply(await textPanel($,ctx,command==='rules'?Number(page?.[1] ?? 1):null,notice));
     }
     if(command==='quarantine'){
       const {paths,conflicts}=await quarantineProject($,ctx);

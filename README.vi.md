@@ -68,7 +68,7 @@ Trong Claude Desktop: mở **Code → Plugins**, chọn **Add marketplace**, nh�
 
 Gõ `/arbiter` để mở bảng. Trong Claude Desktop, bảng tự bật ngay khi bạn gõ xong mà không cần gửi, kể cả lúc Claude đang chạy. Nếu muốn dùng lệnh khác thì cứ gõ tiếp rồi gửi như bình thường, ví dụ `/arbiter off`.
 
-Một số trình soạn thảo như VS Code, Zed không hỗ trợ giao diện bảng, nên Arbiter sẽ hiện bản tóm tắt dạng chữ. Nếu trình soạn thảo đó cũng không mở được hộp thoại xác nhận, Arbiter sẽ chặn luôn mọi thao tác cần bạn duyệt. Khi đó, hãy chuyển sang Claude Desktop hoặc Claude Code trong terminal.
+Một số trình soạn thảo như VS Code, Zed hiện bản tóm tắt dạng chữ khi không có chỗ đặt bảng. Nếu bạn chạy `/arbiter` lúc Desktop đang kết nối với phiên, Claude có thể giữ yêu cầu và mở bảng sau khi kết nối. Nếu trình soạn thảo không mở được hộp thoại xác nhận, Arbiter sẽ chặn thao tác cần bạn duyệt. Khi đó, hãy chuyển sang Claude Desktop hoặc Claude Code trong terminal.
 
 | Thẻ | Dùng để |
 |---|---|

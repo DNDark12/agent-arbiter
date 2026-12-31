@@ -211,13 +211,13 @@ test('editor sessions without a placed Arbiter pane get a usable text view', asy
  let opens=0;
  w.$.session.surfaces=async()=>[];
  w.$.ui.open=async()=>{opens++;return {isPlaced:false,reason:'no-surface'};};
- const overview=(await w.command('')).text;
+ const overview=(await w.command('','sdk')).text;
  assert.match(overview,/Agent Arbiter/);
  assert.match(overview,/\/arbiter rules/);
  assert.match(overview,/\/arbiter status/);
  assert.doesNotMatch(overview,/no-surface|waiting for a visible surface/);
  assert.equal(opens,0);
- const rules=(await w.command('rules')).text;
+ const rules=(await w.command('rules','sdk')).text;
  assert.match(rules,/`user:keep`.*keep\/\*\*/);
  assert.equal(opens,0);
  w.$.session.surfaces=async()=>['desktop'];
@@ -227,6 +227,27 @@ test('editor sessions without a placed Arbiter pane get a usable text view', asy
  assert.match(page,/2\/2/);
  assert.equal(opens,1,'explicit text commands do not open a pane');
  assert.equal((await loadProjectSettings(w.$,ctx)).mode,'enforce');
+});
+
+test('the first Desktop command requests the panel before a surface attaches',async t=>{
+ const p=await pane(t,'rules');
+ await saveProjectSettings(p.$,p.ctx,{mode:'observe',panelPinned:true});
+ let placed=false;
+ const opens=[];
+ p.$.session.surfaces=async()=>placed?['desktop']:[];
+ p.$.ui.open=async request=>{opens.push(request);return placed?{isPlaced:true}:{isPlaced:false,reason:'no-surface: waiting for a visible surface'};};
+ const answer=await p.command('','bridge');
+ assert.match(answer.text,/open when a compatible interface connects/);
+ assert.doesNotMatch(answer.text,/Open Claude Code in a terminal or in Claude Desktop/);
+ assert.equal(opens.length,1);
+ assert.equal(opens[0].id,'arbiter-rules');
+ const attach=p.hooks.find(([name])=>name==='session.attach').at(-1);
+ await attach(p.$,{surface:'desktop'},async()=>{placed=true;return {clientId:'desk'};});
+ await p.draw();
+ assert.ok(p.find('panel-inbox'));
+ assert.equal(opens.length,1,'the host retains the explicit open through attach, even when auto-open is pinned');
+ p.$.ui.open=async()=>({isPlaced:false,reason:'waiting for a narrower panel allocation'});
+ assert.match((await p.command('')).text,/panel is not visible yet/);
 });
 
 test('the command hint is true and follows a language chosen in the panel',async t=>{
