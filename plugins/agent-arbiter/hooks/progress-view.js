@@ -1,7 +1,7 @@
 import { t } from './i18n.js';
 import { runState } from './history-view.js';
 import { RUN_COLORS } from './visuals.js';
-import { COLORS, MIN_STRIP_WIDTH, STRIP_LEFT_COLUMNS, agentStripSvg, stripRow, svgOf, timelineGutterSvg, timelineGutterText, wrappedRows } from './visuals.js';
+import { COLORS, MIN_STRIP_WIDTH, STATUS_GLYPHS, STRIP_LEFT_COLUMNS, agentStripSvg, stripRow, svgOf, timelineGutterSvg, timelineGutterText, wrappedRows } from './visuals.js';
 
 const DAY_MS = 86400000;
 const decisionColor = state => state === 'open' ? COLORS.review :
@@ -97,7 +97,7 @@ function waitingRow(h, key, color, title, detail, buttons, strips, state) {
     ] });
   }
   return h.Box({ key, flexDirection: 'row', alignItems: 'center', gap: 1, children: [
-    dot(h, color, key + ':dot'),
+    state === 'detained' ? h.Text({ color, children: STATUS_GLYPHS.detained }) : dot(h, color, key + ':dot'),
     h.Box({ flexDirection: 'row', flexGrow: 1, flexShrink: 1, gap: 1, children: [
       h.Text({ maxLines: 1, wrap: 'truncate', children: title }),
       ...(detail ? [h.Text({ dimColor: true, maxLines: 1, wrap: 'truncate', children: detail })] : []),

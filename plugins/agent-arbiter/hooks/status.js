@@ -66,10 +66,21 @@ export function bandSnapshot(ctx) {
   snapshots.set(key, shown);
   return shown;
 }
+// A Desktop client can ask for the footer before the prompt or startup scan.
+export function loadBandSnapshot($, ctx) {
+  const snapshot = bandSnapshot(ctx);
+  if (!snapshot && !refreshes.has(keyOf(ctx))) void refreshStatus($, ctx);
+  return snapshot;
+}
+
+export function bandActive(ctx, snapshot) {
+  return snapshot?.active ?? (ctx.preferences.mode !== 'off' && !courtDisabled());
+}
+
 // Everything that waits for the person in this session: the footer and the menu show this one number.
 export function waitingCount(ctx) {
   const snapshot = bandSnapshot(ctx);
-  return !snapshot || snapshot.active === false ? 0 : snapshot.detained + snapshot.pending + pendingWaits(ctx).length;
+  return bandActive(ctx, snapshot) ? (snapshot?.detained ?? 0) + (snapshot?.pending ?? 0) + pendingWaits(ctx).length : 0;
 }
 export function forgetSnapshots() { snapshots.clear(); refreshes.clear(); }
 

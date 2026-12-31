@@ -35,16 +35,21 @@ test('a new detention shows in the band once, flashes, and Open goes to it witho
   await settle(() => toasts.length > 0)
   expect(toasts.at(-1)).toContain('1 agent(s) locked')
 
-  // Desktop's compact footer shows a colored icon and count alongside the current mode.
+  // The Desktop footer renders the button label even when it drops custom art.
   const footer = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'SessionMode', props: { modes: [] } })
-  expect((await footer.find({ key: 'arbiter-footer-jail' }))?.props.label).toBe('1 locked')
-  expect((await footer.find({ type: 'Text', text: '1' }))?.props.color).toBe('#F76E72')
-  const icons = await footer.findAll({ type: 'Svg' })
-  expect(icons.map(icon => icon.props.alt)).toEqual(['Mode', '1 locked'])
-  expect(String(icons[1]?.props.source)).toContain('#F76E72')
+  expect((await footer.find({ key: 'arbiter-footer-jail' }))?.props.label).toBe('⊖ 1')
+  await footer.press({ key: 'arbiter-footer-jail' })
+  const locks = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await locks.find({ key: 'violation-filter' }))?.props.value).toBe('active')
+  await locks.unmount()
+  await footer.press({ key: 'arbiter-footer-mode' })
+  const settings = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await settings.find({ key: 'court-mode' })).toBeDefined()
+  await settings.unmount()
+  opened.length = 0
   await footer.unmount()
   const terminalFooter = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-  expect((await terminalFooter.find({ type: 'Text', text: '⛓ 1' }))?.text).toBe('⛓ 1')
+  expect((await terminalFooter.find({ type: 'Text', text: '⊖ 1' }))?.text).toBe('⊖ 1')
   expect(await terminalFooter.findAll({ type: 'Svg' })).toHaveLength(0)
   await terminalFooter.unmount()
   band = await $.ui.mount({ ...BAND, surface: 'desktop' })
@@ -76,7 +81,7 @@ test('a new detention shows in the band once, flashes, and Open goes to it witho
 
   // Closed by the person, the band stays closed until something new waits.
   band = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect((await band.find({ type: 'Text', text: '⛓' }))?.text).toBe('⛓')
+  expect((await band.find({ type: 'Text', text: '⊖' }))?.text).toBe('⊖')
   expect((await band.find({ key: 'band-toggle-jail' }))?.text).toContain('1 locked')
   await band.press({ key: 'band-hide' })
   expect(await band.find({ key: 'band-open' })).toBeUndefined()
@@ -92,7 +97,9 @@ test('the rule that stopped a call, and what came of it, shows under its row', a
   const row = (id: string) => ({ plugin: 'agent-arbiter', surface: 'desktop', component: 'ToolUse',
     props: { tool_use_id: id, tool: 'Write', input: {}, isRunning: false, isErrored: true, isInterrupted: false } } as const)
   let ui = await $.ui.mount(row('denied-call'))
-  expect((await ui.find({ type: 'Text', text: /⚖/ }))?.text).toBe('⚖ your rule · blocked by rule')
+  const note = await ui.find({ type: 'Text', text: /⚖/ })
+  expect(note?.text).toBe('⚖︎ your rule · blocked by rule')
+  expect(note?.props.color).toBe('#F7B74E')
   await ui.unmount()
   ui = await $.ui.mount(row('plain-call'))
   expect(await ui.find({ type: 'Text', text: /⚖/ })).toBeUndefined()
@@ -154,7 +161,7 @@ test('the inbox stays compact when clear and opens a detained agent’s docket',
   await $.tool.call({ tool: 'Write', agentId: 'j-child', tool_use_id: 'jw', file_path: '/fixture/secrets/key', content: 'x' })
   for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
   pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await pane.findAll({ type: 'Svg' })).map(graphic => graphic.props.alt)).toContain('Locked agents')
+  expect((await pane.find({ type: 'Text', text: '⊖ Locked agents' }))?.props.color).toBe('#F76E72')
   expect(await pane.find({ type: 'Text', text: 'You’re all caught up.' })).toBeUndefined()
   await pane.press({ key: 'overview-jail' })
   expect((await pane.find({ key: 'violation-filter' }))?.props.value).toBe('active')

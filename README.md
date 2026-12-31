@@ -111,7 +111,7 @@ Choose a mode under **Settings → Project**.
 
 The bar above the message box shows agent progress and background commands. Run `/arbiter status` for a summary of project activity and record health.
 
-On Claude Desktop, the footer shows the current mode, locked agents, and items waiting for you. Hover over an icon for details, or select the waiting count to open the Inbox.
+On Claude Desktop, the footer gives space to approvals first, followed by blocked agents, other waiting items, the current mode, and the token rate. Desktop truncates the end of the row when space is tight. Lower-priority items can appear as soon as an earlier item clears. Select approvals or other waiting items to open Inbox, or blocked agents to see active violations. Select the mode to open Project Settings or the token rate to open Global Settings. When Desktop restores an idle conversation, the footer appears once Claude starts its Code session.
 
 In the opened Agent and Session tasks lists, rows slide when work starts or finishes. New rows and the list height move together, including when Claude creates several tasks at once. Session tasks show active work first, followed by failures, pending work, and finished work.
 

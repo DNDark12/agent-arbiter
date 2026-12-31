@@ -15,12 +15,12 @@ import {projectLessons,shareLessons,withdrawShared,unshareLessons,openLibrary,LI
 import {pendingRuleBatches,decideRuleBatch,classifyReview,canClassifyReview,heldRules,saveReadyRules,rulesToSupply} from './rule-batches.js';
 import {ruleCatalogs,ruleLocations,removeAutoRule,exportRulesPreview,exportProjectRules,pendingRuleLines,acceptRuleLines,visibleLine} from './rule-files.js';
 import {reduceReviews,isUnseen,decideFinding,decideExemplar,judgeUsage,settlesReviews,JUDGE_MODEL,DAILY_TRIALS} from './judge.js';
-import {refreshStatus,diagnostics,bandSnapshot,soundsEnabled,showBand} from './status.js';
+import {refreshStatus,diagnostics,bandSnapshot,loadBandSnapshot,soundsEnabled,showBand} from './status.js';
 import {settleReviews} from './auto-review.js';
 import {changeProjectMode,changeGlobalConfig,globalConfig,purgeData,resetRules,forgetAnswers} from './panel-actions.js';
 import {courtDisabled,emergencyStopped,judging,masterIsEnabled} from './control-state.js';
 import {ROLES,roleOf} from './roles.js';
-import {COLORS,levelRow,markedRow,roleIcon,runningTime,stateMark,svgOf} from './visuals.js';
+import {COLORS,STATUS_GLYPHS,levelRow,markedRow,roleIcon,runningTime,stateMark,svgOf} from './visuals.js';
 import {quarantineProject} from './events.js';
 import {UNREAD,answeredSince,lostOrUnread,pruneProject,RETENTION_DAYS} from './retention.js';
 
@@ -32,7 +32,7 @@ const MENU_ICONS={
   inbox:['◉','<circle cx="7" cy="7" r="5"/><circle cx="7" cy="7" r="2" fill="currentColor" stroke="none"/>'],
   citizens:['◎','<circle cx="7" cy="4.5" r="2.2"/><path d="M2.5 12v-.5a4.5 3 0 0 1 9 0v.5"/>'],
   violations:['⚠︎','<path d="M7 2 1.4 11.7h11.2L7 2Zm0 3.6v2.5m0 1.8h.01"/>'],
-  rules:['⚖︎',SCALES],
+  rules:[STATUS_GLYPHS.rule,SCALES],
   settings:['⚙︎','<circle cx="7" cy="7" r="3.7"/><circle cx="7" cy="7" r="1.2"/><path d="M7 1.5v1.8m0 7.4v1.8M1.5 7h1.8m7.4 0h1.8m-9.4-3.9 1.3 1.3m5.2 5.2 1.3 1.3m0-7.8-1.3 1.3m-5.2 5.2-1.3 1.3"/>'],
 };
 const AGENT_SECTIONS=['history','scores','lessons','reviews','ruleBatches'];
@@ -1158,6 +1158,7 @@ function focusOn(state,focus){
   // So does a run that began before /clear.
   if(['project-inbox','project-jail','progress'].includes(focus?.kind) || focus?.earlier)state.scope='project';
   if(focus==='jail' || focus?.kind==='project-jail')Object.assign(state,{tab:'violations',violationFilter:'active',pages:{...state.pages,violations:0}});
+  if(focus?.kind==='settings')state.settingsSection=focus.section;
   if(focus?.kind==='progress')Object.assign(state,{tab:'progress',progressKind:focus.key,pages:{...state.pages,progress:0}});
   // A run pressed in the band: its session's timeline, at that run.
   if(focus?.kind==='run' || focus?.kind==='checklist')Object.assign(state,{tab:'citizens',agentSection:'history',historySession:focus.sessionId,
@@ -1181,8 +1182,9 @@ async function inboxView($,h,ctx,state,settings){
   ]});
   return h.Box({key:'panel-inbox',flexDirection:'column',gap:1,children:[
     ...(waits.length || detained.length || needsReview?[h.Text({bold:true,children:t('progress.waiting')})]:[]),
-    ...waits.map(wait=>h.Text({key:'wait:'+wait.key,children:t('progress.wait.'+wait.kind,{time:durationText(Date.now()-wait.startedAt)})})),
-    ...(detained.length?[section('other',t('overview.detained'),{detained:true}),
+    ...waits.map(wait=>h.Text({key:'wait:'+wait.key,color:COLORS.review,
+      children:`${wait.kind==='approval'?STATUS_GLYPHS.approval:STATUS_GLYPHS.waiting} ${t('progress.wait.'+wait.kind,{time:durationText(Date.now()-wait.startedAt)})}`})),
+    ...(detained.length?[h.Text({bold:true,color:COLORS.jail,children:`${STATUS_GLYPHS.detained} ${t('overview.detained')}`}),
       ...detained.slice(0,3).map(record=>h.Box({key:'inbox-detention:'+record.id,flexDirection:'row',gap:1,alignItems:'center',children:[
         h.Box({flexGrow:1,flexShrink:1,minWidth:0,children:[h.Text({
           children:record.who+' · '+t('progress.waitAge',{time:durationText(Date.now()-record.at)})})]}),
@@ -1302,7 +1304,11 @@ export function registerRulesPane(on,failures=()=>0){
     // A Desktop client can attach after startup, including when reopening a session.
     try{await registerCommand($);}catch{ /* An unavailable registry must not stop the attach. */ }
     // Opening may wait for a render from the client, which needs the attach reply.
-    try{void maybeOpenPinnedPane($,await observationContext($),true);}catch{ /* Retry at the prompt. */ }
+    try{
+      const ctx=await observationContext($);
+      loadBandSnapshot($,ctx);
+      void maybeOpenPinnedPane($,ctx,true);
+    }catch{ /* Retry at the prompt. */ }
     return result;
   });
   on('ui.close',{id:PANE},async($,e,next)=>{
