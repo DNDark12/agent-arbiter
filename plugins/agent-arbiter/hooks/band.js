@@ -5,7 +5,7 @@ import { observationContext } from './context.js';
 import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { lockedOfKind, lockedRuns, maybeOpenPinnedPane, openRulesPane, shownError } from './rules-pane.js';
-import { bandActive, bandAgents, bandSnapshot, hideBand, loadBandSnapshot, showBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
+import { bandActive, bandAgents, bandSnapshot, hideBand, loadBandSnapshot, showBand, refreshStatus, revealNewChecklist, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
 import { backgroundCommands, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
 import { cellsOf as lengthOf, clipCells, BUTTON_COLUMNS, COLORS, MIN_STRIP_WIDTH, RUN_COLORS, STATE_GLYPHS, STATUS_GLYPHS, STRIP_LEFT_COLUMNS, STRIP_WORDS_COLUMNS, agentStripSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, stripRow, svgOf, textWidth } from './visuals.js';
@@ -16,7 +16,7 @@ import { readProjectShared } from './events.js';
 import { disciplineState, releaseViolations, runRecord } from './discipline.js';
 import { withdrawShared } from './lessons.js';
 import { checklistSummary } from './checklist.js';
-import { drawBandMotion, prepareBandMotion, retainBandMotion, settleBandMotion } from './band-motion.js';
+import { drawBandMotion, hasBandMotionRows, prepareBandMotion, retainBandMotion, settleBandMotion } from './band-motion.js';
 
 // Session id -> the context it was last drawn with, for a menu that cannot wait for a full one.
 const contexts = new Map();
@@ -438,7 +438,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
 // The session's tasks under their bar, as the agents are: a mark for each state, and the time at the right.
 function taskList(h, surface, tasks, width, now, effects, svgScope, { more, onMore, motion }) {
   const left = Math.round(trackPixels(surface, STRIP_LEFT_COLUMNS)), stripWidth = Math.min(4096, width) - left;
-  const Svg = stripWidth >= MIN_STRIP_WIDTH ? svgOf(h, surface) : null, desktop = Boolean(Svg && surface === 'desktop');
+  const Svg = stripWidth >= MIN_STRIP_WIDTH ? svgOf(h, surface) : null, desktop = surface === 'desktop';
   const draw = task => {
     if (!task) {
       const button = h.Button({ key: 'band-more', label: t('band.showDetails'), plain: true, onPress: onMore });
@@ -551,13 +551,18 @@ export function registerBand(on) {
       if (e.surface === 'desktop') retainBandMotion(ctx.sessionId);
       tick($, false); return next(e);
     }
-    const snapshot = loadBandSnapshot($, ctx);
-    if (!snapshot) return next(e);
-    if (snapshot.hidden) {
+    const stored = loadBandSnapshot($, ctx);
+    if (!stored) return next(e);
+    const snapshot = e.surface === 'desktop' && maxRows > 1 ? revealNewChecklist(ctx, stored) : stored;
+    const h = $.ui.resolve(e), Svg = svgOf(h, e.surface), effects = ctx.preferences.effects !== false;
+    const animates = e.surface === 'desktop' && maxRows > 1 && effects && h.Client && Svg;
+    const now = Date.now(), rows = sessionRows(snapshot, ctx, now);
+    const closing = animates && !snapshot.selected
+      ? rows.find(row => ['agents', 'checklist'].includes(row.key) && hasBandMotionRows(ctx.sessionId, row.key)) : null;
+    if (snapshot.hidden && !closing) {
       if (e.surface === 'desktop') retainBandMotion(ctx.sessionId);
       tick($, false); return next(e);
     }
-    const now = Date.now(), rows = sessionRows(snapshot, ctx, now);
     // Commands by themselves stand close together under one picture, folded or open.
     const plainList = rows.every(row => row.command);
     if (plainList) rows.forEach((row, index) => { row.follows = index > 0; });
@@ -571,14 +576,12 @@ export function registerBand(on) {
       if (e.surface === 'desktop') retainBandMotion(ctx.sessionId);
       tick($, false); redrawAt($, null); return next(e);
     }
-    const h = $.ui.resolve(e);
     tick($, !h.Client && (commands.length > 0 || agents.some(agent => agent.status === 'running')));
     const ended = ctx.preferences.autoCloseChecklist === true ? rows.find(row => row.key === 'checklist')?.endedAt ?? null : null;
     const nextChange = Math.min(ended === null ? Infinity : ended + CHECKLIST_CLOSE_MS, ...commands.map(row => row.changesAt));
     redrawAt($, Number.isFinite(nextChange) ? nextChange : null);
     const expanded = Boolean(snapshot.expanded);
-    const selected = rows.find(row => row.key === snapshot.selected);
-    const Svg = svgOf(h, e.surface);
+    const selected = rows.find(row => row.key === snapshot.selected) ?? closing;
     // In a terminal the actions are words where the widest row leaves room, and each has a key
     // while the band has the keyboard. Letters only: a bare digit would be taken from an empty prompt.
     const listed = !compact.command ? [compact] : commands.slice(0, Math.min(MAX_COMMAND_ROWS, maxRows))
@@ -645,7 +648,7 @@ export function registerBand(on) {
     }
     if (desktopAgentHeader && layout.trackColumns) {
       layout.desktopAgentHeader = true;
-      if (selected) layout.agentTrackLeft = BAND_ICON_PX + Math.round(trackPixels(e.surface, layout.labelColumns + 2));
+      if (selected || visible[0].key === 'checklist') layout.agentTrackLeft = BAND_ICON_PX + Math.round(trackPixels(e.surface, layout.labelColumns + 2));
     }
     const tail = h.Box({ key: 'actions', flexDirection: 'row', gap: worded ? 2 : 1, flexShrink: 0,
       ...(layout?.desktopAgentHeader ? { position: 'absolute', top: 0, right: 0, bottom: 0,
@@ -654,26 +657,30 @@ export function registerBand(on) {
       icon('band-open', '↗', open),
       icon('band-hide', '×', () => hideBand($, ctx)),
     ] });
-    const room = maxRows - 1, effects = ctx.preferences.effects !== false;
+    const room = maxRows - 1;
     const stripEdge = layout?.agentTrackLeft ? layout.agentTrackLeft + Math.round(trackPixels(e.surface, layout.trackColumns))
       : trackPixels(e.surface, columns - BUTTON_COLUMNS);
-    const kind = e.surface === 'desktop' && room > 0 && effects && h.Client && Svg &&
-      ['agents', 'checklist'].includes(selected?.key) ? selected.key : null;
-    if (e.surface === 'desktop') retainBandMotion(ctx.sessionId, kind);
+    const kind = animates && ['agents', 'checklist'].includes(selected?.key) ? selected.key : null;
+    const replaces = e.surface === 'desktop' && retainBandMotion(ctx.sessionId, kind);
+    let sliding = false;
     const motion = kind ? (entries, draw) => {
-      const state = prepareBandMotion($, ctx.sessionId, kind, stripEdge + ':' + room, entries);
-      return !state.failed && drawBandMotion(h, kind, state, draw);
+      const state = prepareBandMotion($, ctx.sessionId, kind, stripEdge + ':' + room, entries, !replaces);
+      sliding = !state.failed;
+      return sliding && drawBandMotion(h, kind, state, draw);
     } : undefined;
-    const strips = selected?.key === 'agents'
+    // A sliding list brings the space under the bar with it.
+    const under = list => h.Box({ flexDirection: 'column', ...(e.surface === 'desktop' && !sliding ? { gap: 'xs' } : {}), children: [
+      ...(sliding ? [h.Box({ key: 'band-bars', flexDirection: 'column', gap: 'xs', children: bars })] : bars), ...list] });
+    const strips = closing?.key === 'agents' ? [motion([], () => null)].filter(Boolean) : selected?.key === 'agents'
       ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects, { svgScope: layout?.svgScope, commands, motion }) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
       row.command ? null : () => selectBandProgress($, ctx, row.key), layout, effects));
     if (cut && !selected) bars.push(h.Box({ key: 'band-rest', paddingLeft: STRIP_LEFT_COLUMNS, children: [
       icon('band-more-rows', t('band.moreRows', { count: rows.length - visible.length }), () => setBandExpanded($, ctx, 'all'))] }));
     if (!selected || room < 1) return h.Box({ flexDirection: 'column', gap, children: bars });
-    if (selected.key === 'agents') return h.Box({ flexDirection: 'column', ...(e.surface === 'desktop' ? { gap: 'xs' } : {}), children: [...bars, ...strips] });
+    if (selected.key === 'agents') return under(strips);
     if (selected.key === 'checklist') {
-      const tasks = snapshot.checklist.tasks, more = tasks.length > room, shown = room - Number(more);
+      const tasks = closing ? [] : snapshot.checklist.tasks, more = tasks.length > room, shown = room - Number(more);
       // Desktop groups by state, keeping plan order within each group. The
       // other surfaces keep the plan in order and show the currently active part.
       const current = tasks.findIndex(task => task.status === 'in_progress');
@@ -681,8 +688,7 @@ export function registerBand(on) {
       const visibleTasks = e.surface === 'desktop'
         ? [...tasks].sort((a, b) => TASK_PRIORITY[a.status] - TASK_PRIORITY[b.status]).slice(0, shown)
         : tasks.slice(first, first + shown);
-      return h.Box({ flexDirection: 'column', ...(e.surface === 'desktop' ? { gap: 'xs' } : {}), children: [...bars,
-        taskList(h, e.surface, visibleTasks, stripEdge, now, effects, layout?.svgScope, { more, onMore: openChecklist, motion })] });
+      return under([taskList(h, e.surface, visibleTasks, stripEdge, now, effects, layout?.svgScope, { more, onMore: openChecklist, motion })]);
     }
     if (selected.key === 'waits') return h.Box({ flexDirection: 'column', children: bars });
     const detail = bandDetail(h, selected.key, bandDetailModel(snapshot, selected.key), room, {

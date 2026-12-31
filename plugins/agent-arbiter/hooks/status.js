@@ -95,8 +95,9 @@ async function followRounds($, ctx, key) {
 
 // Counts again, redraws the band, and says so once when something new waits.
 // Returns the one-line summary, or null when nothing waits. Never throws.
-export async function refreshStatus($, ctx) {
-  const key = keyOf(ctx), refresh = Symbol();
+export async function refreshStatus($, ctx, newChecklistRevision = 0) {
+  const key = keyOf(ctx);
+  const refresh = { checklistReveal: Math.max(newChecklistRevision, refreshes.get(key)?.checklistReveal ?? 0) };
   refreshes.set(key, refresh);
   try {
     // The gate goes on with damaged settings, so what it locks is counted with the same ones.
@@ -126,7 +127,8 @@ export async function refreshStatus($, ctx) {
     if (refreshes.get(key) !== refresh) return null;
     const previous = bandSnapshot(ctx), now = Date.now();
     const detainedAt = previous && counts.detained > previous.detained ? now : previous?.detainedAt ?? 0;
-    snapshots.set(key, { ...counts, recentReviews, detainedRecords, agents, checklist, active, detainedAt,
+    const checklistReveal = active && settings.checklist ? Math.max(previous?.checklistReveal ?? 0, refresh.checklistReveal) : 0;
+    snapshots.set(key, { ...counts, recentReviews, detainedRecords, agents, checklist, checklistReveal, active, detainedAt,
       expanded: previous?.expanded ?? false, selected: previous?.selected ?? null,
       hidden: previous?.hidden && counts.detained <= previous.detained && counts.pending <= previous.pending, hiddenWaits: previous?.hiddenWaits ?? [] });
     if (snapshots.size > 40) snapshots.delete(snapshots.keys().next().value);
@@ -141,6 +143,18 @@ export async function refreshStatus($, ctx) {
     return counts.detained || counts.pending ? t('statusline', counts) : null;
   } catch { return null; }
   finally { if (refreshes.get(key) === refresh) refreshes.delete(key); }
+}
+
+// A live creation opens the Desktop list once. Restoring the ledger and status-only changes leave the selection alone.
+export function revealNewChecklist(ctx, snapshot) {
+  if (!snapshot.checklistReveal || !(snapshot.checklist?.revision >= snapshot.checklistReveal)) return snapshot;
+  const next = { ...snapshot, checklistReveal: 0 };
+  if (!snapshot.selected && snapshot.checklist.tasks.some(task => task.status === 'pending' || task.status === 'in_progress')) {
+    next.selected = 'checklist';
+    next.hidden = false;
+  }
+  snapshots.set(keyOf(ctx), next);
+  return next;
 }
 
 // The band's list of bars, or only the one that matters most. expanded: true for as many

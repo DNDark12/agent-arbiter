@@ -113,7 +113,7 @@ Thanh phía trên ô nhập hiện tiến độ agent và các lệnh chạy n�
 
 Trên Claude Desktop, footer ưu tiên yêu cầu cấp quyền, rồi đến agent bị chặn, các mục chờ khác, chế độ hiện tại và tốc độ token. Desktop cắt phần cuối khi thiếu chỗ. Mục ưu tiên thấp hơn có thể hiện ngay khi mục phía trước được xử lý. Bấm vào yêu cầu cấp quyền hoặc mục chờ để mở Hộp thư, hoặc bấm vào số agent bị chặn để xem vi phạm đang hiệu lực. Bấm vào chế độ để mở Cài đặt dự án, hoặc tốc độ token để mở Cài đặt chung. Khi Desktop mở lại một cuộc trò chuyện đang ở trạng thái nghỉ, footer hiện sau khi Claude khởi động phiên Code.
 
-Khi mở danh sách Agent hoặc Việc của phiên, các dòng trượt khi việc bắt đầu hoặc kết thúc. Dòng mới và chiều cao khung chuyển động cùng lúc, kể cả khi Claude tạo nhiều việc một lượt. Việc của phiên ưu tiên việc đang làm, rồi đến việc thất bại, chưa làm và đã kết thúc.
+Khi mở danh sách Agent hoặc Việc của phiên, các dòng trượt khi việc bắt đầu hoặc kết thúc. Dòng mới và chiều cao khung chuyển động cùng lúc, kể cả khi Claude tạo nhiều việc một lượt. Trên Desktop, việc mới tự mở danh sách Việc của phiên đang thu gọn. Cả hai danh sách đều trượt ra khi mở và trượt vào khi đóng, bấm lại giữa chừng thì đổi chiều ngay. Việc của phiên ưu tiên việc đang làm, rồi đến việc thất bại, chưa làm và đã kết thúc.
 
 Bấm **×** để ẩn thanh hoặc chọn **Hiện thanh trạng thái** trong `/arbiter` để mở lại. Muốn xem danh sách đầu việc của Claude, bật **Việc của phiên** trong **Cài đặt → Project**.
 

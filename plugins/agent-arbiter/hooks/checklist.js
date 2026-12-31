@@ -211,9 +211,11 @@ export function saveChecklist($, ctx, id, wanted) {
     await emit($, ctx, null, 'progress.tasks', operationId, { revision, operationId, operation });
     redrawActivity($);
     const before = checklistSummary(state), after = checklistSummary(updated);
+    const existingIds = new Set(live ? state.tasks.map(task => task.id) : []);
+    const addedWork = updated.tasks.some(task => (task.status === 'pending' || task.status === 'in_progress') && !existingIds.has(task.id));
     const chime = after.endedAt !== null && before.endedAt === null ? 'checklist-done' :
       after.failed && !before.failed ? 'check-failed' : null;
-    return { ...updated, revision, chime };
+    return { ...updated, revision, chime, addedWork };
   });
   queues.set(scope, next);
   return next.finally(() => { if (queues.get(scope) === next) queues.delete(scope); });

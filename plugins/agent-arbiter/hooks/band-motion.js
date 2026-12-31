@@ -3,6 +3,12 @@
 // rows and opens the viewport. A sort-only move measures an out-of-flow ruler.
 const GAP = .4;
 const RULER = 20;
+// Desktop draws no Client shorter than one row. The ruler is always this much
+// taller than what it measures, and a margin takes that row back while it moves,
+// so a list can open from nothing and close to nothing. Desktop's unit of
+// vertical spacing is half a row.
+const FLOOR = 1;
+const FLOOR_MARGIN = -2;
 const lists = new Map();
 let sequence = 0;
 
@@ -15,12 +21,24 @@ function forget(key) {
   lists.delete(key);
 }
 
+// True when the list drawn now takes the place of another one.
 export function retainBandMotion(session, kind = '') {
-  for (const other of ['agents', 'checklist']) if (other !== kind) forget(keyOf(session, other));
+  let replaces = false;
+  for (const other of ['agents', 'checklist']) if (other !== kind) {
+    replaces ||= Boolean(kind) && hasBandMotionRows(session, other);
+    forget(keyOf(session, other));
+  }
+  return replaces;
+}
+
+export function hasBandMotionRows(session, kind) {
+  const state = lists.get(keyOf(session, kind));
+  return Boolean(state && !state.failed && (!state.settled || state.plan.targets.length));
 }
 
 function arrange(entries, previous = null) {
-  let height = 0, travel = 0;
+  // The space under the bar belongs to the list, or it would appear and go at once.
+  let height = entries.length ? GAP : 0, travel = 0;
   const targets = entries.map(entry => {
     const top = height;
     height += entry.height + GAP;
@@ -29,9 +47,12 @@ function arrange(entries, previous = null) {
   height = Math.max(0, height - GAP);
   const old = new Map(previous?.targets.map(row => [row.key, row]));
   const oldHeight = previous?.height ?? height;
+  const opening = previous && !old.size && height > 0;
+  const closing = old.size > 0 && !height;
   const rows = targets.map(row => {
     const before = old.get(row.key);
-    const from = before?.top ?? (previous && row.top < oldHeight ? row.top - row.height - GAP : row.top);
+    const from = opening ? row.top
+      : before?.top ?? (previous && row.top < oldHeight ? row.top - row.height - GAP : row.top);
     travel = Math.max(travel, Math.abs(row.top - from));
     return { ...row, from, entering: Boolean(previous && !before) };
   });
@@ -39,17 +60,17 @@ function arrange(entries, previous = null) {
     const leaving = [...old.values()].filter(oldRow => !targets.some(row => row.key === oldRow.key));
     const first = leaving[0]?.top ?? 0;
     for (const row of leaving) {
-      const top = height + row.top - first;
+      const top = closing ? row.top : height + row.top - first;
       travel = Math.max(travel, Math.abs(top - row.top));
       rows.push({ ...row, top, from: row.top, leaving: true });
     }
   }
   const growth = Math.abs(height - oldHeight), resized = growth > .001;
   const distance = Math.max(travel, growth);
-  const ms = previous && distance > .001 ? Math.min(560, Math.round((300 + 38 * distance) / 10) * 10) : 0;
+  const ms = previous && distance > .001 ? Math.min(320, Math.round((220 + 14 * distance) / 10) * 10) : 0;
   return {
-    targets, rows, height, resized: ms > 0 && resized, ms, seq: ++sequence,
-    from: ms ? oldHeight : height, to: ms && !resized ? height + RULER : height,
+    targets, rows, height, opening, closing, resized: ms > 0 && resized, ms, seq: ++sequence,
+    from: FLOOR + (ms ? oldHeight : height), to: FLOOR + (ms && !resized ? height + RULER : height),
   };
 }
 
@@ -72,29 +93,40 @@ export function settleBandMotion($, session, kind, seq, failed = false) {
   invalidate($);
 }
 
-export function prepareBandMotion($, session, kind, layout, entries) {
+export function prepareBandMotion($, session, kind, layout, entries, opening = false) {
   const key = keyOf(session, kind);
   let state = lists.get(key);
+  let started = false;
   if (!state || state.layout !== layout) {
     forget(key);
-    state = { layout, plan: arrange(entries), settled: true, failed: state?.failed };
+    const plan = arrange(entries, opening && !state ? { targets: [], height: 0 } : null);
+    state = { layout, plan, settled: !plan.ms, failed: state?.failed };
+    started = !state.settled;
     lists.set(key, state);
     if (lists.size > 40) forget(lists.keys().next().value);
+  } else if (!state.settled && (state.plan.opening && !entries.length || state.plan.closing && entries.length)) {
+    // Pressed again on the way: turn back from the height it has reached.
+    cancel(state);
+    const previous = state.plan;
+    state.plan = arrange(entries, entries.length ? { targets: [], height: 0 } : previous);
+    state.plan.turned = true;
+    started = true;
   } else if (state.settled) {
     const previous = state.plan;
     const changed = !sameLayout(entries, previous.targets);
     if (changed || previous.ms) {
       state.plan = arrange(entries, changed && !state.failed ? previous : null);
       state.settled = !state.plan.ms;
-      if (!state.settled) {
-        const seq = state.plan.seq;
-        try {
-          state.timer = $.clock.after(state.plan.ms + 600, () => {
-            if (state.plan.seq === seq && !state.settled) settleBandMotion($, session, kind, seq, true);
-          });
-        } catch { /* The next draw can settle it. */ }
-      }
+      started = !state.settled;
     }
+  }
+  if (started) {
+    const seq = state.plan.seq;
+    try {
+      state.timer = $.clock.after(state.plan.ms + 1000, () => {
+        if (state.plan.seq === seq && !state.settled) settleBandMotion($, session, kind, seq, true);
+      });
+    } catch { /* The next draw can settle it. */ }
   }
   const latest = new Map(entries.map(row => [row.key, row]));
   // Status and time can update while the current layout finishes. Keep the last
@@ -132,6 +164,11 @@ function positionOnRuler(h, key, { share, top }, height, children, clip = false)
 }
 
 function drawMotionRows(h, plan, drawRow) {
+  // At rest, and while a list opens or closes, the rows stay fixed to the bar and
+  // only the edge moves. Rows placed one by one on the ruler would each round to
+  // a pixel of their own and shake.
+  if (plan.opening || plan.closing || !plan.ms) return plan.rows.map(row => h.Box({ key: 'motion-stack-row:' + row.key,
+    position: 'absolute', left: 0, right: 0, top: row.top, height: row.height, children: [drawRow(row.value)] }));
   const positions = plan.rows.map(row => {
     const position = offset(plan, row.from, row.top);
     return { ...row, position, start: position.top + position.share * plan.from / 100 };
@@ -140,7 +177,7 @@ function drawMotionRows(h, plan, drawRow) {
   const drawGap = (group, above, below, topEnd, bottomEnd) => {
     const key = group[0].key;
     const top = offset(plan, Math.max(0, ...above.map(row => row.start + row.height)), topEnd, 1);
-    const bottom = offset(plan, Math.min(plan.from, ...below.map(row => row.start)), bottomEnd, -1);
+    const bottom = offset(plan, Math.min(plan.from - FLOOR, ...below.map(row => row.start)), bottomEnd, -1);
     // Intersect two ruler-high clips. The first starts at the top edge of
     // the gap, and the second ends at its bottom edge. Both clips keep the
     // same ruler scale for the native strips they contain.
@@ -183,11 +220,11 @@ export function drawBandMotion(h, kind, state, drawRow) {
   const { plan } = state;
   const rows = drawMotionRows(h, plan, drawRow);
   return h.Box({ key: kind === 'agents' ? 'agent-strips' : 'progress-tree-checklist', width: '100%',
-    position: 'relative', overflow: 'hidden', ...(plan.resized ? {} : { height: plan.height }), children: [
+    position: 'relative', overflow: 'hidden', flexDirection: 'column', ...(plan.resized ? {} : { height: plan.height }), children: [
       h.Box({ key: 'band-ruler:' + kind, width: '100%', flexDirection: 'column',
-        ...(plan.resized ? { position: 'relative' } : { position: 'absolute', top: 0, left: 0, right: 0 }), children: [
+        ...(plan.resized ? { position: 'relative', flexShrink: 0, marginBottom: FLOOR_MARGIN } : { position: 'absolute', top: 0, left: 0, right: 0 }), children: [
           h.Client({ key: 'band-motion:' + kind, module: './band-motion-client.js', width: '100%',
-            props: { seq: plan.seq, ms: plan.ms, from: plan.from, to: plan.to } }),
+            props: { seq: plan.seq, ms: plan.ms, from: plan.from, to: plan.to, ...(plan.turned ? { turned: true } : {}) } }),
           h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, children: rows }),
         ] }),
     ] });

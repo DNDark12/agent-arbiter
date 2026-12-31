@@ -113,7 +113,7 @@ The bar above the message box shows agent progress and background commands. Run 
 
 On Claude Desktop, the footer gives space to approvals first, followed by blocked agents, other waiting items, the current mode, and the token rate. Desktop truncates the end of the row when space is tight. Lower-priority items can appear as soon as an earlier item clears. Select approvals or other waiting items to open Inbox, or blocked agents to see active violations. Select the mode to open Project Settings or the token rate to open Global Settings. When Desktop restores an idle conversation, the footer appears once Claude starts its Code session.
 
-In the opened Agent and Session tasks lists, rows slide when work starts or finishes. New rows and the list height move together, including when Claude creates several tasks at once. Session tasks show active work first, followed by failures, pending work, and finished work.
+In the opened Agent and Session tasks lists, rows slide when work starts or finishes. New rows and the list height move together, including when Claude creates several tasks at once. On Desktop, creating tasks also opens a collapsed Session tasks list. Either list slides open and closed, and pressing it again on the way turns it back. Session tasks show active work first, followed by failures, pending work, and finished work.
 
 Press **×** to hide the band, or **Show progress band** in `/arbiter` to bring it back. To see Claude’s task list, enable **Session tasks** in **Settings → Project**.
 

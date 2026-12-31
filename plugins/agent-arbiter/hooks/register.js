@@ -231,7 +231,7 @@ async function recordChecklist($, ctx, key, op) {
   const result = await saveChecklist($, ctx, key, op);
   if (ctx.preferences.progressSounds && result.chime) chime($, result.chime);
   const summary = checklistSummary(result);
-  await refreshStatus($, ctx);
+  await refreshStatus($, ctx, result.addedWork ? result.revision : 0);
   return summary;
 }
 

@@ -151,29 +151,49 @@ for (const tier of ['prepend', 'append'] as const satisfies readonly PluginTier[
   }
 }
 
-test('a native desktop plan batch grows the open checklist in one slide and promotes the next task', async ($, on) => {
+test('the first Desktop plan opens from empty and later batches grow the same checklist', async ($, on) => {
   const w = world(on)
+  mock.clock(on)
   w.files.set(await config(), JSON.stringify({ mode: 'observe', checklist: true, effects: true }))
   on('tool.call', () => ({ result: 'shown' }))
   const plan = (id: string, fields: Record<string, unknown>) => $.tool.call({
     tool: 'mcp__ccd_turn__update_plan', tool_use_id: id, ...fields,
   } as any)
   const first = { content: 'Read plan fixture', status: 'in_progress' }
-  await plan('one-native-task', { items: [first] })
   const ui = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'AbovePrompt', props: band })
-  await ui.key({ in: 'band-toggle-checklist', key: 'return' })
+  expect(await ui.find({ key: 'band-toggle-checklist' })).toBeUndefined()
   const motion = 'band-motion:checklist'
-  expect(await ui.find({ key: motion })).toBeDefined()
-  const height = async () => (await ui.drawn({ in: motion })).props.height as number
+  // Desktop draws no Client under one row, so the ruler carries one more row than the list takes.
+  const height = async () => (await ui.drawn({ in: motion })).props.height - 1
+  const initial = [first, ...['Fixture B', 'Fixture C', 'Fixture D'].map(content => ({ content, status: 'pending' }))]
+  await plan('first-native-plan', { items: initial })
+  expect(await ui.find({ key: 'band-toggle-checklist' })).toBeDefined()
+  expect(await height()).toBe(0)
+  expect(Object.keys(await visibleMotionRows(ui, 0))).toEqual([])
+  const openingPlan = (await ui.find({ key: motion })).props.props
+  expect(openingPlan.from).toBe(1)
+  expect(openingPlan.ms).toBeLessThanOrEqual(320)
+  const ruler = (await ui.find({ key: 'progress-tree-checklist' })).children[0]
+  expect(ruler.props.marginBottom).toBe(-2)
+  await ui.advance(16)
+  expect(await height()).toBeGreaterThan(0)
+  await ui.advance(16)
+  const opening = await height()
+  expect(opening).toBeGreaterThan(0)
+  expect(Object.keys(await visibleMotionRows(ui, opening))).toEqual(['Read plan fixture · Running'])
+  await ui.advance(500)
+  await ui.advance(32)
   const start = await height()
+  expect(start).toBeGreaterThan(opening)
   await plan('batch-native-tasks', { items: [
-    first, ...['Fixture B', 'Fixture C', 'Fixture D', 'Fixture E'].map(content => ({ content, status: 'pending' })),
+    ...initial, { content: 'Fixture E', status: 'pending' },
   ] })
   expect(await height()).toBe(start)
   await ui.advance(160)
   const halfway = await height()
   expect(halfway).toBeGreaterThan(start)
   await ui.advance(500)
+  await ui.advance(32)
   const expanded = await height()
   expect(expanded).toBeGreaterThan(halfway)
   expect((await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)).toEqual(expect.arrayContaining([
@@ -181,9 +201,36 @@ test('a native desktop plan batch grows the open checklist in one slide and prom
   ]))
   await plan('native-promotion', { done: [1], start: 2 })
   await ui.advance(600)
+  await ui.advance(32)
   const items = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => alt.includes('Fixture') || alt.includes('Read plan fixture'))
   expect(items[0]).toBe('Fixture B · Running')
   expect(items.at(-1)).toBe('Read plan fixture · Done')
+  const fullHeight = await height()
+  await ui.key({ in: 'band-toggle-checklist', key: 'return' })
+  expect(await height()).toBe(fullHeight)
+  await ui.advance(160)
+  const closing = await height()
+  expect(closing).toBeLessThan(fullHeight)
+  expect(closing).toBeGreaterThan(0)
+  await ui.advance(144)
+  expect(await height()).toBeLessThan(.1)
+  expect(Object.keys(await visibleMotionRows(ui, closing))).not.toContain('Read plan fixture · Done')
+  await ui.advance(500)
+  await ui.advance(32)
+  await plan('native-next-promotion', { done: [2], start: 3 })
+  expect(await ui.find({ key: 'progress-tree-checklist' })).toBeUndefined()
+  await ui.key({ in: 'band-toggle-checklist', key: 'return' })
+  expect(await height()).toBe(0)
+  await ui.advance(700)
+  await ui.advance(32)
+  expect(await height()).toBe(fullHeight)
+  await ui.press({ key: 'band-hide' })
+  expect(await height()).toBe(fullHeight)
+  await ui.advance(160)
+  expect(await height()).toBeLessThan(fullHeight)
+  await ui.advance(500)
+  await ui.advance(32)
+  expect(await ui.find({ key: 'band-toggle-checklist' })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -200,10 +247,11 @@ async function checklistMotionFixture($: any, on: any) {
   await plan('motion-initial', [active, finished])
   const ui = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'AbovePrompt',
     props: { ...band, maxRows: 9 } })
-  await ui.key({ in: 'band-toggle-checklist', key: 'return' })
+  await ui.advance(600)
+  await ui.advance(32)
   const motion = 'band-motion:checklist'
   const phase = async () => (await ui.find({ key: motion })).props.props
-  const height = async () => (await ui.drawn({ in: motion })).props.height
+  const height = async () => (await ui.drawn({ in: motion })).props.height - 1
   const order = async () => (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => /^[A-Z]: /.test(alt))
   return { ui, motion, item, plan, active, finished, phase, height, order }
 }
@@ -216,12 +264,19 @@ function motionSvg(node: any): string | undefined {
   }
 }
 
-async function visibleMotionRows(ui: any, ruler: number) {
+async function visibleMotionRows(ui: any, height: number) {
+  const ruler = height + 1
   const list = await ui.find({ key: 'progress-tree-checklist' })
   const frame = list.children[0].children[1]
   const ranges: Record<string, [number, number]> = {}
   const at = (nodes: any[], origin: number, clipTop: number, clipBottom: number) => {
     for (const node of nodes) {
+      if (String(node.props.key ?? node.key).startsWith('motion-stack-row:')) {
+        const key = motionSvg(node)?.split(':')[0]
+        const top = Math.max(clipTop, node.props.top), bottom = Math.min(clipBottom, node.props.top + node.props.height)
+        if (key && bottom - top > .001) ranges[key] = [top, bottom]
+        continue
+      }
       const [spacer, anchor] = node.children
       const ratio = Number.parseInt(spacer.props.height, 10) / 100
       const box = anchor.children[0]
@@ -229,13 +284,14 @@ async function visibleMotionRows(ui: any, ruler: number) {
         ? ruler * (1 - ratio) - (anchor.props.height === '100%' ? ruler : 0) : ruler * ratio)
       const end = start + (box.props.height === '100%' ? ruler : box.props.height)
       const top = Math.max(clipTop, start), bottom = Math.min(clipBottom, end)
-      if (String(node.props.key ?? node.key).startsWith('motion-row:')) {
+      const keyName = String(node.props.key ?? node.key)
+      if (keyName.startsWith('motion-row:')) {
         const key = motionSvg(box)?.split(':')[0]
         if (key && bottom - top > .001) ranges[key] = [top, bottom]
       } else if (bottom - top > .001) at(box.children, start, top, bottom)
     }
   }
-  at(frame.children, 0, 0, list.props.height ?? ruler)
+  at(frame.children, 0, 0, list.props.height ?? height)
   return ranges
 }
 
@@ -265,8 +321,8 @@ test('three desktop plan updates mid-slide keep the current frame and animate on
   const first = await phase()
   await ui.advance(112)
   const currentHeight = await height()
-  expect(currentHeight).toBeGreaterThan(first.from)
-  expect(currentHeight).toBeLessThan(first.to)
+  expect(currentHeight).toBeGreaterThan(first.from - 1)
+  expect(currentHeight).toBeLessThan(first.to - 1)
   await plan('motion-middle', [active, item('B: first'), item('D: intermediate'), finished])
   await plan('motion-latest', [item(active.content, 'completed'), item('B: first', 'in_progress'),
     item('E: latest'), item('F: latest'), item('G: latest'), finished])

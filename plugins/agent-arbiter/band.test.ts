@@ -1,4 +1,4 @@
-import { test, expect } from 'claude-code/testing'
+import { test, expect, mock } from 'claude-code/testing'
 import { world } from './testing/world'
 import { digest } from './hooks/ledger.js'
 
@@ -119,6 +119,7 @@ test('the right-click menu opens the panel in place', async ($, on) => {
 
 test('a list too long for the band opens to every row, and each row answers its own press', async ($, on) => {
   const w = world(on)
+  mock.clock(on)
   w.files.set(await preferences(), JSON.stringify({ checklist: true, rules: [{ id: 'user:secret', action: 'file.write', target: 'secrets/**', effect: 'jail' }] }))
   on('agent.spawn', () => ({ agentId: 'j-child', model: 'sonnet' }))
   on('tool.call', () => ({ result: 'ran' }))
@@ -134,7 +135,11 @@ test('a list too long for the band opens to every row, and each row answers its 
   for (let n = 0; n < 40; n++) await new Promise(resolve => setTimeout(resolve, 2))
   await band.unmount()
   band = await $.ui.mount(small)
+  await band.advance(700)
+  await band.advance(32)
   await band.press({ key: 'band-list' })
+  await band.advance(600)
+  await band.advance(32)
   expect(await band.find({ key: 'band-toggle-checklist' })).toBeUndefined()
   expect((await band.find({ key: 'band-more-rows' }))?.props.label).toBe('+2 more')
   await band.press({ key: 'band-more-rows' })
@@ -285,6 +290,7 @@ test('a background command shows in the band by name and running time, on the de
 
 test('a new Desktop agent grows the band while the existing strip retains its click target', async ($, on) => {
   const w = world(on)
+  const clock = mock.clock(on)
   w.files.set(await preferences(), JSON.stringify({ mode: 'observe', effects: true }))
   const opened: string[] = []
   on('ui.open', (_$, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
@@ -298,11 +304,19 @@ test('a new Desktop agent grows the band while the existing strip retains its cl
   await ui.key({ in: 'band-toggle-agents', key: 'return' })
   const motion = 'band-motion:agents'
   expect(await ui.find({ key: motion })).toBeDefined()
-  const height = async () => (await ui.drawn({ in: motion })).props.height as number
+  // Desktop draws no Client under one row, so the ruler carries one more row than the list takes.
+  const height = async () => (await ui.drawn({ in: motion })).props.height - 1
+  expect(await height()).toBe(0)
+  await ui.advance(32)
+  expect(await height()).toBeGreaterThan(0)
+  await ui.advance(400)
+  await ui.advance(32)
   const initial = await height()
   await spawn('motion-newer', 'Newer fixture agent')
-  for (let n = 0; n < 50 && !await ui.find({ key: 'strip:motion-newer' }); n++)
+  for (let n = 0; n < 50 && !await ui.find({ key: 'strip:motion-newer' }); n++) {
+    await clock.advance(20)
     await new Promise(resolve => setTimeout(resolve, 2))
+  }
   expect(await height()).toBe(initial)
   await ui.advance(128)
   expect(await height()).toBeGreaterThan(initial)
@@ -310,7 +324,25 @@ test('a new Desktop agent grows the band while the existing strip retains its cl
   await ui.pointer({ in: 'strip:motion-older', type: 'up', button: 'left', x: 3, y: 0 })
   expect(opened).toEqual(['arbiter-rules'])
   await ui.advance(480)
+  await ui.advance(32)
   const strips = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => alt.includes('fixture agent'))
   expect(strips.map(alt => alt.split(' · ')[0])).toEqual(['Newer fixture agent', 'Older fixture agent'])
+  // Folding slides the same rows away, and a press on the way turns it back from where it is.
+  const full = await height()
+  await ui.key({ in: 'band-toggle-agents', key: 'return' })
+  expect(await height()).toBe(full)
+  await ui.advance(96)
+  const folding = await height()
+  expect(folding).toBeGreaterThan(0)
+  expect(folding).toBeLessThan(full)
+  await ui.key({ in: 'band-toggle-agents', key: 'return' })
+  expect(await height()).toBe(folding)
+  await ui.advance(400)
+  await ui.advance(32)
+  expect(await height()).toBe(full)
+  await ui.key({ in: 'band-toggle-agents', key: 'return' })
+  await ui.advance(400)
+  await ui.advance(32)
+  expect(await ui.find({ key: 'agent-strips' })).toBeUndefined()
   await ui.unmount()
 })
