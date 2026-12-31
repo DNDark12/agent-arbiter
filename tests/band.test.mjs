@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sprite,ROLES,ROLE_EMOJI} from '../plugins/agent-arbiter/hooks/sprites.js';
-import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,footerIconSvg,wrappedRows,textWidth,COLORS} from '../plugins/agent-arbiter/hooks/visuals.js';
+import {barText,barSvg,roleIcon,fraction,pillTrackSvg,pillWidth,agentStripSvg,wrappedRows,textWidth,COLORS} from '../plugins/agent-arbiter/hooks/visuals.js';
 import {bandRows,drawRow,agentStrips,registerBand,waitingLines} from '../plugins/agent-arbiter/hooks/band.js';
 import {statusCounts,bandAgents,bandSnapshot,hideBand,refreshStatus,selectBandProgress,setBandExpanded} from '../plugins/agent-arbiter/hooks/status.js';
 import {timelineRow,historyCheckRows,checklistView} from '../plugins/agent-arbiter/hooks/history-view.js';
 import {progressItems,progressGraph,bandDetail,bandDetailModel} from '../plugins/agent-arbiter/hooks/progress-view.js';
-import {beginWait,noteDecision,decisionNote,forgetNotes,startBackgroundCommand} from '../plugins/agent-arbiter/hooks/notes.js';
+import {beginWait,noteDecision,decisionNote,forgetNotes,startBackgroundCommand,recordOutputRate} from '../plugins/agent-arbiter/hooks/notes.js';
 import {setLanguage} from '../plugins/agent-arbiter/hooks/i18n.js';
 import {ROLES as AGENT_ROLES} from '../plugins/agent-arbiter/hooks/roles.js';
 import {world} from './fixtures.mjs';
@@ -42,10 +42,11 @@ test('icons idle only where motion is welcome, each role on its own beat; a deta
   assert.doesNotMatch(sprite('dev'),/animation/);
   const delays=new Set(ROLES.map(role=>/bob 1\.6s steps\(1\) infinite; animation-delay: (-[0-9.]+s)/.exec(sprite(role,{animate:true}))?.[1]));
   assert.ok(delays.size>4);
-  const held=sprite('dev',{animate:true,detained:true});
+  const held=roleIcon(table(),'desktop','dev',24,{animate:true,detained:true}).props.source;
   assert.doesNotMatch(held,/@keyframes bob/);
-  assert.match(held,/class="jail"/);
-  assert.match(sprite('dev',{detained:true,pulse:true}),/alarm 0\.4s steps\(1\) 3/);
+  assert.match(held,/<g class="body">/,'a detained agent keeps its pixel portrait');
+  assert.match(held,/<g class="jail"/,'the original detention overlay stays on the portrait');
+  assert.match(roleIcon(table(),'desktop','dev',24,{detained:true,pulse:true}).props.source,/alarm 0\.4s steps\(1\) 3/);
 });
 
 test('bars are exact at their ends and drawn only against a known total',()=>{
@@ -84,7 +85,7 @@ test('the band bars: what waits first and decides whether it shows; activity joi
   const narrow=texts(drawRow(terminal,'terminal',rows[1],25,buttons));
   assert.ok(narrow.some(text=>text.trim()==='Cần xử lý') && narrow.some(text=>text.trim()==='6/9'),'the name and the count never go');
   assert.ok(!narrow.some(text=>/[━─]/.test(text)),'beside the buttons the track goes first');
-  assert.equal(texts(roleIcon(table(false),'terminal','dev',24,{detained:true})).join(''),'⛓');
+  assert.equal(texts(roleIcon(table(false),'terminal','dev',24,{detained:true})).join(''),'⊖');
   setLanguage('en');
 });
 
@@ -208,6 +209,7 @@ test('running agents animate a loading ring and commands blink only their cursor
   for(const options of [{state:'stopped'},{effects:false},{command:true,effects:false}])
     assert.doesNotMatch(agentStripSvg({key:'a',...options}).source,/@keyframes|arbiter-strip-spinner|arbiter-strip-cursor/);
   assert.match(agentStripSvg({key:'a',state:'detained'}).source,/stroke-opacity="\.28"/);
+  assert.match(mark({state:'detained'}),/<circle[^>]+\/><path d="M[^"h]+h[\d.]+"/,'a court block uses a slashed circle');
   assert.match(mark({state:'unfinished'}),/<circle[^>]+\/><path d="M[^"]+v[^h"]+h[^\"]+"/,'the unfinished marker has a clock face and hands');
 });
 
@@ -568,7 +570,8 @@ test('the expanded band shows an approval only while it waits for a response',as
   const settle=beginWait($,ctx,null,'approval','approval');
   try{
     const pending=await draw();
-    assert.ok(find(pending,'Box').some(node=>node.props.key==='waits'));
+    const waits=find(pending,'Box').find(node=>node.props.key==='waits');
+    assert.ok(find(waits,'Text').some(node=>node.children==='☑︎' && node.props.color===COLORS.review));
     assert.match(texts(pending).join(' '),/Prompts pending: 1/);
   }finally{await settle();}
   noteDecision('approval',['fs.remove'],'unanswered');
@@ -844,8 +847,8 @@ const drawnBand=async(t,{full=false}={})=>{
   }
   await review('first');
   const band=(surface='desktop',maxRows=8,bodyColumns=90,$=w.$,props={})=>{svg=surface==='desktop';return hook('ui.render','AbovePrompt')($,{surface,props:{bodyColumns,maxRows,hasSurvey:false,...props}},()=>null);};
-  const footerTree=($=w.$)=>hook('ui.render','SessionMode')($,{surface:'desktop',props:{}},async()=>null);
-  const footer=async($=w.$)=>find(await footerTree($),'Button').filter(node=>node.props.key!=='arbiter-footer').map(node=>node.props.label);
+  const footerTree=($=w.$,surface='desktop')=>hook('ui.render','SessionMode')($,{surface,props:{}},async()=>null);
+  const footer=async($=w.$)=>find(await footerTree($),'Button').filter(node=>node.props.key!=='arbiter-footer-mode').map(node=>node.props.label);
   const menuTree=($=w.$)=>hook('ui.render','ContextMenu')($,{surface:'desktop',props:{}});
   const menu=async($=w.$)=>texts(await menuTree($)).join(' ');
   const toggle=key=>hook('ui.message','AbovePrompt')(w.$,{element:'band-toggle-'+key,data:'toggle'},()=>null);
@@ -1025,58 +1028,101 @@ test('an expanded band without room for every row counts the rest and opens it',
 test('the footer labels and the right-click count use the session they are drawn in',async t=>{
   const b=await drawnBand(t),settle=beginWait(b.$,b.ctx,null,'ask','question');
   await b.band();
-  assert.deepEqual(await b.footer(),['2 waiting']);
+  assert.deepEqual(await b.footer(),['? 2']);
   assert.match(await b.menu(),/^2 waiting$/);
   const elsewhere={...b.$,session:{...b.$.session,id:async()=>'other-session'}};
   const moved={...b.$,session:{...b.$.session,root:async()=>b.root+'/elsewhere'}};
   for(const other of [elsewhere,moved])assert.doesNotMatch(await b.menu(other),/waiting/,'never drawn there yet');
   await b.band('desktop',8,90,elsewhere);await refreshStatus(elsewhere,await observationContext(elsewhere));
   // The finding is the project's; the question belongs to the first session.
-  assert.deepEqual(await b.footer(elsewhere),['1 review']);
+  assert.deepEqual(await b.footer(elsewhere),['? 1 review']);
   assert.match(await b.menu(elsewhere),/^1 waiting$/);
   assert.match(await b.menu(),/^2 waiting$/,'another session drawn since does not change this one');
   await settle();
-  assert.deepEqual(await b.footer(),['1 review']);assert.match(await b.menu(),/^1 waiting$/);
+  assert.deepEqual(await b.footer(),['? 1 review']);assert.match(await b.menu(),/^1 waiting$/);
   assert.doesNotMatch(await b.menu({...b.$,session:{...b.$.session,id:async()=>{throw new Error('no session');}}}),/waiting/);
 });
 
-test('the Desktop footer separates permissions, reviews and locked agents with actionable text',async t=>{
+test('the Desktop footer gives permissions and locks distinct compact buttons',async t=>{
   const b=await drawnBand(t,{full:true});
-  const finish=beginWait(b.$,b.ctx,null,'approve','approval');
   const opened=[];
   b.$.ui.open=async pane=>{opened.push(pane.id);return {isPlaced:true};};
-  const tree=await b.footerTree();
-  const drawn=(tree,key)=>{const [icon]=find(button(tree,key).props.children,'Svg'),[text]=find(button(tree,key).props.children,'Text');
-    assert.ok(icon.props.source.includes(`stroke="${text.props.color}"`),'the icon has the color of its text');
-    return [icon.props.key,text.children,text.props.color];};
-  // The icon and the number stand for the words, which a screen reader still gets.
-  for(const [key,icon,label,shown,color] of [['arbiter-footer-jail','locked','1 locked','1',COLORS.jail],['arbiter-footer-waiting','waiting','2 waiting','2',COLORS.review]]){
-    assert.equal(button(tree,key).props.label,label);
-    assert.deepEqual(drawn(tree,key),['arbiter-footer-icon-'+icon,shown,color]);
-  }
-  assert.equal(tree.children[0].props.key,'arbiter-footer-mode');
-  assert.deepEqual(texts(tree.children[0]),['Observe']);
-  const [eye]=find(tree.children[0],'Svg');assert.equal(eye.props.key,'arbiter-footer-icon-observe');assert.equal(eye.props.alt,'Mode');
-  for(const key of ['arbiter-footer-jail','arbiter-footer-waiting']) await button(tree,key).props.onPress();
-  assert.deepEqual(opened,['arbiter-rules','arbiter-rules']);
-  await finish();
-  assert.equal(button(await b.footerTree(),'arbiter-footer-review').props.label,'1 review');
-  assert.equal(drawn(await b.footerTree(),'arbiter-footer-review')[1],'1','beside a lock there is room for the number alone');
-  await saveProjectSettings(b.$,b.ctx,{mode:'observe',autoReviews:true});
-  await refreshStatus(b.$,b.ctx);
-  const permit=beginWait(b.$,b.ctx,null,'permit','approval');
-  assert.equal(button(await b.footerTree(),'arbiter-footer-approval').props.label,'1 approval');
-  await permit();
+  const finish=beginWait(b.$,b.ctx,null,'approve','approval');
+  try {
+    const tree=await b.footerTree();
+    assert.match(button(tree,'arbiter-footer-approval').props.label,/^☑︎ 1$/);
+    assert.equal(button(tree,'arbiter-footer-jail').props.label,'⊖ 1');
+    for(const [key,color] of [['arbiter-footer-approval',COLORS.review],['arbiter-footer-jail',COLORS.jail]]){
+      const metric=button(tree,key);
+      const [caption]=find(metric,'Text');
+      assert.equal(caption?.props.color,color);
+      assert.equal(caption.children,metric.props.label);
+    }
+    assert.equal(button(tree,'arbiter-footer-review').props.label,'? 1');
+    assert.deepEqual(texts(tree.children.find(node=>node.props.key==='arbiter-footer-mode')),['◐ Observe']);
+    for(const key of ['arbiter-footer-approval','arbiter-footer-jail']) await button(tree,key).props.onPress();
+    assert.deepEqual(opened,['arbiter-rules','arbiter-rules']);
+  } finally { await finish(); }
   const free=await drawnBand(t),ask=beginWait(free.$,free.ctx,null,'ask','approval');
-  assert.equal(drawn(await free.footerTree(),'arbiter-footer-waiting')[1],'2');
+  assert.equal(button(await free.footerTree(),'arbiter-footer-approval').props.label,'☑︎ 1');
   await ask();
-  assert.equal(drawn(await free.footerTree(),'arbiter-footer-review')[1],'1 review','alone, an item says what it is');
+  assert.equal(button(await free.footerTree(),'arbiter-footer-review').props.label,'? 1 review');
 });
 
-test('each mode has a footer icon of its own',()=>{
-  const icons=['enforce','observe','off','locked','waiting'].map(kind=>footerIconSvg(kind,'#39BFBB'));
-  assert.equal(new Set(icons).size,icons.length);
-  for(const icon of icons)assert.match(icon,/^<svg [^>]*stroke="#39BFBB"[^>]*><(?:path|rect) (?!.*undefined).*<\/svg>$/);
+test('Desktop renders its mode and a live permission before the first status scan',async t=>{
+  const {$}=await world(t),hooks=[];
+  $.session.id=async()=> 'cold-footer';
+  const ctx=await observationContext($);
+  t.after(forgetNotes);
+  $.ui={...$.ui,resolve:()=>table(true),invalidate(){}};
+  registerBand((...args)=>hooks.push(args));
+  const render=hooks.find(([event,match])=>event==='ui.render' && match.component==='SessionMode')[2];
+  const approval=beginWait($,ctx,null,'cold-approval','approval');
+  try {
+    assert.equal(bandSnapshot(ctx),null);
+    const tree=await render($,{surface:'desktop',props:{modes:[]}},()=>null);
+    assert.ok(texts(tree).includes('◐ Observe'));
+    assert.equal(button(tree,'arbiter-footer-approval').props.label,'☑︎ 1');
+  } finally { await approval(); }
+});
+
+test('Desktop and terminal use the same icons and typography for footer metrics',async t=>{
+  const b=await drawnBand(t,{full:true});
+  await saveProjectSettings(b.$,b.ctx,{mode:'observe',outputSpeed:true,autoReviews:false});
+  const approval=beginWait(b.$,b.ctx,null,'ask','approval');
+  try {
+    recordOutputRate(b.$,b.ctx,120,2000);
+    const desktop=await b.footerTree();
+    assert.deepEqual(find(desktop,'Button').map(node=>node.props.key),[
+      'arbiter-footer-approval','arbiter-footer-jail','arbiter-footer-review','arbiter-footer-mode','arbiter-speed',
+    ],'Desktop receives actionable items and the protection mode before token throughput');
+    for(const surface of ['desktop','terminal']){
+      const tree=await b.footerTree(b.$,surface);
+      const metrics=find(tree,'Button').filter(node=>node.props.key!=='arbiter-footer-mode');
+      assert.deepEqual(metrics.map(node=>node.props.label),['☑︎ 1','⊖ 1','? 1','⚡︎ 60 tok/s']);
+      const [speed]=find(button(tree,'arbiter-speed'),'Text');
+      assert.equal(speed?.children,'⚡︎ 60 tok/s');
+      assert.equal(speed?.props.color,COLORS.quality);
+      assert.ok(metrics.every(node=>find(node,'Text').length===1 && find(node,'Text')[0].children===node.props.label));
+    }
+  } finally { await approval(); }
+});
+
+test('the Desktop footer redraws as soon as a permission is answered',async t=>{
+  const b=await drawnBand(t,{full:true});
+  await saveProjectSettings(b.$,b.ctx,{mode:'observe',outputSpeed:true,autoReviews:false});
+  const answer=beginWait(b.$,b.ctx,null,'ask','approval');
+  try {
+    recordOutputRate(b.$,b.ctx,120,2000);
+    const keys=async()=>find(await b.footerTree(),'Button').map(node=>node.props.key);
+    assert.equal((await keys())[0],'arbiter-footer-approval');
+    const invalidated=[];
+    b.$.ui.invalidate=component=>invalidated.push(component);
+    const saving=answer();
+    assert.deepEqual(invalidated,['ui.render']);
+    assert.deepEqual(await keys(),['arbiter-footer-jail','arbiter-footer-review','arbiter-footer-mode','arbiter-speed']);
+    await saving;
+  } finally { await answer(); }
 });
 
 test('a hidden band returns for a question or approval that began later, not for one that waited or ended',async t=>{
@@ -1259,7 +1305,8 @@ test('the session tasks stand as strips under their bar, each with a mark for it
     for(const maxRows of [3,8,12]){
       const tree=await draw('desktop',maxRows),shown=find(tree,'Box').filter(node=>String(node.props.key).startsWith('task:')).map(node=>Number(node.props.key.split('-').at(-1)));
       assert.equal(shown.length,maxRows-2,`${at} ${maxRows}`);assert.ok(shown.includes(at),`${at} of 14 in ${maxRows}: ${shown}`);
-      assert.deepEqual(shown,shown.map((_,index)=>shown[0]+index));assert.ok(button(tree,'band-more'));
+      const expected = [...Array.from({length:14-at},(_,index)=>at+index), ...Array.from({length:at},(_,index)=>index)];
+      assert.deepEqual(shown,expected.slice(0,maxRows-2));assert.ok(button(tree,'band-more'));
       if(at<13&&maxRows>3)assert.ok(shown.includes(at+1),'and what comes next');
     }
   }

@@ -5,10 +5,10 @@ import { observationContext } from './context.js';
 import { t } from './i18n.js';
 import { roleOf } from './roles.js';
 import { lockedOfKind, lockedRuns, maybeOpenPinnedPane, openRulesPane, shownError } from './rules-pane.js';
-import { bandAgents, bandSnapshot, hideBand, showBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
+import { bandActive, bandAgents, bandSnapshot, hideBand, loadBandSnapshot, showBand, refreshStatus, selectBandProgress, setBandExpanded, waitingCount, PULSE_MS } from './status.js';
 import { backgroundCommands, currentActivity, decisionNote, outputRate, pendingWaits } from './notes.js';
 import { DAILY_TRIALS, decideFinding, reduceReviews } from './judge.js';
-import { cellsOf as lengthOf, clipCells, BUTTON_COLUMNS, COLORS, FOOTER_ICON_PX, MIN_STRIP_WIDTH, RUN_COLORS, STATE_GLYPHS, STRIP_LEFT_COLUMNS, STRIP_WORDS_COLUMNS, agentStripSvg, footerIconSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, stripRow, svgOf, textWidth } from './visuals.js';
+import { cellsOf as lengthOf, clipCells, BUTTON_COLUMNS, COLORS, MIN_STRIP_WIDTH, RUN_COLORS, STATE_GLYPHS, STATUS_GLYPHS, STRIP_LEFT_COLUMNS, STRIP_WORDS_COLUMNS, agentStripSvg, fraction, pillTrackSvg, pillWidth, roleIcon, runningTime, stripRow, svgOf, textWidth } from './visuals.js';
 import { durationText } from './history.js';
 import { runState, TASK_STATES } from './history-view.js';
 import { bandDetail, bandDetailModel, progressTitle } from './progress-view.js';
@@ -16,6 +16,7 @@ import { readProjectShared } from './events.js';
 import { disciplineState, releaseViolations, runRecord } from './discipline.js';
 import { withdrawShared } from './lessons.js';
 import { checklistSummary } from './checklist.js';
+import { drawBandMotion, prepareBandMotion, retainBandMotion, settleBandMotion } from './band-motion.js';
 
 // Session id -> the context it was last drawn with, for a menu that cannot wait for a full one.
 const contexts = new Map();
@@ -144,7 +145,7 @@ function bandLabel(row, free, small) {
 const TERMINAL_TRACK = 24, MIN_TERMINAL_TRACK = 4, GLYPH_ACTIONS = 5;
 const countText = row => row.max ? `${row.value}/${row.max}` : '';
 // A used-up daily limit is full, not done.
-const terminalMark = row => row.detained ? '⛓' : row.running ? '◉' : row.max && row.value >= row.max && row.key !== 'judge' ? '✓' : '●';
+const terminalMark = row => row.detained ? STATUS_GLYPHS.detained : row.mark ?? (row.running ? '◉' : row.max && row.value >= row.max && row.key !== 'judge' ? '✓' : '●');
 // A background command shows its name and how long it has run. The name gives way, never the time.
 const MIN_COMMAND_COLUMNS = 24;
 // How many are shown while nothing else is under way. The last one counts the others.
@@ -224,7 +225,9 @@ export function drawRow(h, surface, row, columns, tail, small = false, onPress =
   const badge = ratio && trackPixels(surface, spaceForTrack(meterLabel)) >= pillWidth(ratio) + 24 ? ratio : '';
   const label = ratio ? (badge ? meterLabel : `${meterLabel} · ${ratio}`) : bandLabel(row, free, small);
   const trackColumns = spaceForTrack(label);
-  const lead = roleIcon(h, surface, row.role, BAND_ICON_PX, row.detained ? { detained: true, pulse: effects && row.pulse } : { animate: effects && row.waiting }, row.alt);
+  const lead = row.mark ? h.Box({ width: BAND_ICON_PX / trackPixels(surface, 1), flexShrink: 0, alignItems: 'center',
+    children: [h.Text({ color: row.color, children: row.mark })] })
+    : roleIcon(h, surface, row.role, BAND_ICON_PX, row.detained ? { detained: true, pulse: effects && row.pulse } : { animate: effects && row.waiting }, row.alt);
   const inlineRatio = ratio && !badge;
   const labelText = h.Text({ bold: true, maxLines: 1, wrap: 'truncate', children: ` ${inlineRatio ? meterLabel : label} ` });
   let content = [lead];
@@ -302,7 +305,7 @@ function stripFigure(agent, now) {
     agent.violations?.length ? t('history.violations', { count: agent.violations.length }) : ''].filter(Boolean).map(text => ' · ' + text).join('');
   return { calls: t('band.calls', { count: agent.calls }), activity, startedAt, time, after };
 }
-export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.now(), effects = true, { svgScope = '', commands = [] } = {}) {
+export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.now(), effects = true, { svgScope = '', commands = [], motion } = {}) {
   if (!agents?.length || room < 1) return [];
   const left = Math.round(trackPixels(surface, STRIP_LEFT_COLUMNS));
   const stripWidth = Math.min(4096, width) - left;
@@ -344,7 +347,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
   // In a terminal the names share one column, so what each agent does starts at the same place.
   const nameColumns = Svg ? 0 : Math.min(Math.max(...shown.map(({ name }) => lengthOf(name))), Math.max(12, Math.floor(width / trackPixels(surface, 1) * .45)));
   const inColumn = name => { const kept = clipCells(name, nameColumns); return kept + ' '.repeat(Math.max(0, nameColumns - lengthOf(kept))); };
-  const rows = shown.map(({ agent, task, model, name, separator, countInside, figures, crowded, lines, calls, activity, startedAt, time, after }) => {
+  const drawAgent = ({ agent, task, model, name, separator, countInside, figures, crowded, lines, calls, activity, startedAt, time, after }) => {
     const state = runState(agent);
     const onPress = () => onOpen(agent), key = 'strip:' + agent.agentId;
     const caption = { size: 'caption', maxLines: 1, wrap: 'truncate' };
@@ -352,7 +355,7 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
       const before = (activity || calls) + separator, words = before + time + after, text = { dimColor: true };
       return h.Box({ key: 'strip-row:' + agent.agentId, flexDirection: 'row', gap: 2, children: [
         h.Button({ key, plain: true, label: `${name} · ${words}`, onPress, children: [
-          h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: state === 'running' ? '◉ ' : '● ' }), h.Text({ children: inColumn(name) })] }),
+          h.Text({ color: RUN_COLORS[state] ?? RUN_COLORS.done, children: (state === 'detained' ? STATUS_GLYPHS.detained : state === 'running' ? '◉' : '●') + ' ' }), h.Text({ children: inColumn(name) })] }),
         runningTime(h, 'strip-time:' + agent.agentId, { startedAt, before, after, text })
           ?? h.Text({ ...text, tabular: true, maxLines: 1, wrap: 'truncate', children: words }),
       ] });
@@ -388,44 +391,59 @@ export function agentStrips(h, surface, agents, width, room, onOpen, now = Date.
           : h.Button({ key, plain: true, label: '⠀', onPress }),
       ] }),
     ] });
-  });
+  };
+  const entries = shown.map(value => ({ key: 'strip:' + value.agent.agentId, height: value.lines === 2 ? 2 : 1.2,
+    value: { type: 'agent', words: value } }));
   if (hidden > 0 && used < room) {
-    const more = h.Button({ key: 'strip-more', plain: true, dimColor: true, label: t('band.moreAgents', { count: hidden }), onPress: () => onOpen(null) });
-    rows.push(Svg ? h.Box({ paddingLeft: STRIP_LEFT_COLUMNS, children: [more] }) : more);
+    entries.push({ key: 'strip-more', height: 1, value: { type: 'more', count: hidden } });
     used++;
   }
   if (desktop) {
     const visibleCommands = commands.slice(0, room - used);
     for (const [index, row] of visibleCommands.entries()) {
       const more = index === visibleCommands.length - 1 ? commands.length - visibleCommands.length : 0;
-      const art = agentStripSvg({ width: stripWidth, left, effects: effects && row.running, key: row.key, command: true, scope: svgScope });
-      const caption = { size: 'caption', maxLines: 1 };
-      rows.push(h.Box({ key: 'background-strip:' + row.key, flexDirection: 'row', alignItems: 'center', width: '100%', children: [
-        h.Box({ key: 'strip-track:' + row.key, position: 'relative', flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
-          Svg({ key: 'command-art:' + row.key, source: art.source, alt: row.alt, width: art.width, height: art.height }),
-          h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0,
-            flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
-            paddingLeft: STRIP_WORDS_COLUMNS, paddingRight: 1, children: [
-              h.Box({ flexShrink: 1, minWidth: 0, children: [
-                h.Text({ ...caption, wrap: 'truncate', children: [row.pill, h.Text({ dimColor: true, children: ' · ' + t('band.background') })] })] }),
-              ...(more ? [h.Box({ flexShrink: 0, children: [h.Text({ ...caption, dimColor: true, children: moreText({ more }) })] })] : []),
-            ] }),
-        ] }),
-        h.Box({ width: BUTTON_COLUMNS, flexShrink: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingLeft: 'xs', children: [
-          commandClock(h, row, caption),
-        ] }),
-      ] }));
+      entries.push({ key: row.key, height: 1.2, value: { type: 'command', row, more } });
     }
   }
-  return [h.Box({ key: 'agent-strips', flexDirection: 'column',
-    ...(Svg ? { width: '100%', ...(desktop ? { gap: 'xs' } : {}) } : { paddingLeft: STRIP_LEFT_COLUMNS }), children: rows })];
+  const draw = value => {
+    if (value.type === 'agent') return drawAgent(value.words);
+    if (value.type === 'more') {
+      const more = h.Button({ key: 'strip-more', plain: true, dimColor: true, label: t('band.moreAgents', { count: value.count }), onPress: () => onOpen(null) });
+      return Svg ? h.Box({ paddingLeft: STRIP_LEFT_COLUMNS, children: [more] }) : more;
+    }
+    const { row, more } = value;
+    const art = agentStripSvg({ width: stripWidth, left, effects: effects && row.running, key: row.key, command: true, scope: svgScope });
+    const caption = { size: 'caption', maxLines: 1 };
+    return h.Box({ key: 'background-strip:' + row.key, flexDirection: 'row', alignItems: 'center', width: '100%', children: [
+      h.Box({ key: 'strip-track:' + row.key, position: 'relative', flexGrow: 1, flexShrink: 1, minWidth: 0, children: [
+        Svg({ key: 'command-art:' + row.key, source: art.source, alt: row.alt, width: art.width, height: art.height }),
+        h.Box({ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0,
+          flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-start',
+          paddingLeft: STRIP_WORDS_COLUMNS, paddingRight: 1, children: [
+            h.Box({ flexShrink: 1, minWidth: 0, children: [
+              h.Text({ ...caption, wrap: 'truncate', children: [row.pill, h.Text({ dimColor: true, children: ' · ' + t('band.background') })] })] }),
+            ...(more ? [h.Box({ flexShrink: 0, children: [h.Text({ ...caption, dimColor: true, children: moreText({ more }) })] })] : []),
+          ] }),
+      ] }),
+      h.Box({ width: BUTTON_COLUMNS, flexShrink: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', paddingLeft: 'xs', children: [
+        commandClock(h, row, caption),
+      ] }),
+    ] });
+  };
+  const animated = desktop && motion?.(entries, draw);
+  return [animated || h.Box({ key: 'agent-strips', flexDirection: 'column',
+    ...(Svg ? { width: '100%', ...(desktop ? { gap: 'xs' } : {}) } : { paddingLeft: STRIP_LEFT_COLUMNS }), children: entries.map(entry => draw(entry.value)) })];
 }
 
 // The session's tasks under their bar, as the agents are: a mark for each state, and the time at the right.
-function taskList(h, surface, tasks, width, now, effects, svgScope, more) {
+function taskList(h, surface, tasks, width, now, effects, svgScope, { more, onMore, motion }) {
   const left = Math.round(trackPixels(surface, STRIP_LEFT_COLUMNS)), stripWidth = Math.min(4096, width) - left;
   const Svg = stripWidth >= MIN_STRIP_WIDTH ? svgOf(h, surface) : null, desktop = Boolean(Svg && surface === 'desktop');
-  const rows = tasks.map(task => {
+  const draw = task => {
+    if (!task) {
+      const button = h.Button({ key: 'band-more', label: t('band.showDetails'), plain: true, onPress: onMore });
+      return Svg ? h.Box({ key: 'task-more', paddingLeft: STRIP_LEFT_COLUMNS, children: [button] }) : button;
+    }
     const state = TASK_STATES[task.status] ?? task.status, key = 'task:' + task.id, status = t('progress.task.' + task.status);
     const name = [task.stage, task.label].filter(Boolean).join(' · '), startedAt = state === 'running' ? task.startedAt : null;
     // The mark says how it stands. The two ends that are not the usual one are also named.
@@ -442,11 +460,17 @@ function taskList(h, surface, tasks, width, now, effects, svgScope, more) {
     const art = agentStripSvg({ state, width: stripWidth, left, effects, key, scope: svgScope });
     return stripRow(h, { key, artKey: 'task-art:' + task.id, art, alt: `${name} · ${status}`, right: time ? [clock] : [], words: [
       h.Box({ flexShrink: 1, minWidth: 0, children: [h.Text({ ...line, size: 'caption', ...(dimColor ? { dimColor } : {}), children: words })] })] });
-  });
-  if (more) rows.push(Svg ? h.Box({ key: 'task-more', paddingLeft: STRIP_LEFT_COLUMNS, children: [more] }) : more);
-  return h.Box({ key: 'progress-tree-checklist', flexDirection: 'column',
-    ...(Svg ? { width: '100%', ...(desktop ? { gap: 'xs' } : {}) } : { paddingLeft: STRIP_LEFT_COLUMNS }), children: rows });
+  };
+  const entries = tasks.map(task => ({ key: 'task:' + task.id, height: 1.2, value: task }));
+  if (more) entries.push({ key: 'task-more', height: 1, value: null });
+  const animated = desktop && motion?.(entries, draw);
+  return animated || h.Box({ key: 'progress-tree-checklist', flexDirection: 'column',
+    ...(Svg ? { width: '100%', ...(desktop ? { gap: 'xs' } : {}) } : { paddingLeft: STRIP_LEFT_COLUMNS }), children: entries.map(entry => draw(entry.value)) });
 }
+
+const TASK_PRIORITY = { in_progress: 0, failed: 1, pending: 2, completed: 3, skipped: 3 };
+// How much Arbiter does: all of it, half, nothing.
+const FOOTER_MODE_MARK = { enforce: '●', observe: '◐', off: '○' };
 
 const outcomeText = outcome => t('note.' + (['approved', 'session-allow', 'refused', 'unanswered', 'denied-by-rule', 'retry-after-refusal'].includes(outcome) ? outcome : 'other'));
 // An agent that went on over /clear has its run in the session it began in.
@@ -462,7 +486,8 @@ function sessionRows(snapshot, ctx, now) {
   const afterDecisions = rows.findIndex(row => !row.waiting);
   if (waits.length) {
     const label = t('progress.waitCount', { count: waits.length });
-    rows.splice(afterDecisions < 0 ? rows.length : afterDecisions, 0, { key: 'waits', pill: label, alt: label, waiting: true, role: 'main', color: COLORS.review });
+    const mark = waits.some(wait => wait.kind === 'approval') ? STATUS_GLYPHS.approval : STATUS_GLYPHS.waiting;
+    rows.splice(afterDecisions < 0 ? rows.length : afterDecisions, 0, { key: 'waits', pill: label, alt: label, waiting: true, mark, color: COLORS.review });
   }
   if (ctx.preferences.checklist) {
     const tasks = checklistSummary(snapshot.checklist);
@@ -493,7 +518,19 @@ export async function waitingLines($, ctx) {
 }
 
 export function registerBand(on) {
+  on('ui.fault', async ($, e, next) => {
+    const kind = e.element === 'band-motion:agents' ? 'agents' : e.element === 'band-motion:checklist' ? 'checklist' : null;
+    if (kind) {
+      try { settleBandMotion($, await $.session.id(), kind, null, true); } catch { /* Optional display. */ }
+    }
+    return next(e);
+  });
   on('ui.message', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const kind = e.element === 'band-motion:agents' ? 'agents' : e.element === 'band-motion:checklist' ? 'checklist' : null;
+    if (kind && Number.isSafeInteger(e.data?.rest)) {
+      try { settleBandMotion($, await $.session.id(), kind, e.data.rest); } catch { /* Optional display. */ }
+      return {};
+    }
     if (e.element.startsWith('strip:') && e.data === 'toggle') {
       const ctx = await contextOf($), snapshot = bandSnapshot(ctx), agentId = e.element.slice('strip:'.length), agent = snapshot?.agents?.find(item => item.agentId === agentId);
       if (agent && !snapshot.hidden && snapshot.selected === 'agents') await openAgentRun($, ctx, agent);
@@ -510,10 +547,16 @@ export function registerBand(on) {
     let ctx;
     try { ctx = await contextOf($); } catch { return next(e); }
     if (e.surface === 'desktop') void maybeOpenPinnedPane($, ctx);
-    if (hasSurvey || maxRows < 1) { tick($, false); return next(e); }
-    const snapshot = bandSnapshot(ctx);
-    if (!snapshot) { void refreshStatus($, ctx); return next(e); }
-    if (snapshot.hidden) { tick($, false); return next(e); }
+    if (hasSurvey || maxRows < 1) {
+      if (e.surface === 'desktop') retainBandMotion(ctx.sessionId);
+      tick($, false); return next(e);
+    }
+    const snapshot = loadBandSnapshot($, ctx);
+    if (!snapshot) return next(e);
+    if (snapshot.hidden) {
+      if (e.surface === 'desktop') retainBandMotion(ctx.sessionId);
+      tick($, false); return next(e);
+    }
     const now = Date.now(), rows = sessionRows(snapshot, ctx, now);
     // Commands by themselves stand close together under one picture, folded or open.
     const plainList = rows.every(row => row.command);
@@ -524,7 +567,10 @@ export function registerBand(on) {
     // Waiting items lead, then unfinished work, then recent completions.
     const commands = rows.filter(row => row.command);
     const compact = rows.find(row => row.waiting) ?? rows.find(row => row.running && !row.command) ?? commands[0] ?? rows.find(row => row.live);
-    if (!compact) { tick($, false); redrawAt($, null); return next(e); }
+    if (!compact) {
+      if (e.surface === 'desktop') retainBandMotion(ctx.sessionId);
+      tick($, false); redrawAt($, null); return next(e);
+    }
     const h = $.ui.resolve(e);
     tick($, !h.Client && (commands.length > 0 || agents.some(agent => agent.status === 'running')));
     const ended = ctx.preferences.autoCloseChecklist === true ? rows.find(row => row.key === 'checklist')?.endedAt ?? null : null;
@@ -611,8 +657,15 @@ export function registerBand(on) {
     const room = maxRows - 1, effects = ctx.preferences.effects !== false;
     const stripEdge = layout?.agentTrackLeft ? layout.agentTrackLeft + Math.round(trackPixels(e.surface, layout.trackColumns))
       : trackPixels(e.surface, columns - BUTTON_COLUMNS);
+    const kind = e.surface === 'desktop' && room > 0 && effects && h.Client && Svg &&
+      ['agents', 'checklist'].includes(selected?.key) ? selected.key : null;
+    if (e.surface === 'desktop') retainBandMotion(ctx.sessionId, kind);
+    const motion = kind ? (entries, draw) => {
+      const state = prepareBandMotion($, ctx.sessionId, kind, stripEdge + ':' + room, entries);
+      return !state.failed && drawBandMotion(h, kind, state, draw);
+    } : undefined;
     const strips = selected?.key === 'agents'
-      ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects, { svgScope: layout?.svgScope, commands }) : [];
+      ? agentStrips(h, e.surface, agents, stripEdge, room, openRun, now, effects, { svgScope: layout?.svgScope, commands, motion }) : [];
     const bars = visible.map((row, index) => drawRow(h, e.surface, row, columns, index === 0 ? tail : undefined, !expanded,
       row.command ? null : () => selectBandProgress($, ctx, row.key), layout, effects));
     if (cut && !selected) bars.push(h.Box({ key: 'band-rest', paddingLeft: STRIP_LEFT_COLUMNS, children: [
@@ -621,11 +674,15 @@ export function registerBand(on) {
     if (selected.key === 'agents') return h.Box({ flexDirection: 'column', ...(e.surface === 'desktop' ? { gap: 'xs' } : {}), children: [...bars, ...strips] });
     if (selected.key === 'checklist') {
       const tasks = snapshot.checklist.tasks, more = tasks.length > room, shown = room - Number(more);
-      // The one at work stays in sight, with the next one after it.
-      const current = tasks.findIndex(task => task.status === 'in_progress'), first = Math.max(0, Math.min(tasks.length - shown, current, current + 2 - shown));
+      // Desktop groups by state, keeping plan order within each group. The
+      // other surfaces keep the plan in order and show the currently active part.
+      const current = tasks.findIndex(task => task.status === 'in_progress');
+      const first = Math.max(0, Math.min(tasks.length - shown, current, current + 2 - shown));
+      const visibleTasks = e.surface === 'desktop'
+        ? [...tasks].sort((a, b) => TASK_PRIORITY[a.status] - TASK_PRIORITY[b.status]).slice(0, shown)
+        : tasks.slice(first, first + shown);
       return h.Box({ flexDirection: 'column', ...(e.surface === 'desktop' ? { gap: 'xs' } : {}), children: [...bars,
-        taskList(h, e.surface, tasks.slice(first, first + shown), stripEdge, now, effects, layout?.svgScope,
-          more ? h.Button({ key: 'band-more', label: t('band.showDetails'), plain: true, onPress: openChecklist }) : null)] });
+        taskList(h, e.surface, visibleTasks, stripEdge, now, effects, layout?.svgScope, { more, onMore: openChecklist, motion })] });
     }
     if (selected.key === 'waits') return h.Box({ flexDirection: 'column', children: bars });
     const detail = bandDetail(h, selected.key, bandDetailModel(snapshot, selected.key), room, {
@@ -640,51 +697,44 @@ export function registerBand(on) {
   // Beside the model in the footer: how much waits, seen even with the band closed.
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     const below = await next(e);
+    const desktop = e.surface === 'desktop';
     let ctx, snapshot;
-    try { ctx = await contextOf($); snapshot = bandSnapshot(ctx); } catch { return below; }
-    const count = waitingCount(ctx);
-    const rate = snapshot?.active !== false && ctx.preferences.outputSpeed ? outputRate(ctx) : null;
-    const desktop = e.surface === 'desktop' && snapshot;
-    if (!count && rate === null && !desktop) return below;
+    try {
+      ctx = await contextOf($);
+      snapshot = desktop ? loadBandSnapshot($, ctx) : bandSnapshot(ctx);
+    } catch { return below; }
+    const active = bandActive(ctx, snapshot);
+    const rate = active && ctx.preferences.outputSpeed ? outputRate(ctx) : null;
+    const waits = active ? pendingWaits(ctx) : [];
+    const approvals = waits.filter(wait => wait.kind === 'approval').length;
+    const questions = waits.length - approvals;
+    const detained = active ? snapshot?.detained ?? 0 : 0;
+    const reviews = active ? snapshot?.pending ?? 0 : 0;
+    if (!waits.length && !detained && !reviews && rate === null && !desktop) return below;
     const h = $.ui.resolve(e);
-    const speed = rate === null ? [] : [h.Text({ key: 'arbiter-speed', dimColor: true, children: t('progress.rate', { rate: Math.round(rate) }) })];
-    if (desktop) {
-      const waits = snapshot.active === false ? [] : pendingWaits(ctx);
-      const approvals = waits.filter(wait => wait.kind === 'approval').length;
-      const questions = waits.length - approvals;
-      const locked = snapshot.active === false ? 0 : snapshot.detained || 0;
-      const reviews = snapshot.active === false ? 0 : snapshot.pending || 0;
-      const mode = snapshot.active === false ? 'off' : ctx.preferences.mode;
-      const openInbox = () => openAtWaiting($);
-      const Svg = svgOf(h, e.surface);
-      const marked = (icon, color, words, alt) => [...(Svg ? [Svg({ key: 'arbiter-footer-icon-' + icon, source: footerIconSvg(icon, color), alt,
-        width: FOOTER_ICON_PX, height: FOOTER_ICON_PX })] : []), h.Text({ color, tabular: true, children: words })];
-      const inline = { flexDirection: 'row', alignItems: 'center', gap: 'xs' };
-      // An icon stands for the words left out; the button's label always has them.
-      const metric = (key, icon, label, count, color, onPress) => h.Button({ key, plain: true, label, onPress,
-        children: [h.Box({ ...inline, children: marked(icon, color, Svg && count !== null ? String(count) : label, label) })] });
-      const pending = [['approval', approvals], ['question', questions], ['review', reviews]].filter(([, value]) => value);
-      const waiting = waits.length + reviews;
-      // Claude Desktop bounds this slot even in wide windows. Keep the mode and lock visible.
-      const [kind, value] = pending[0] ?? [];
-      const pendingLabel = pending.length > 1 ? t('menu.waiting', { count: waiting })
-        : kind ? t('footer.' + kind + (value === 1 ? '' : 's'), { count: value }) : null;
-      return h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, children: [
-        h.Box({ key: 'arbiter-footer-mode', ...inline,
-          children: marked(mode, mode === 'off' ? RUN_COLORS.unfinished : COLORS.clean, t('pane.modeLabel.' + mode), t('pane.mode')) }),
-        ...(locked ? [metric('arbiter-footer-jail', 'locked', t('band.jailShort', { count: locked }), locked, COLORS.jail,
-          () => openRulesPane($, ctx, 'violations', { kind: 'project-jail' }).catch(() => {}))] : []),
-        ...(pendingLabel ? [metric('arbiter-footer-' + (pending.length > 1 ? 'waiting' : kind), 'waiting', pendingLabel,
-          locked || pending.length > 1 ? waiting : null, COLORS.review, openInbox)] : []),
-        ...speed, ...(below ? [below] : []),
-      ] });
-    }
-    const color = snapshot?.detained ? COLORS.jail : COLORS.review;
-    const label = (snapshot?.detained ? '⛓ ' : '⚖ ') + count;
+    const mode = active ? ctx.preferences.mode : 'off';
+    const openInbox = () => openAtWaiting($);
+    const openSettings = section => () => openRulesPane($, ctx, 'settings', { kind: 'settings', section }).catch(() => {});
+    // Desktop's SessionMode only keeps native text. One text run gives its glyph and label the same font size.
+    const metric = (key, mark, label, color, onPress) => {
+      const caption = `${mark} ${label}`;
+      return h.Button({ key, plain: true, label: caption, onPress,
+        children: [h.Text({ color, tabular: true, children: caption })] });
+    };
+    const pending = [['question', questions], ['review', reviews]].filter(([, value]) => value);
+    const waiting = questions + reviews, [kind, value] = pending[0] ?? [];
+    const pendingLabel = approvals || detained || pending.length > 1 ? waiting
+      : kind ? t('footer.' + kind + (value === 1 ? '' : 's'), { count: value }) : null;
+    // Desktop clips the tail of this slot, so keep pending decisions and mode ahead of token rate.
     return h.Box({ flexDirection: 'row', alignItems: 'center', gap: 1, children: [
-      ...(count ? [h.Button({ key: 'arbiter-footer', plain: true, label: t('menu.waiting', { count }), onPress: () => void openAtWaiting($),
-        children: [h.Text({ color, children: label })] })] : []),
-      ...speed,
+      ...(approvals ? [metric('arbiter-footer-approval', STATUS_GLYPHS.approval, approvals, COLORS.review, openInbox)] : []),
+      ...(detained ? [metric('arbiter-footer-jail', STATUS_GLYPHS.detained, detained, COLORS.jail,
+        () => openRulesPane($, ctx, 'violations', { kind: 'project-jail' }).catch(() => {}))] : []),
+      ...(waiting ? [metric('arbiter-footer-' + (pending.length > 1 ? 'waiting' : kind), STATUS_GLYPHS.waiting,
+        pendingLabel, COLORS.review, openInbox)] : []),
+      ...(desktop ? [metric('arbiter-footer-mode', FOOTER_MODE_MARK[mode], t('pane.modeLabel.' + mode),
+        mode === 'off' ? RUN_COLORS.unfinished : COLORS.clean, openSettings('project'))] : []),
+      ...(rate !== null ? [metric('arbiter-speed', STATUS_GLYPHS.speed, t('progress.rate', { rate: Math.round(rate) }), COLORS.quality, openSettings('global'))] : []),
       ...(below ? [below] : []),
     ] });
   });
@@ -696,7 +746,7 @@ export function registerBand(on) {
     const row = await next(e);
     const h = $.ui.resolve(e);
     return h.Box({ flexDirection: 'column', children: [row,
-      h.Text({ dimColor: true, maxLines: 1, wrap: 'truncate', children: `⚖ ${note.ruleIds.map(ruleName).join(', ')} · ${outcomeText(note.outcome)}` })] });
+      h.Text({ color: COLORS.review, maxLines: 1, wrap: 'truncate', children: `${STATUS_GLYPHS.rule} ${note.ruleIds.map(ruleName).join(', ')} · ${outcomeText(note.outcome)}` })] });
   });
 
   // Decided at once, from what is already counted: a menu may open before a slow answer.

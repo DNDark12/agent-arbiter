@@ -7,6 +7,8 @@ export const COLORS = Object.freeze({
   review: '#F7B74E', judge: '#9A86FF', jail: '#F76E72',
   trust: '#53C891', quality: '#5C9BFF', clean: '#39BFBB',
 });
+// Characters, as Desktop's footer draws no SVG. Those beside one another come out alike in size and weight.
+export const STATUS_GLYPHS = Object.freeze({ approval: '☑︎', detained: '⊖', waiting: '?', speed: '⚡︎', rule: '⚖︎' });
 
 // How a run or a task stands, and a background command beside the agents. A colour and, on a strip, a mark of its own.
 export const RUN_COLORS = Object.freeze({ running: '#9A86FF', done: '#39BFBB', stopped: '#F7B74E', unfinished: '#8F9BB1', detained: '#F76E72', command: '#5DA8C4', failed: '#F76E72', pending: '#8F9BB1', skipped: '#8F9BB1', unknown: '#8F9BB1' });
@@ -24,19 +26,6 @@ function scopedId(seed, key = '', scope = '') {
 
 // Every element table may list Svg; only the remote surfaces draw it.
 export const svgOf = (h, surface) => surface !== 'terminal' && h.Svg ? h.Svg : null;
-
-// The footer's marks, drawn as tall as the text beside them.
-export const FOOTER_ICON_PX = 14;
-const SHIELD = '<path d="M8 1.9l5 1.8v4c0 3.1-2.1 5.3-5 6.4-2.9-1.1-5-3.3-5-6.4v-4z"/>';
-const FOOTER_ICONS = {
-  locked: '<rect x="3.2" y="7" width="9.6" height="6.8" rx="1.8"/><path d="M5.3 7V5a2.7 2.7 0 0 1 5.4 0v2"/>',
-  waiting: '<path d="M2.2 9.2h3.3l1 1.8h3l1-1.8h3.3M2.2 9.2l1.9-5.4a1 1 0 0 1 .9-.6h6a1 1 0 0 1 .9.6l1.9 5.4v2.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2z"/>',
-  enforce: SHIELD + '<path d="M5.8 7.9l1.6 1.6 2.9-3.1"/>',
-  observe: '<path d="M1.6 8S4 3.7 8 3.7 14.4 8 14.4 8 12 12.3 8 12.3 1.6 8 1.6 8z"/><circle cx="8" cy="8" r="1.9"/>',
-  off: SHIELD + '<path d="M2.6 2.6l10.8 10.8"/>',
-};
-export const footerIconSvg = (kind, color) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="${color}" ` +
-  `stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${FOOTER_ICONS[kind]}</svg>`;
 
 const hasRange = bar => Number.isFinite(bar.value) && Number.isFinite(bar.max) && bar.max > 0;
 export const fraction = bar => hasRange(bar) ? Math.min(1, Math.max(0, bar.value / bar.max)) : 0;
@@ -230,10 +219,10 @@ export function pillTrackSvg({ label, color, value = 0, max = null, width = 240,
   return svg(track, parts.join(''));
 }
 
-// A role's citizen: an animated sprite where SVG draws, its emoji elsewhere.
+// A role's pixel portrait on graphical surfaces, including its original detention overlay.
 export function roleIcon(h, surface, role, size, options = { animate: true }, alt = role) {
   const Svg = svgOf(h, surface);
-  if (!Svg) return h.Text({ children: options.detained ? '⛓' : ROLE_EMOJI[role] ?? '•' });
+  if (!Svg) return h.Text(options.detained ? { color: COLORS.jail, children: STATUS_GLYPHS.detained } : { children: ROLE_EMOJI[role] ?? '•' });
   return Svg({ source: sprite(role, options), alt, width: size, height: Math.round(size * SPRITE_RATIO),
     ...(options.pulse ? { isInteractive: true } : {}) });
 }
@@ -353,10 +342,10 @@ function doneSweep(id, left, width, radius) {
     `<g clip-path="url(#arbiter-done-edge-${id})"><rect class="arbiter-done-sweep-${id}" x="${left - band}" y="${STRIP_PAD}" width="${band}" height="${STRIP_HEIGHT}" fill="url(#arbiter-done-light-${id})" opacity="0"/></g>`;
 }
 
-// The state without its colour: a prompt, a lock, an exclamation mark, a square, a clock or a dot.
+// The state without its colour: a prompt, a block, an exclamation mark, a square, a clock or a dot.
 function stripMark(state, command, x, y, moving) {
   const line = 'fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"';
-  if (state === 'detained') return `<rect x="${x - 3.2}" y="${y - .6}" width="6.4" height="4.6" rx="1" fill="currentColor"/><path d="M${x - 1.9} ${y - .6}v-1.4a1.9 1.9 0 0 1 3.8 0v1.4" ${line} stroke-width="1.3"/>`;
+  if (state === 'detained') return `<circle cx="${x}" cy="${y}" r="3.5" ${line} stroke-width="1.2"/><path d="M${x - 1.8} ${y}h3.6" ${line} stroke-width="1.2"/>`;
   if (state === 'waiting') return `<path d="M${x} ${y - 3.4}v3.8" ${line} stroke-width="1.7"/><circle cx="${x}" cy="${y + 3.2}" r="1" fill="currentColor"/>`;
   if (state === 'pending') return `<circle cx="${x}" cy="${y}" r="3.2" ${line} stroke-width="1.2"/>`;
   if (state === 'unknown') return `<path d="M${x - 2} ${y - 1.7}a2 2 0 1 1 2.9 1.8c-.6.3-.9.7-.9 1.4" ${line} stroke-width="1.4"/><circle cx="${x}" cy="${y + 3.6}" r=".9" fill="currentColor"/>`;

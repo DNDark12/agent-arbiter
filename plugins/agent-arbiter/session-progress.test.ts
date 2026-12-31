@@ -150,3 +150,153 @@ for (const tier of ['prepend', 'append'] as const satisfies readonly PluginTier[
     })
   }
 }
+
+test('a native desktop plan batch grows the open checklist in one slide and promotes the next task', async ($, on) => {
+  const w = world(on)
+  w.files.set(await config(), JSON.stringify({ mode: 'observe', checklist: true, effects: true }))
+  on('tool.call', () => ({ result: 'shown' }))
+  const plan = (id: string, fields: Record<string, unknown>) => $.tool.call({
+    tool: 'mcp__ccd_turn__update_plan', tool_use_id: id, ...fields,
+  } as any)
+  const first = { content: 'Read plan fixture', status: 'in_progress' }
+  await plan('one-native-task', { items: [first] })
+  const ui = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'AbovePrompt', props: band })
+  await ui.key({ in: 'band-toggle-checklist', key: 'return' })
+  const motion = 'band-motion:checklist'
+  expect(await ui.find({ key: motion })).toBeDefined()
+  const height = async () => (await ui.drawn({ in: motion })).props.height as number
+  const start = await height()
+  await plan('batch-native-tasks', { items: [
+    first, ...['Fixture B', 'Fixture C', 'Fixture D', 'Fixture E'].map(content => ({ content, status: 'pending' })),
+  ] })
+  expect(await height()).toBe(start)
+  await ui.advance(160)
+  const halfway = await height()
+  expect(halfway).toBeGreaterThan(start)
+  await ui.advance(500)
+  const expanded = await height()
+  expect(expanded).toBeGreaterThan(halfway)
+  expect((await ui.findAll({ type: 'Svg' })).map(svg => svg.props.alt)).toEqual(expect.arrayContaining([
+    'Read plan fixture · Running', 'Fixture B · Pending', 'Fixture C · Pending', 'Fixture D · Pending', 'Fixture E · Pending',
+  ]))
+  await plan('native-promotion', { done: [1], start: 2 })
+  await ui.advance(600)
+  const items = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => alt.includes('Fixture') || alt.includes('Read plan fixture'))
+  expect(items[0]).toBe('Fixture B · Running')
+  expect(items.at(-1)).toBe('Read plan fixture · Done')
+  await ui.unmount()
+})
+
+async function checklistMotionFixture($: any, on: any) {
+  const w = world(on)
+  mock.clock(on)
+  w.files.set(await config(), JSON.stringify({ mode: 'observe', checklist: true, effects: true }))
+  on('tool.call', () => ({ result: 'shown' }))
+  const plan = (id: string, items: ReturnType<typeof item>[]) => $.tool.call({
+    tool: 'mcp__ccd_turn__update_plan', tool_use_id: id, items,
+  })
+  const item = (content: string, status = 'pending') => ({ content, status })
+  const active = item('A: running', 'in_progress'), finished = item('Z: completed', 'completed')
+  await plan('motion-initial', [active, finished])
+  const ui = await $.ui.mount({ plugin: 'agent-arbiter', surface: 'desktop', component: 'AbovePrompt',
+    props: { ...band, maxRows: 9 } })
+  await ui.key({ in: 'band-toggle-checklist', key: 'return' })
+  const motion = 'band-motion:checklist'
+  const phase = async () => (await ui.find({ key: motion })).props.props
+  const height = async () => (await ui.drawn({ in: motion })).props.height
+  const order = async () => (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => /^[A-Z]: /.test(alt))
+  return { ui, motion, item, plan, active, finished, phase, height, order }
+}
+
+function motionSvg(node: any): string | undefined {
+  if (node?.type === 'Svg') return node.props.alt
+  for (const child of node?.children ?? []) {
+    const alt = motionSvg(child)
+    if (alt) return alt
+  }
+}
+
+async function visibleMotionRows(ui: any, ruler: number) {
+  const list = await ui.find({ key: 'progress-tree-checklist' })
+  const frame = list.children[0].children[1]
+  const ranges: Record<string, [number, number]> = {}
+  const at = (nodes: any[], origin: number, clipTop: number, clipBottom: number) => {
+    for (const node of nodes) {
+      const [spacer, anchor] = node.children
+      const ratio = Number.parseInt(spacer.props.height, 10) / 100
+      const box = anchor.children[0]
+      const start = origin + box.props.top + (node.props.flexDirection === 'column-reverse'
+        ? ruler * (1 - ratio) - (anchor.props.height === '100%' ? ruler : 0) : ruler * ratio)
+      const end = start + (box.props.height === '100%' ? ruler : box.props.height)
+      const top = Math.max(clipTop, start), bottom = Math.min(clipBottom, end)
+      if (String(node.props.key ?? node.key).startsWith('motion-row:')) {
+        const key = motionSvg(box)?.split(':')[0]
+        if (key && bottom - top > .001) ranges[key] = [top, bottom]
+      } else if (bottom - top > .001) at(box.children, start, top, bottom)
+    }
+  }
+  at(frame.children, 0, 0, list.props.height ?? ruler)
+  return ranges
+}
+
+test('new checklist rows only paint inside the gap being opened between existing rows', async ($, on) => {
+  const { ui, item, plan, active, finished, height } = await checklistMotionFixture($, on)
+  await plan('motion-insert', [active, item('B: new'), item('C: new'), finished])
+  const initial = await visibleMotionRows(ui, await height())
+  expect(Object.keys(initial)).toEqual(['A', 'Z'])
+  await ui.advance(176)
+  const mid = await visibleMotionRows(ui, await height())
+  expect(mid.B).toBeDefined()
+  for (const row of [mid.B, mid.C].filter(Boolean)) {
+    expect(row[0] + .001).toBeGreaterThanOrEqual(mid.A[1])
+    expect(row[1] - .001).toBeLessThanOrEqual(mid.Z[0])
+  }
+  await ui.advance(480)
+  const done = await visibleMotionRows(ui, await height())
+  expect(Object.keys(done)).toEqual(['A', 'B', 'C', 'Z'])
+  expect(Math.abs(done.B[1] - done.B[0] - 1.2)).toBeLessThan(.001)
+  expect(Math.abs(done.C[1] - done.C[0] - 1.2)).toBeLessThan(.001)
+  await ui.unmount()
+})
+
+test('three desktop plan updates mid-slide keep the current frame and animate only the newest list next', async ($, on) => {
+  const { ui, motion, item, plan, active, finished, phase, height, order } = await checklistMotionFixture($, on)
+  await plan('motion-first', [active, item('B: first'), item('C: first'), finished])
+  const first = await phase()
+  await ui.advance(112)
+  const currentHeight = await height()
+  expect(currentHeight).toBeGreaterThan(first.from)
+  expect(currentHeight).toBeLessThan(first.to)
+  await plan('motion-middle', [active, item('B: first'), item('D: intermediate'), finished])
+  await plan('motion-latest', [item(active.content, 'completed'), item('B: first', 'in_progress'),
+    item('E: latest'), item('F: latest'), item('G: latest'), finished])
+  expect((await phase()).seq).toBe(first.seq)
+  expect(await height()).toBe(currentHeight)
+  expect(await order()).toContain('C: first · Pending')
+  expect((await order()).some(label => /^[DE]: /.test(label))).toBe(false)
+  for (let frame = 0; frame < 35 && (await phase()).seq === first.seq; frame++) await ui.advance(16)
+  const next = await phase()
+  expect(next.seq).toBeGreaterThan(first.seq)
+  expect(next.from).toBe(first.to)
+  expect(await order()).toContain('E: latest · Pending')
+  await ui.post({ rest: first.seq }, { in: motion })
+  expect((await phase()).seq).toBe(next.seq)
+  let sawLeaving = false
+  const collisions: string[] = []
+  for (let frame = 0; frame < 40; frame++) {
+    const visible = await visibleMotionRows(ui, await height())
+    if (visible.C) {
+      sawLeaving = true
+      for (const [id, [top, bottom]] of Object.entries(visible))
+        if (id !== 'C' && Math.min(bottom, visible.C[1]) - Math.max(top, visible.C[0]) > .001) collisions.push(id)
+    }
+    await ui.advance(16)
+  }
+  expect(sawLeaving).toBe(true)
+  expect(collisions).toEqual([])
+  expect(await order()).toEqual([
+    'B: first · Running', 'E: latest · Pending', 'F: latest · Pending',
+    'G: latest · Pending', 'A: running · Done', 'Z: completed · Done',
+  ])
+  await ui.unmount()
+})

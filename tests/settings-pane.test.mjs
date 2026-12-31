@@ -362,6 +362,23 @@ test('Desktop attachment restores the command when startup did not publish it to
  assert.deepEqual(await attach(p.$,{surface:'desktop'},async()=>({clientId:'offline'})),{clientId:'offline'});
 });
 
+test('Desktop attachment starts the status scan before the prompt renders',async t=>{
+ const p=await pane(t,'inbox');
+ p.$.session.id=async()=> 'cold-desktop';
+ const ctx=await observationContext(p.$);
+ assert.equal(bandSnapshot(ctx),null);
+ const loaded=Promise.withResolvers();
+ p.$.ui.invalidate=()=>{if(bandSnapshot(ctx)) loaded.resolve();};
+ const attach=p.hooks.find(([name])=>name==='session.attach').at(-1);
+ const result=await attach(p.$,{surface:'desktop'},async()=>({clientId:'cold-desktop'}));
+ assert.deepEqual(result,{clientId:'cold-desktop'});
+ const start=Date.now();
+ while(!bandSnapshot(ctx) && Date.now()-start<500) {
+  await Promise.race([loaded.promise,new Promise(resolve=>setTimeout(resolve,10))]);
+ }
+ assert.equal(bandSnapshot(ctx)?.active,true);
+});
+
 test('pin is project-bound, reopens on Desktop and honors a manual close within the session',async t=>{
  const p=await pane(t,'inbox');
  let opens=0,paneRequested=Promise.withResolvers(),desktopAttached=Promise.withResolvers();
