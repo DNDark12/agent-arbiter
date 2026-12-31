@@ -1252,15 +1252,21 @@ test('chains sent to the background side by side run, also where zsh is still in
  // One that this command makes there, or may make, is not known to be missing; nor is one that cannot be looked up.
  await all(led.run,'runs',['cd api && echo x > y']);
  for(const make of ['mkdir -p other/neu','mkdir -p other/neu/deep','cp -R a other/neu','cp -R a other','D=other/neu; mkdir -p $D','./setup.sh','./setup.sh & ls'])assert.notEqual(await led.run(make+'; cd neu && echo x > ../web/keep.md'),'runs',make);
+ // The same where another script goes there.
+ for(const make of ['cp -R a other/neu','mv a other/neu','ln -s ../a other/neu'])for(const go of ["zsh -c 'cd neu && echo x > ../web/keep.md'",'bash -c "cd neu && echo x > ../web/keep.md"','eval "cd neu && echo x > ../web/keep.md"','X=$(cd neu && echo x > ../web/keep.md)','(cd neu && echo x > ../web/keep.md)'])assert.notEqual(await led.run(make+'; '+go),'runs',make+'; '+go);
  const look=led.w.$.fs.stat;led.w.$.fs.stat=async(path,...rest)=>{if(path.endsWith('/other/web'))throw Object.assign(new Error('busy'),{code:'EIO'});return look(path,...rest);};
  assert.notEqual(await led.run('cd web && echo x > keep.md'),'runs');led.w.$.fs.stat=look;
  roads='.:'+led.w.root+'/other';for(const take of ['rm -rf web','mv web w2'])assert.notEqual(await led.run(take+'; cd web && echo x > keep.md'),'runs',take);
+ for(const go of ['bash -c "cd web && echo x > keep.md"','eval "cd web && echo x > keep.md"'])assert.notEqual(await led.run('mv web w2; '+go),'runs',go);
+ await all(led.run,'runs',['ls; bash -c "cd web && echo x > keep.md"','npm run build && cd web && echo x > keep.md']);
  for(roads of ['.:'+led.w.root+'/other',':'+led.w.root+'/other','']){await all(led.run,'runs',['cd web && echo x > keep.md','cd a && echo x > y']);if(roads)assert.notEqual(await led.run('cd pkg && echo x > ../web/keep.md'),'runs',roads);}
  // Whatever gives it a value counts, under a name in quotes too. One that only empties, removes or reads it does not.
- roads='';for(const set of ['read CDPATH <<< other','printf -v CDPATH other','for CDPATH in other; do :; done','mapfile -t CDPATH < f','declare "CDPATH=other"','export "CDPATH"=other','export CDPA""TH=other','C=CDPATH; export $C=other',': ${CDPATH:=other}','CDPATH[0]=other','cdpath[1]=other','set -A cdpath other','eval CDPA"TH=other"','CDPATH=""other','CDPATH=" x:other"'])
+ roads='';for(const set of ['read CDPATH <<< other','printf -v CDPATH other','for CDPATH in other; do :; done','mapfile -t CDPATH < f','declare "CDPATH=other"','export "CDPATH"=other','export CDPA""TH=other','C=CDPATH; export $C=other',': ${CDPATH:=other}','CDPATH[0]=other','cdpath[1]=other','set -A cdpath other','eval CDPA"TH=other"','CDPATH=""other','CDPATH=" x:other"','CDPATH=`echo other`','CDPATH=""`echo other`'])
   assert.notEqual(await led.run(set+'; cd web && echo x > keep.md'),'runs',set);
  await all(led.run,'runs',['unset CDPATH','export CDPATH=',"CDPATH=''",'echo $CDPATH "${CDPATH}"','DIR="$(CDPATH= cd -- a && pwd)"','DIR="$(unset CDPATH; cd a && pwd)"'].map(set=>set+'; cd web && echo x > keep.md'));
- await led.w.$.fs.write(led.w.root+'/.env','PORT=1\n');await all(led.run,'runs',['export $(cat .env); cd web && echo x > keep.md']);
+ await led.w.$.fs.write(led.w.root+'/.env','PORT=1\n');await all(led.run,'runs',['export $(cat .env)',"export $(grep -v '^#' .env | xargs)",'export $(cat none.env)'].map(set=>set+'; cd web && echo x > keep.md'));
+ for(const set of ['./mk > n.env; export $(cat n.env)','export $(cat "$F")'])assert.notEqual(await led.run(set+'; cd web && echo x > keep.md'),'runs',set);
+ await led.w.$.fs.write(led.w.root+'/big.env','A=1\n'.repeat(80000));assert.notEqual(await led.run('export $(cat big.env); cd web && echo x > keep.md'),'runs');
  await led.w.$.fs.write(led.w.root+'/.env','HOME=/x\nCDPATH=other\n');assert.notEqual(await led.run('export $(cat .env); cd web && echo x > keep.md'),'runs');
  led.w.$.env.get=async name=>{if(name==='CDPATH')throw new Error('gone');return env(name);};assert.notEqual(await led.run('cd web && echo x > keep.md'),'runs');led.w.$.env.get=env;
  // A folder that cannot be looked up is not known to be missing.

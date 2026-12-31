@@ -296,24 +296,24 @@ async function shellFolder($){
 }
 // Whether a file that gives variables their values, as in export $(cat .env), names one the command is followed by.
 // Only the names are looked at. A word that is no file there, such as the pattern of grep, gives nothing.
-// One that names CDPATH, which leads cd to other folders, is told as 'CDPATH'.
+// One that names CDPATH, which leads cd to other folders, is told as 'CDPATH', and so is one that cannot be read.
 async function givesKnown($,command,loads){
   let gives=false;
   const known=new Set(['HOME','PWD','OLDPWD','TMPDIR']);
   for(const [,name] of command.matchAll(/(?:\b(?:for|read(?:\s+-\w+)*)\s+|\b(?=\w+\+?=))([A-Za-z_]\w*)/g))known.add(name);
   for(const path of new Set(loads)){
-    if(path===null){gives||=true;continue;}
+    if(path===null)return 'CDPATH';
     try{
       if(!await $.fs.exists(path))continue;
       const info=await $.fs.stat(path,{resolve:true});
       if(info.kind==='dir')continue;
-      if(!(info.size<=262144)){gives||=true;continue;}
+      if(!(info.size<=262144))return 'CDPATH';
       // xargs takes quotes and backslashes away.
       for(const [,name] of (await $.fs.read(path)).replace(/["'\\]/g,'').matchAll(/(?<!\w)([A-Za-z_]\w*)\+?=/g)){
         if(/^cdpath$/i.test(name))return 'CDPATH';
         if(known.has(name))gives=true;
       }
-    }catch{gives=true;}
+    }catch{return 'CDPATH';}
   }
   return gives;
 }

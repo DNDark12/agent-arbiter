@@ -543,7 +543,7 @@ const GIT_BRANCHES = new Set(['checkout', 'switch', 'branch', 'rebase', 'cherry-
 
 // Whether the command may give CDPATH a value: cd web then looks for web in other folders first. Many builtins can,
 // under a name in quotes too, so any mention counts but one that empties it, takes it away or reads it.
-const EMPTY_CD_PATH = /(?<![\w"'\\])CDPATH=(?:""|'')?(?=[\s;&|)`]|$)|\bunset\s+(?:-v\s+)?CDPATH\b|\$(?:CDPATH\b(?!=)|\{CDPATH\})/g;
+const EMPTY_CD_PATH = /(?<![\w"'\\])CDPATH=(?:""|'')?(?=[\s;&|)]|$)|\bunset\s+(?:-v\s+)?CDPATH\b|\$(?:CDPATH\b(?!=)|\{CDPATH\})/g;
 const setsCdPath = command => /cdpath/i.test(command) || /["'\\]/.test(command) && /cdpath/i.test(command.replace(/["'\\\n]/g, ''))
   ? /cdpath/i.test(command.replace(EMPTY_CD_PATH, ' ; ').replace(/\\\n|["'\\]/g, '')) : false;
 
@@ -1612,7 +1612,8 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // How much text a pipe is followed with.
   const enough = command.length + 5000;
   // stirred: a command read so far may have put something anywhere, or taken it. made: folders made.
-  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary, shell, elsewhere: shell.roads === null || setsCdPath(command) };
+  // around: what the scripts around the one being read have done so far.
+  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], around: [], loads, wary, shell, elsewhere: shell.roads === null || setsCdPath(command) };
   const sofar = () => ({ ...(budget.stirred && { stirred: true }), ...(budget.made.length && { made: [...budget.made] }) });
   parsed ??= lex(command = trapsWithBody(command));
   const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], folders: [], prints: NOTHING };
@@ -1964,7 +1965,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     if (!text.trim()) return null;
     if (level >= MAX_DEPTH || --budget.left < 0 || (budget.text -= text.length) < 0) { result.unknown = true; return null; }
     const lost = base !== REMOTE && base === directory && !folders();
+    budget.around.push(result.actions);
     const inner = analyze(text, lost ? null : base, level + 1, otherHome ? null : home, base === null || base === directory ? folders() : null, present, { zsh, ...more, budget });
+    budget.around.pop();
     merge(inner);
     return inner;
   };
@@ -2054,8 +2057,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // Whether a CDPATH may lead cd to a folder of that name elsewhere: one that is there, that could not be looked up or that this
   // command makes. One that names the current folder first finds it here, unless this command takes that away.
   const covers = (path, folder) => typeof path === 'string' && (path === '*' || (folder + '/').startsWith(path.replace(/[*?[].*$/, '').replace(/\/$/, '') + '/') || path.startsWith(folder + '/'));
-  const makes = folder => budget.stirred === true || budget.made.some(path => covers(resolve('/', path), folder)) || result.actions.some(item => item.action === 'file.write' && covers(item.target, folder));
-  const takes = folder => result.actions.some(item => ['fs.remove', 'exec.remote'].includes(item.action) || item.from?.some(path => covers(path, folder)));
+  const done = () => [...budget.around, result.actions].flat();
+  const makes = folder => budget.stirred === true || budget.made.some(path => covers(resolve('/', path), folder)) || done().some(item => item.action === 'file.write' && covers(item.target, folder));
+  const takes = folder => done().some(item => ['fs.remove', 'exec.remote'].includes(item.action) || item.from?.some(path => covers(path, folder)));
   const ledAway = word => {
     const found = base => locate(word, base).map(place => place.target).filter(folder => isAbsolute(folder) && !/[*?[]/.test(folder));
     const here = directory ? found(directory) : [];
@@ -2425,7 +2429,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       result.folders.push(...to ?? []);
       // Whatever this command itself takes away may be gone by now.
       arrived = Boolean(to) && to.every(folder => (inNewItem(folder) || present.has(folder)) &&
-        !result.actions.some(item => ['fs.remove', 'exec.remote'].includes(item.action) || item.from?.some(path => (folder + '/').startsWith(path + '/'))));
+        !done().some(item => ['fs.remove', 'exec.remote'].includes(item.action) || item.from?.some(path => (folder + '/').startsWith(path + '/'))));
       return;
     }
     if (name === 'eval') {
