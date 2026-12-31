@@ -1238,6 +1238,20 @@ test('chains sent to the background side by side run, also where zsh is still in
   'cp -R tpl api/web; zsh -c "cd api && true & cd web && rm -rf dist"']);
  await all(made.run,'asks each time',['for i in 1 2; do cd api && true & cd web && rm -rf dist; ./setup.sh; done']);
  await all(made.run,'runs',['cd api && ./setup.sh & cd web && rm -rf dist','cd api && true & echo go; cd web && rm -rf dist & wait']);
+ // One that is made in the background is there by the time another command has run.
+ await all(made.run,'blocked',['cd api && cp -R ../tpl web & ls -R / > /dev/null; cd web && rm -rf dist','cd api && ./setup.sh & grep -r x /; cd web && rm -rf dist','cd api && ./setup.sh & cat big; cd web && echo x > keep.md']);
+ // CDPATH leads cd to a folder of that name elsewhere; an empty one, as scripts set it, does not.
+ for(const set of ['CDPATH=../other; ','export CDPATH=../other; ','cdpath=(../other); '])for(const go of ['cd web && rm -rf dist','cd api && true & cd web && rm -rf dist',"zsh -c 'cd api && true & cd web && rm -rf dist'"])assert.notEqual(await made.run(set+go),'runs',set+go);
+ await all(made.run,'runs',['CDPATH= cd web && rm -rf dist','CDPATH=""; cd web && rm -rf dist','CDPATH=../other; cd ./web && rm -rf dist']);
+ const {get}=made.w.$.env;made.w.$.env.get=async name=>name==='CDPATH'?'/elsewhere':get(name);
+ await all(made.run,'blocked',['cd api && true & cd web && rm -rf dist']);made.w.$.env.get=get;
+ // One the shell starts with leads away only where a folder of that name is there, and not when it names the current folder first.
+ const led=await project(t,{rules:[deny('other/web/keep.md')],files:['web/x','other/web/x','other/pkg/x','a/x']}),env=led.w.$.env.get;let roads='';
+ led.w.$.env.get=async name=>name==='CDPATH'?roads:env(name);
+ const away=['cd web && echo x > keep.md','cd web; echo x > keep.md','D=web; cd $D && echo x > keep.md','pushd web && echo x > keep.md','cd pkg && echo x > ../web/keep.md','bash -c "cd web && echo x > keep.md"','(cd web && echo x > keep.md)'];
+ for(roads of [led.w.root+'/other','other','/nowhere:'+led.w.root+'/other'])for(const command of away)assert.notEqual(await led.run(command),'runs',roads+' '+command);
+ roads=led.w.root+'/other';await all(led.run,'runs',['cd a && echo x > y','cd ./web && echo x > y']);
+ for(roads of ['.:'+led.w.root+'/other',':'+led.w.root+'/other','']){await all(led.run,'runs',['cd web && echo x > keep.md','cd a && echo x > y']);if(roads)assert.notEqual(await led.run('cd pkg && echo x > ../web/keep.md'),'runs',roads);}
  // A folder that cannot be looked up is not known to be missing.
  const {stat}=made.w.$.fs;made.w.$.fs.stat=async(path,...rest)=>{if(path.endsWith('/api/web'))throw Object.assign(new Error('busy'),{code:'EIO'});return stat(path,...rest);};
  await all(made.run,'blocked',['cd api && true & cd web && rm -rf dist']);

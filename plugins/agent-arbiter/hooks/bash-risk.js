@@ -541,6 +541,9 @@ const GIT_STILL = new Set(['add', 'commit', 'status', 'diff', 'log', 'show', 'fe
 // Those that change which branch is checked out, but not where a branch that is named is pushed to.
 const GIT_BRANCHES = new Set(['checkout', 'switch', 'branch', 'rebase', 'cherry-pick', 'revert', 'am', 'apply', 'clean', 'restore']);
 
+// A CDPATH that is given a value: cd web then looks for web in other folders first.
+const CD_PATH = /\bCDPATH\+?=(?!["']{0,2}(?:[\s;&|)]|$))|\bcdpath\+?=/;
+
 // Whether a command may put a folder on the disk that was not there when the gate looked, or lets one that runs in
 // the background get that far. What mkdir makes under a plain name is known (budget.made).
 const mayMakeFolders = words => {
@@ -1550,10 +1553,11 @@ const KEYWORDS = new Set([...OPENERS, ...CLOSERS, 'then', 'else', 'elif', 'do', 
 // follows an unread folder. remote: it happens in a container or on another host.
 // folders: where its cd commands go. A cd is certain to succeed only when the caller
 // names that folder in present, having seen that it exists, or in absent.
+// roads: the folders of a CDPATH the shell starts with, where cd looks for a plain name.
 // code: the command without its comments and the text of its heredocs.
 // loads: the files that give variables names and values, as in export $(cat .env); null for one that is not known,
 // or that the command may write itself. wary: they may name any variable.
-export function analyzeBash(command, cwd = '/', home = null, present = new Set(), wary = false, absent = new Set()) {
+export function analyzeBash(command, cwd = '/', home = null, present = new Set(), wary = false, absent = new Set(), roads = []) {
   let code = '', from = 0;
   const parsed = typeof command === 'string' ? lex(command) : null;
   if (parsed) {
@@ -1566,8 +1570,8 @@ export function analyzeBash(command, cwd = '/', home = null, present = new Set()
   const loads = [], ownHome = typeof home === 'string' && isAbsolute(home) ? home : null, whole = parsed && trapsWithBody(command) === command ? parsed : null;
   const readBy = shell => analyze(command, cwd, 0, ownHome, null, present, { parsed: whole, loads, wary, shell });
   // zsh and the other shells differ about what an & leaves behind, and which one reads this is not known.
-  const shell = { zsh: false, differs: false, absent }, result = readBy(shell);
-  if (shell.differs) eitherWay(result, readBy({ zsh: true, differs: false, absent }));
+  const shell = { zsh: false, differs: false, absent, roads }, result = readBy(shell);
+  if (shell.differs) eitherWay(result, readBy({ zsh: true, differs: false, absent, roads }));
   const writes = loads.length ? result.actions.filter(item => item.action === 'file.write') : [];
   return { code, ...result, loads: loads.map(path => path !== null && rewrites(writes, path) ? null : path) };
 }
@@ -1605,7 +1609,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // How much text a pipe is followed with.
   const enough = command.length + 5000;
   // stirred: a command read so far may have put something anywhere, or taken it. made: folders made.
-  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary, shell };
+  budget ??= { left: 256, runs: 4096, text: 4 * command.length + 50000, stirred: false, made: [], loads, wary, shell, elsewhere: CD_PATH.test(command) };
   const sofar = () => ({ ...(budget.stirred && { stirred: true }), ...(budget.made.length && { made: [...budget.made] }) });
   parsed ??= lex(command = trapsWithBody(command));
   const result = { actions: [], unknown: parsed.unknown, optional: [], commands: [], folders: [], prints: NOTHING };
@@ -2044,6 +2048,20 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // An archive that takes the files away it is made of: the only copy then lies in it.
   const pack = (archive, sources, base) => place([literalWord('-T'), literalWord('--'), ...sources, archive], base, { moves: true });
 
+  // Whether a CDPATH leads cd to a folder of that name elsewhere. One that names the current folder first finds it here.
+  const ledAway = word => {
+    const found = base => locate(word, base).map(place => place.target).filter(folder => isAbsolute(folder) && !/[*?[]/.test(folder));
+    const here = directory ? found(directory) : [];
+    for (const road of budget.shell.roads) {
+      if (!directory && !isAbsolute(road)) continue;
+      const there = found(resolve(directory || '/', road));
+      result.folders.push(...there);
+      if (there.some(folder => present.has(folder) && !here.includes(folder))) return true;
+      if (there.length && there.every(folder => present.has(folder))) return false;
+    }
+    return false;
+  };
+
   // The folders a cd can lead to. A relative one inside a loop can add up, unless a
   // subshell undoes it each time.
   const moveTo = (args, from) => {
@@ -2379,6 +2397,11 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
     // pushd on its own or with +1 goes back to a folder it kept, as popd does.
     if (name === 'cd' || name === 'pushd' && args.length && !args[0].value.startsWith('+')) {
       if (!top) return;
+      const goal = args.find(word => !word.value.startsWith('-')), plain = directory !== REMOTE && !/^(?:[/~]|\.\.?(?:\/|$))/.test(goal?.value ?? '/');
+      if (plain && (budget.elsewhere || budget.shell.roads?.length && ledAway(goal))) {
+        directory = places = null; result.unknown = true;
+        return;
+      }
       const to = moveTo(args, folders());
       // zsh is still in the folder of a chain that went to the background. What is not there was meant from the one before: this cd fails,
       // unless something that ran before it may have put it there.
@@ -3261,6 +3284,7 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
   // Follow variables and the working directory only where their value is certain:
   // not from a loop or condition, a subshell, or a chain that may have stopped.
   // acts: a part of the chain, still to end or go to the background, may make folders; budget.acted: one that ran did.
+  // budget.brewing: one is at it in the background. Only a cd right behind it comes before it: any other command gives it time.
   // kept: a chain sent to the background has moved this shell. missed: the cd just read fails. skipped: so this part of its chain does not run.
   let before = ';', chained = [], hoped = [], moved = false, steady = true, escape = null, kept = false, missed = false, skipped = false, acts = false;
   const scopes = [];
@@ -3426,8 +3450,9 @@ function analyze(command, cwd, depth, home, nearby, present, { lent = null, read
       for (const name of hoped) sure.delete(name);
       if (!passed || passed.length) doubt();
     }
+    if (budget.brewing && words.length && !ENTERS.has(words[0].value)) budget.acted = true;
     acts ||= mayMakeFolders(words);
-    if (end === '&') acts = false;
+    if (end === '&') { budget.brewing ||= acts; acts = false; }
     else if (acts && !['|', '(', ')'].includes(end)) { budget.acted = true; acts = false; }
     // Where another && or || of the same chain follows at once, that one counts.
     const next = segments[at + 1];

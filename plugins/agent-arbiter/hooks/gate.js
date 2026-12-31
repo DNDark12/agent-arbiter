@@ -315,10 +315,12 @@ async function givesKnown($,command,loads){
 // A cd into a folder that is not there leaves the shell where it was, so what follows is
 // read again once the folders the command goes to have been looked up.
 async function readCommand($,command,cwd,home){
-  const present=new Set(),absent=new Set(),seen=new Set();
+  // With a CDPATH, cd web can lead to another folder than the one that is not there.
+  const present=new Set(),absent=new Set(),seen=new Set(),elsewhere=await (async()=>$.env.get('CDPATH'))().catch(()=>true);
+  const roads=typeof elsewhere==='string' && elsewhere?elsewhere.split(':'):[];
   let wary=false;
   for(;;){
-    const analysis=analyzeBash(command,cwd,home,present,wary,absent),more=analysis.folders.filter(folder=>!seen.has(folder));
+    const analysis=analyzeBash(command,cwd,home,present,wary,absent,roads),more=analysis.folders.filter(folder=>!seen.has(folder));
     if(!more.length || seen.size>32){
       if(wary || !analysis.loads.length || !await givesKnown($,command,analysis.loads))return analysis;
       wary=true;continue;
@@ -329,7 +331,7 @@ async function readCommand($,command,cwd,home){
         const info=await $.fs.stat(folder,{resolve:true});
         if((info.isLink?await $.fs.stat(info.realPath,{resolve:true}):info).kind==='dir')present.add(folder);
         else absent.add(folder);
-      }catch(error){ if(isMissing(error))absent.add(folder); /* Not there: the cd fails. Else it cannot be told. */ }
+      }catch(error){ if(isMissing(error) && !elsewhere)absent.add(folder); /* Not there: the cd fails. Else it cannot be told. */ }
     }
   }
 }

@@ -106,9 +106,9 @@ test('the folder offer appears only for a plain outside write to a narrow enough
 test('a folder is not offered where the command may write to another place instead',async t=>{
  const {w,ctx,project}=await fresh(t),bash=command=>enforceTool(w.$,ctx,{tool:'Bash',command},{},'req');
  const offered=()=>w.asked.at(-1).options.some(option=>option.startsWith(text('ask.folder',{folder:'|'}).split('|')[0]));
- await w.mkdir('/private/tmp/r5/gate');await w.mkdir(project+'/src');
+ const scratch=await fs.realpath(await fs.mkdtemp('/tmp/arbiter-folder-'));t.after(()=>fs.rm(scratch,{recursive:true,force:true}));await w.mkdir(scratch+'/gate');await w.mkdir(project+'/src');
  // bash would write beside the project, zsh in the temporary folder.
- for(const command of ['cd /private/tmp/r5/gate && (a > ../notes/x.log) & (b > ../notes/plugin.log) & wait','cd src || true; echo x > ../notes/a','cd src || true; mv ../../notes/a b',`cd src || true; mv ../../notes/a ${project}/b`,'S='+FAKE+'/work/one; c && S='+FAKE+'/work/two; echo x > $S/a']){
+ for(const command of ['cd '+scratch+'/gate && (a > ../notes/x.log) & (b > ../notes/plugin.log) & wait','cd src || true; echo x > ../notes/a','cd src || true; mv ../../notes/a b',`cd src || true; mv ../../notes/a ${project}/b`,'S='+FAKE+'/work/one; c && S='+FAKE+'/work/two; echo x > $S/a']){
   const before=w.asked.length;await bash(command);
   assert.equal(w.asked.length,before+1,command);assert.equal(offered(),false,command);
  }
