@@ -113,6 +113,8 @@ Thanh phía trên ô nhập hiện tiến độ agent và các lệnh chạy n�
 
 Trên Claude Desktop, footer hiện chế độ hiện tại, số agent bị tạm khóa và các mục đang chờ bạn. Rê chuột lên biểu tượng để xem chi tiết, hoặc bấm số mục chờ để mở **Cần xử lý**.
 
+Khi mở danh sách Agent hoặc Việc của phiên, các dòng trượt khi việc bắt đầu hoặc kết thúc. Dòng mới và chiều cao khung chuyển động cùng lúc, kể cả khi Claude tạo nhiều việc một lượt. Việc của phiên ưu tiên việc đang làm, rồi đến việc thất bại, chưa làm và đã kết thúc.
+
 Bấm **×** để ẩn thanh hoặc chọn **Hiện thanh trạng thái** trong `/arbiter` để mở lại. Muốn xem danh sách đầu việc của Claude, bật **Việc của phiên** trong **Cài đặt → Project**.
 
 ### Lịch sử phiên

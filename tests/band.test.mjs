@@ -1259,7 +1259,8 @@ test('the session tasks stand as strips under their bar, each with a mark for it
     for(const maxRows of [3,8,12]){
       const tree=await draw('desktop',maxRows),shown=find(tree,'Box').filter(node=>String(node.props.key).startsWith('task:')).map(node=>Number(node.props.key.split('-').at(-1)));
       assert.equal(shown.length,maxRows-2,`${at} ${maxRows}`);assert.ok(shown.includes(at),`${at} of 14 in ${maxRows}: ${shown}`);
-      assert.deepEqual(shown,shown.map((_,index)=>shown[0]+index));assert.ok(button(tree,'band-more'));
+      const expected = [...Array.from({length:14-at},(_,index)=>at+index), ...Array.from({length:at},(_,index)=>index)];
+      assert.deepEqual(shown,expected.slice(0,maxRows-2));assert.ok(button(tree,'band-more'));
       if(at<13&&maxRows>3)assert.ok(shown.includes(at+1),'and what comes next');
     }
   }

@@ -275,3 +275,35 @@ test('a background command shows in the band by name and running time, on the de
     await band.unmount()
   }
 })
+
+test('a new Desktop agent grows the band while the existing strip retains its click target', async ($, on) => {
+  const w = world(on)
+  w.files.set(await preferences(), JSON.stringify({ mode: 'observe', effects: true }))
+  const opened: string[] = []
+  on('ui.open', (_$, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
+  on('agent.spawn', (_$, e) => ({ agentId: e.tool_use_id, model: 'sonnet' }))
+  const spawn = (id: string, description: string) => $.agent.spawn({ tool_use_id: id, prompt: description, description,
+    subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'sonnet', background: true, fork: false })
+  await spawn('motion-older', 'Older fixture agent')
+  await (await $.ui.mount({ ...BAND, surface: 'desktop' })).unmount()
+  for (let n = 0; n < 25; n++) await new Promise(resolve => setTimeout(resolve, 2))
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.key({ in: 'band-toggle-agents', key: 'return' })
+  const motion = 'band-motion:agents'
+  expect(await ui.find({ key: motion })).toBeDefined()
+  const height = async () => (await ui.drawn({ in: motion })).props.height as number
+  const initial = await height()
+  await spawn('motion-newer', 'Newer fixture agent')
+  for (let n = 0; n < 50 && !await ui.find({ key: 'strip:motion-newer' }); n++)
+    await new Promise(resolve => setTimeout(resolve, 2))
+  expect(await height()).toBe(initial)
+  await ui.advance(128)
+  expect(await height()).toBeGreaterThan(initial)
+  await ui.resize({ in: 'strip:motion-older', columns: 76, rows: 1 })
+  await ui.pointer({ in: 'strip:motion-older', type: 'up', button: 'left', x: 3, y: 0 })
+  expect(opened).toEqual(['arbiter-rules'])
+  await ui.advance(480)
+  const strips = (await ui.findAll({ type: 'Svg' })).map(svg => String(svg.props.alt)).filter(alt => alt.includes('fixture agent'))
+  expect(strips.map(alt => alt.split(' · ')[0])).toEqual(['Newer fixture agent', 'Older fixture agent'])
+  await ui.unmount()
+})

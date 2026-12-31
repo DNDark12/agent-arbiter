@@ -113,6 +113,8 @@ The bar above the message box shows agent progress and background commands. Run 
 
 On Claude Desktop, the footer shows the current mode, locked agents, and items waiting for you. Hover over an icon for details, or select the waiting count to open the Inbox.
 
+In the opened Agent and Session tasks lists, rows slide when work starts or finishes. New rows and the list height move together, including when Claude creates several tasks at once. Session tasks show active work first, followed by failures, pending work, and finished work.
+
 Press **×** to hide the band, or **Show progress band** in `/arbiter` to bring it back. To see Claude’s task list, enable **Session tasks** in **Settings → Project**.
 
 ### Session history
